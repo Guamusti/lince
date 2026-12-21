@@ -1,5 +1,6 @@
 [package]
 name = "raster"
+description = "Geometría f64 y rasterizador de cobertura analítica"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
