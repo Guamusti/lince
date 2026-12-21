@@ -52,7 +52,7 @@ impl TrueType {
             let em = u16_en(h, 18).filter(|&e| e > 0).unwrap_or(1000) as f64;
             let larga = i16_en(h, 50) == Some(1);
             // Sin su número mágico ni un tamaño creíble, las tablas no están donde dicen.
-            if u32_en(h, 12) != Some(0x5f0f_3cf5) && !(16.0..=16384.0).contains(&em) {
+            if u32_en(h, 12) != Some(0x5f0f_3cf5) && !u16_en(h, 18).is_some_and(|e| (16..=16384).contains(&e)) {
                 return None;
             }
             (f.em, f.loca_larga) = (em, larga);
@@ -68,7 +68,8 @@ impl TrueType {
         }
         f.metricas = f.tabla(b"hhea").and_then(|t| u16_en(t, 34)).unwrap_or(0) as usize;
         f.cartas = f.tabla(b"cmap").map(cartas).unwrap_or_default();
-        (f.tablas.contains_key(b"glyf") || f.tablas.contains_key(b"CFF ")).then_some(f)
+        let hay = |t: &[u8; 4]| f.tablas.contains_key(t);
+        ((hay(b"glyf") && hay(b"loca") && hay(b"head")) || hay(b"CFF ")).then_some(f)
     }
 
     pub fn tabla(&self, n: &[u8; 4]) -> Option<&[u8]> {
@@ -173,7 +174,8 @@ impl TrueType {
             (2 * u16_en(l, 2 * g)? as usize, 2 * u16_en(l, 2 * g + 2)? as usize)
         };
         let t = self.tabla(b"glyf")?;
-        t.get(a..b.min(t.len()))
+        // Si `loca` no está en orden, hasta el final: el propio glifo dice cuánto ocupa.
+        t.get(a..if b < a { t.len() } else { b.min(t.len()) })
     }
 
     fn glifo(&self, g: u32, m: &[f64; 6], nivel: usize, usados: &mut usize, sal: &mut Contorno) -> Option<()> {

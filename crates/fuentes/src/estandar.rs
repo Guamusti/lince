@@ -6,7 +6,8 @@
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
-use crate::{Codificacion, Programa};
+use crate::nombres::mac;
+use crate::{Codificacion, Programa, unicode_de};
 
 /// Cómo es la fuente que se busca, según su descriptor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -45,20 +46,14 @@ pub fn estandar(nombre: &str, e: Estilo) -> Option<(Arc<Programa>, Option<Codifi
     Some((programa(familia + negrita as usize + 2 * cursiva as usize)?, None))
 }
 
-/// El carácter de un número de glifo de Arial. Los CIDs de una TrueType con `Identity` que no viene
-/// incrustada son números de glifo de la original, y las de Microsoft comparten el principio del orden,
-/// que es también el de Liberation Sans.
+/// El carácter de un número de glifo de una fuente de Microsoft. Los CIDs de una TrueType con `Identity`
+/// que no viene incrustada son números de glifo de la original, y casi todas empiezan por el orden de
+/// Macintosh.
 pub fn unicode_de_glifo(g: u32) -> Option<u32> {
     static T: OnceLock<HashMap<u32, u32>> = OnceLock::new();
     let t = T.get_or_init(|| {
-        let p = programa(8);
-        let mut m = HashMap::new();
-        for u in 0x20..0xffff {
-            if let Some(g) = p.as_ref().and_then(|p| p.por_unicode(u)) {
-                m.entry(g).or_insert(u);
-            }
-        }
-        m
+        let u = |n: &str| unicode_de(n)?.chars().next().map(|c| c as u32);
+        mac().iter().enumerate().filter_map(|(g, n)| Some((g as u32, u(n)?))).collect()
     });
     t.get(&g).copied()
 }
