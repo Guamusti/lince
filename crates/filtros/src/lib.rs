@@ -1,0 +1,72 @@
+//! Filtros de stream de PDF (ISO 32000-1, 7.4).
+//!
+//! Todo funciona en streaming: un filtro es un [`Origen`] que lee de otro [`Origen`]. Nunca se
+//! materializa el stream entero, porque hay contenidos de cientos de MB y la descompresión puede
+//! ser una bomba. Este crate no sabe nada de objetos PDF: quien lo usa traduce `/DecodeParms` a
+//! los parámetros de cada filtro.
+//!
+//! Fase 1: FlateDecode sin predictor. El resto llega en las fases 2, 5 y 7.
+
+mod flate;
+
+pub use flate::Flate;
+
+/// Error de un filtro: un mensaje corto para el usuario.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ErrorFiltro(pub String);
+
+impl std::fmt::Display for ErrorFiltro {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ErrorFiltro {}
+
+/// Una secuencia de bytes que se lee de principio a fin, por trozos.
+pub trait Origen {
+    /// Llena `buf` con los bytes siguientes y dice cuántos ha puesto. `Ok(0)` significa fin.
+    fn leer(&mut self, buf: &mut [u8]) -> Result<usize, ErrorFiltro>;
+}
+
+impl<O: Origen + ?Sized> Origen for Box<O> {
+    fn leer(&mut self, buf: &mut [u8]) -> Result<usize, ErrorFiltro> {
+        (**self).leer(buf)
+    }
+}
+
+/// Un [`Origen`] sobre bytes en memoria.
+pub struct EnMemoria<'a> {
+    datos: &'a [u8],
+}
+
+impl<'a> EnMemoria<'a> {
+    pub fn new(datos: &'a [u8]) -> Self {
+        Self { datos }
+    }
+}
+
+impl Origen for EnMemoria<'_> {
+    fn leer(&mut self, buf: &mut [u8]) -> Result<usize, ErrorFiltro> {
+        let n = buf.len().min(self.datos.len());
+        buf[..n].copy_from_slice(&self.datos[..n]);
+        self.datos = &self.datos[n..];
+        Ok(n)
+    }
+}
+
+/// Lee un origen entero a memoria, con un tope de bytes (para tests y objetos pequeños).
+pub fn leer_todo(o: &mut dyn Origen, tope: usize) -> Result<Vec<u8>, ErrorFiltro> {
+    let mut sal = Vec::new();
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        let n = o.leer(&mut buf)?;
+        if n == 0 {
+            return Ok(sal);
+        }
+        if sal.len() + n > tope {
+            return Err(ErrorFiltro(format!("el stream pasa del tope de {tope} bytes")));
+        }
+        sal.extend_from_slice(&buf[..n]);
+    }
+}
