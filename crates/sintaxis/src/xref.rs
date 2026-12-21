@@ -102,7 +102,7 @@ impl Xref {
                             return Err(error!("entrada xref mal formada en el objeto {num}"));
                         };
                         let e = if t.es(b"n") {
-                            if o <= 0 || g < 0 || g > 65535 {
+                            if o <= 0 || !(0..=65535).contains(&g) {
                                 Entrada::Libre // entradas «en uso» imposibles: como libres
                             } else {
                                 Entrada::EnUso { off: o as u64, generacion: g as u16 }

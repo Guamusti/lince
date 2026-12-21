@@ -23,6 +23,11 @@ impl<O: Origen> Lector<O> {
         Self { origen, buf: vec![0u8; TAM].into_boxed_slice(), ini: 0, fin: 0, base, agotado: false }
     }
 
+    /// El origen del que se lee.
+    pub fn origen(&self) -> &O {
+        &self.origen
+    }
+
     /// Posición absoluta del próximo byte.
     #[inline]
     pub fn posicion(&self) -> u64 {

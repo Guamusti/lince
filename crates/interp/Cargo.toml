@@ -1,8 +1,14 @@
 [package]
 name = "interp"
+description = "Intérprete de content streams de PDF"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+
+[dependencies]
+filtros.workspace = true
+sintaxis.workspace = true
+raster.workspace = true
 
 [lints]
 workspace = true
