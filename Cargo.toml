@@ -1,0 +1,39 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/sintaxis",
+    "crates/filtros",
+    "crates/funciones",
+    "crates/raster",
+    "crates/interp",
+    "crates/fuentes",
+    "crates/motor",
+    "arena",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+sintaxis = { path = "crates/sintaxis" }
+filtros = { path = "crates/filtros" }
+funciones = { path = "crates/funciones" }
+raster = { path = "crates/raster" }
+interp = { path = "crates/interp" }
+fuentes = { path = "crates/fuentes" }
+motor = { path = "crates/motor" }
+# Única dependencia externa por ahora: inflate de Flate (ver README, «Dependencias»).
+miniz_oxide = "0.8"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+unwrap_used = "warn"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+debug = "line-tables-only"
