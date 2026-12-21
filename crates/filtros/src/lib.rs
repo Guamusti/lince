@@ -10,7 +10,7 @@
 mod flate;
 mod predictor;
 
-pub use flate::Flate;
+pub use flate::{Flate, inflar};
 pub use predictor::{Parametros, Predictor};
 
 /// Error de un filtro: un mensaje corto para el usuario.

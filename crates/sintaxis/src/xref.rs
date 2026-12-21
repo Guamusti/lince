@@ -9,6 +9,7 @@ use filtros::Origen;
 use crate::flujos::{aplicar_filtros, fin_con_largo};
 use crate::{Dic, Fuente, Lector, Lexer, Objeto, Parser, Resultado, Token, Tramo, error};
 
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Entrada {
     Libre,
@@ -210,21 +211,22 @@ impl Xref {
             None => vec![(0, tam)],
         };
         let ancho: usize = w.iter().sum::<u64>() as usize;
+        // Decodificada entera, con tope: las entradas que puede traer /Index como mucho.
+        let total: u64 = indice.iter().map(|&(_, n)| n).fold(0u64, |a, n| a.saturating_add(n));
+        let tope = (total.min(TOPE_OBJETOS) as usize).saturating_mul(ancho).min(1 << 31);
         let mut datos = aplicar_filtros(Box::new(Tramo::new(fuente.clone(), inicio, fin)), d.get(b"Filter"), d.get(b"DecodeParms"))?;
-        let mut lector = Lector::con_capacidad(&mut datos, 0, 64 << 10);
-        let mut ent = [0u8; 24];
+        let datos = leer_hasta(&mut datos, tope)?;
+        let mut filas = datos.chunks_exact(ancho);
         'secciones: for (ini, n) in indice {
             let Some(fin_sec) = ini.checked_add(n) else { return Err(error!("/Index desborda")) };
             if fin_sec > TOPE_OBJETOS {
                 return Err(error!("xref stream con /Index hasta {fin_sec}: más del tope de {TOPE_OBJETOS}"));
             }
+            // Solo se reserva lo que de verdad trae el stream.
+            let hay = (datos.len() / ancho) as u64;
+            self.crecer(ini.saturating_add(n.min(hay)))?;
             for num in ini..fin_sec {
-                for b in ent.iter_mut().take(ancho) {
-                    match lector.siguiente()? {
-                        Some(c) => *b = c,
-                        None => break 'secciones,
-                    }
-                }
+                let Some(ent) = filas.next() else { break 'secciones };
                 let mut campos = [0u64; 3];
                 let mut k = 0;
                 for (i, &wi) in w.iter().take(3).enumerate() {
@@ -245,14 +247,26 @@ impl Xref {
                     // Tipos desconocidos: referencias a null (7.5.8.3).
                     _ => Entrada::Libre,
                 };
-                // Se crece entrada a entrada (con reserva amortizada): un /Index enorme con datos
-                // cortos no reserva más de lo que de verdad trae el stream.
                 self.crecer(num + 1)?;
                 self.poner(num as usize, e);
             }
         }
         Ok(d)
     }
+}
+
+/// Lee un origen hasta `tope` bytes; lo que pase del tope se descarta.
+fn leer_hasta(o: &mut dyn Origen, tope: usize) -> Resultado<Vec<u8>> {
+    let mut v = Vec::new();
+    let mut buf = vec![0u8; 256 << 10];
+    while v.len() < tope {
+        let n = o.leer(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        v.extend_from_slice(&buf[..n.min(tope - v.len())]);
+    }
+    Ok(v)
 }
 
 /// Busca el último `startxref` en el final del fichero y devuelve el número que le sigue.

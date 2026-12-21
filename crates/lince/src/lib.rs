@@ -9,14 +9,14 @@
 //! ```
 //!
 //! El núcleo no toca el sistema de ficheros ni crea hilos por su cuenta: lee mediante el trait
-//! [`Fuente`] y, cuando dibuje en paralelo, lo hará mediante un [`Ejecutor`].
+//! [`Fuente`] y reparte el trabajo mediante un [`Ejecutor`].
 
 use std::sync::Arc;
 
 use raster::{Lienzo, Matriz};
 
 pub use interp::Avisos;
-pub use sintaxis::{Error, Fuente, FuenteMemoria, Resultado};
+pub use sintaxis::{Ejecutor, Error, Fuente, FuenteMemoria, Resultado, Secuencial};
 
 /// Nombre y versión que el adaptador anuncia a la arena.
 pub const NOMBRE: &str = "Lince";
@@ -25,20 +25,55 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Lado máximo de la imagen pedida, en píxeles: protege de reservas absurdas.
 pub const TOPE_LADO: u32 = 32_768;
 
-/// Reparte trabajo independiente. En nativo, hilos con `std::thread::scope`; en WASM,
-/// secuencial o Web Workers. Fase 1: aún no se usa (todo es secuencial).
-pub trait Ejecutor: Sync {
-    fn ejecutar(&self, tareas: Vec<Box<dyn FnOnce() + Send + '_>>);
+/// Reparte las tareas entre hilos con `std::thread::scope`: todos terminan antes de volver.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct Hilos(pub usize);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Hilos {
+    /// Tantos hilos como núcleos tenga la máquina.
+    pub fn todos() -> Self {
+        Hilos(std::thread::available_parallelism().map_or(1, |n| n.get()))
+    }
 }
 
-/// Ejecuta las tareas una tras otra.
-pub struct Secuencial;
-
-impl Ejecutor for Secuencial {
-    fn ejecutar(&self, tareas: Vec<Box<dyn FnOnce() + Send + '_>>) {
-        for t in tareas {
-            t();
+#[cfg(not(target_arch = "wasm32"))]
+impl Ejecutor for Hilos {
+    fn hilos(&self) -> usize {
+        self.0.max(1)
+    }
+    fn para_cada(&self, n: usize, f: &(dyn Fn(usize) + Sync)) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let hilos = self.hilos().min(n);
+        if hilos <= 1 {
+            return Secuencial.para_cada(n, f);
         }
+        let siguiente = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..hilos {
+                s.spawn(|| {
+                    loop {
+                        let i = siguiente.fetch_add(1, Ordering::Relaxed);
+                        if i >= n {
+                            break;
+                        }
+                        f(i);
+                    }
+                });
+            }
+        });
+    }
+}
+
+/// El ejecutor por defecto: hilos en nativo, secuencial en WebAssembly.
+pub fn ejecutor_por_defecto() -> Arc<dyn Ejecutor> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        Arc::new(Hilos::todos())
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        Arc::new(Secuencial)
     }
 }
 
@@ -72,8 +107,13 @@ pub struct Documento {
 }
 
 impl Documento {
+    /// Abre un PDF con el ejecutor por defecto.
     pub fn abrir(fuente: Arc<dyn Fuente>) -> Resultado<Self> {
-        Ok(Self { doc: sintaxis::Documento::abrir(fuente)? })
+        Self::abrir_con(fuente, ejecutor_por_defecto())
+    }
+
+    pub fn abrir_con(fuente: Arc<dyn Fuente>, ejecutor: Arc<dyn Ejecutor>) -> Resultado<Self> {
+        Ok(Self { doc: sintaxis::Documento::abrir(fuente)?.con_ejecutor(ejecutor) })
     }
 
     /// Número de páginas.

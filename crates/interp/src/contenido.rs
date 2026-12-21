@@ -330,7 +330,8 @@ fn sintaxis_blanco(c: u8) -> bool {
 /// Dibuja el contenido de una página en el lienzo, con `base` como matriz de usuario a píxel.
 /// Devuelve los avisos de lo que la página usa y aún no se dibuja.
 pub fn dibujar_pagina(doc: &Documento, pagina: &Pagina, base: Matriz, lienzo: &mut Lienzo) -> Resultado<Avisos> {
-    let flujos = flujos_de(doc, pagina.dic().get(b"Contents"))?;
+    let dic = doc.dic_pagina(pagina)?;
+    let flujos = flujos_de(doc, dic.como_dic().and_then(|d| d.get(b"Contents")))?;
     let origen = Contenidos { doc, flujos, siguiente: 0, actual: None, avisos: vec![] };
     let mut p = Parser::new(Lexer::new(Lector::new(origen, 0)), false);
     let mut it = Interprete {

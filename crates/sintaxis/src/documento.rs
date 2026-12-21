@@ -5,10 +5,11 @@ use std::collections::HashMap;
 use std::ops::Deref;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use filtros::{EnMemoria, Origen, leer_todo};
+use filtros::{EnMemoria, Origen, inflar, leer_todo};
 
 use crate::flujos::{aplicar_filtros, fin_con_largo};
-use crate::paginas::{self, Pagina};
+use crate::ejecutor::{Ejecutor, Secuencial};
+use crate::paginas::{self, Arbol, Busqueda, Ficha, Pagina, Resumido};
 use crate::xref::{Entrada, Xref, leer_exacto};
 use crate::{Dic, Flujo, Fuente, Lector, Lexer, Objeto, Parser, Ref, Resultado, Token, Tramo, error};
 
@@ -21,11 +22,13 @@ pub struct Topes {
     pub cadena_refs: usize,
     /// Bytes decodificados de un object stream.
     pub objstm: usize,
+    /// A partir de cuántos objetos se sacan en paralelo las fichas del árbol de páginas.
+    pub escaneo_desde: usize,
 }
 
 impl Default for Topes {
     fn default() -> Self {
-        Self { paginas: 50_000_000, cadena_refs: 64, objstm: 256 << 20 }
+        Self { paginas: 50_000_000, cadena_refs: 64, objstm: 256 << 20, escaneo_desde: 100_000 }
     }
 }
 
@@ -42,8 +45,18 @@ pub struct Documento {
     cache: Mutex<HashMap<u32, Arc<Objeto>>>,
     objstms: Mutex<HashMap<u32, Arc<ObjStm>>>,
     paginas: OnceLock<Result<Vec<Pagina>, crate::Error>>,
+    /// Fichas del árbol de páginas sacadas en paralelo (solo en documentos grandes).
+    arbol: OnceLock<Option<Arbol>>,
+    /// La última página buscada sin índice (se suele pedir su tamaño y luego dibujarla).
+    ultima: Mutex<Option<(usize, Pagina)>>,
+    ejecutor: Arc<dyn Ejecutor>,
     pub topes: Topes,
 }
+
+/// En el escaneo, bytes que se leen tras el último objeto de un tramo.
+const MARGEN_TRAMO: u64 = 64 << 10;
+/// Tramo más largo que se lee de una vez; si los objetos están más dispersos, uno a uno.
+const TOPE_TRAMO: u64 = 32 << 20;
 
 /// Un objeto resuelto: prestado si era directo, compartido si venía de la xref.
 pub enum Valor<'a> {
@@ -69,6 +82,57 @@ impl Valor<'_> {
             Valor::Indirecto(a) => a,
         }
     }
+}
+
+/// El objeto `num` de un object stream, que la xref sitúa en el índice `idx`.
+fn objeto_de(s: &ObjStm, idx: u32, num: u32) -> Resultado<Objeto> {
+    parsear_trozo(trozo_de(s, idx, num)?)
+}
+
+fn parsear_trozo(trozo: &[u8]) -> Resultado<Objeto> {
+    let mut p = Parser::new(Lexer::new(Lector::con_capacidad(EnMemoria::new(trozo), 0, trozo.len().min(4096))), true);
+    p.objeto()
+}
+
+/// Los bytes del objeto `num` dentro de un object stream.
+fn trozo_de(s: &ObjStm, idx: u32, num: u32) -> Resultado<&[u8]> {
+    // El índice de la xref manda; si no cuadra con el número, se busca por número.
+    let i = match s.objetos.get(idx as usize) {
+        Some(&(n, _)) if n == num => idx as usize,
+        _ => s.objetos.iter().position(|&(n, _)| n == num).ok_or_else(|| error!("el objeto {num} no está en su object stream"))?,
+    };
+    let ini = s.objetos[i].1;
+    // Hasta el siguiente objeto (si los desplazamientos van en orden) o hasta el final.
+    let fin = s.objetos.get(i + 1).map(|o| o.1).filter(|&f| f > ini).unwrap_or(s.datos.len());
+    Ok(&s.datos[ini..fin])
+}
+
+/// Lee `num gen obj` y el objeto que sigue. Devuelve también si el lector llegó al final de su
+/// origen (con un origen recortado, el objeto podría estar incompleto).
+fn objeto_suelto<O: Origen>(lector: Lector<O>, num: u32) -> Resultado<(Objeto, bool)> {
+    let mut p = Parser::new(Lexer::new(lector), true);
+    match (p.token()?, p.token()?, p.token()?) {
+        (Token::Entero(n), Token::Entero(_), Token::Palabra(w)) if w.es(b"obj") => {
+            if n != num as i64 {
+                return Err(error!("la xref del objeto {num} apunta al objeto {n}"));
+            }
+        }
+        _ => return Err(error!("no hay «{num} 0 obj» donde dice la xref")),
+    }
+    let o = p.objeto()?;
+    let o = if let Objeto::Dic(d) = o {
+        let t = p.token()?;
+        if matches!(&t, Token::Palabra(w) if w.es(b"stream")) && !p.hay_vista() {
+            let inicio = saltar_eol(&mut p.lexer.lector)?;
+            Objeto::Flujo(Flujo { dic: d, inicio })
+        } else {
+            Objeto::Dic(d)
+        }
+    } else {
+        o
+    };
+    let fin = p.lexer.lector.mirar()?.is_none();
+    Ok((o, fin))
 }
 
 /// Tras la palabra `stream` va un fin de línea (CRLF o LF; se tolera CR solo). Devuelve dónde
@@ -105,8 +169,23 @@ impl Documento {
             cache: Mutex::new(HashMap::new()),
             objstms: Mutex::new(HashMap::new()),
             paginas: OnceLock::new(),
+            arbol: OnceLock::new(),
+            ultima: Mutex::new(None),
+            ejecutor: Arc::new(Secuencial),
             topes: Topes::default(),
         })
+    }
+
+    /// Con estos topes.
+    pub fn con_topes(mut self, t: Topes) -> Self {
+        self.topes = t;
+        self
+    }
+
+    /// Usa este ejecutor para el trabajo que se puede repartir.
+    pub fn con_ejecutor(mut self, e: Arc<dyn Ejecutor>) -> Self {
+        self.ejecutor = e;
+        self
     }
 
     pub fn fuente(&self) -> &Arc<dyn Fuente> {
@@ -180,31 +259,19 @@ impl Documento {
     fn leer_objeto_en(&self, off: u64, num: u32) -> Resultado<Objeto> {
         let largo = self.fuente.longitud();
         let lector = Lector::con_capacidad(Tramo::new(self.fuente.clone(), off, largo), off, 4096);
-        let mut p = Parser::new(Lexer::new(lector), true);
-        match (p.token()?, p.token()?, p.token()?) {
-            (Token::Entero(n), Token::Entero(_), Token::Palabra(w)) if w.es(b"obj") => {
-                if n != num as i64 {
-                    return Err(error!("la xref del objeto {num} apunta al objeto {n}"));
-                }
-            }
-            _ => return Err(error!("no hay «{num} 0 obj» donde dice la xref")),
-        }
-        let o = p.objeto()?;
-        if let Objeto::Dic(d) = o {
-            let t = p.token()?;
-            if matches!(&t, Token::Palabra(w) if w.es(b"stream")) && !p.hay_vista() {
-                let inicio = saltar_eol(&mut p.lexer.lector)?;
-                return Ok(Objeto::Flujo(Flujo { dic: d, inicio }));
-            }
-            return Ok(Objeto::Dic(d));
-        }
-        Ok(o)
+        Ok(objeto_suelto(lector, num)?.0)
     }
 
     fn objstm(&self, stm: u32) -> Resultado<Arc<ObjStm>> {
         if let Some(s) = self.objstms.lock().map_err(|_| error!("caché envenenada"))?.get(&stm) {
             return Ok(s.clone());
         }
+        let s = Arc::new(self.decodificar_objstm(stm)?);
+        self.objstms.lock().map_err(|_| error!("caché envenenada"))?.insert(stm, s.clone());
+        Ok(s)
+    }
+
+    fn decodificar_objstm(&self, stm: u32) -> Resultado<ObjStm> {
         // El object stream tiene que estar sin comprimir en el fichero (7.5.7).
         let Some(Entrada::EnUso { off }) = self.xref.get(stm) else {
             return Err(error!("el object stream {stm} no está en el fichero"));
@@ -215,8 +282,7 @@ impl Documento {
         let ent = |k: &[u8]| f.dic.get(k).and_then(|o| self.resolver(o).ok()).and_then(|v| v.como_entero());
         let n = ent(b"N").filter(|&n| n >= 0).ok_or_else(|| error!("object stream {stm} sin /N"))? as usize;
         let primero = ent(b"First").filter(|&n| n >= 0).ok_or_else(|| error!("object stream {stm} sin /First"))? as usize;
-        let mut o = self.abrir_flujo(&f)?;
-        let datos = leer_todo(&mut o, self.topes.objstm)?;
+        let datos = self.decodificar_entero(&f, self.topes.objstm)?;
         if primero > datos.len() || n > datos.len() / 2 + 1 {
             return Err(error!("object stream {stm} con /N o /First imposibles"));
         }
@@ -231,24 +297,146 @@ impl Documento {
                 _ => break, // cabecera corta o rota: con lo leído
             }
         }
-        let s = Arc::new(ObjStm { datos, objetos });
-        self.objstms.lock().map_err(|_| error!("caché envenenada"))?.insert(stm, s.clone());
-        Ok(s)
+        Ok(ObjStm { datos, objetos })
     }
 
     fn leer_comprimido(&self, stm: u32, idx: u32, num: u32) -> Resultado<Objeto> {
-        let s = self.objstm(stm)?;
-        // El índice de la xref manda; si no cuadra con el número, se busca por número.
-        let i = match s.objetos.get(idx as usize) {
-            Some(&(n, _)) if n == num => idx as usize,
-            _ => s.objetos.iter().position(|&(n, _)| n == num).ok_or_else(|| error!("el objeto {num} no está en su object stream"))?,
+        objeto_de(&*self.objstm(stm)?, idx, num)
+    }
+
+    /// Saca en paralelo las fichas de todos los objetos que parecen nodos del árbol de páginas.
+    /// Cada object stream se decodifica una vez, en una tarea, y no se guarda en la caché.
+    fn escanear_arbol(&self) -> Arbol {
+        let n = self.xref.len();
+        let mut por_stm: HashMap<u32, Vec<(u32, u32)>> = HashMap::new();
+        let mut sueltos: Vec<(u32, u64)> = Vec::new();
+        for num in 0..n as u32 {
+            match self.xref.get(num) {
+                Some(Entrada::Comprimido { stm, idx }) => por_stm.entry(stm).or_default().push((num, idx)),
+                Some(Entrada::EnUso { off }) => sueltos.push((num, off)),
+                _ => {}
+            }
+        }
+        sueltos.sort_unstable_by_key(|&(_, off)| off);
+        enum Tarea<'a> {
+            Stm(u32, &'a [(u32, u32)]),
+            Sueltos(&'a [(u32, u64)]),
+        }
+        let mut tareas: Vec<Tarea> = por_stm.iter().map(|(&s, v)| Tarea::Stm(s, v)).collect();
+        tareas.extend(sueltos.chunks(4096).map(Tarea::Sueltos));
+        let salida: Mutex<Vec<Vec<(u32, Ficha, Resumido)>>> = Mutex::new(Vec::new());
+        let guardar = |mut v: Vec<(u32, Ficha, Resumido)>, num: u32, o: Resultado<Objeto>| {
+            if let Ok(Objeto::Dic(d)) = o
+                && Ficha::candidato(&d)
+            {
+                let f = Ficha::desde(d);
+                let r = Arbol::resumir(self, &f);
+                v.push((num, f, r));
+            }
+            v
         };
-        let ini = s.objetos[i].1;
-        // Hasta el siguiente objeto (si los desplazamientos van en orden) o hasta el final.
-        let fin = s.objetos.get(i + 1).map(|o| o.1).filter(|&f| f > ini).unwrap_or(s.datos.len());
-        let trozo = &s.datos[ini..fin];
-        let mut p = Parser::new(Lexer::new(Lector::con_capacidad(EnMemoria::new(trozo), 0, trozo.len().min(4096))), true);
-        p.objeto()
+        self.ejecutor.para_cada(tareas.len(), &|i| {
+            let mut v = Vec::new();
+            match &tareas[i] {
+                Tarea::Stm(stm, objs) => {
+                    // Si ya estaba decodificado se aprovecha; si no, se decodifica sin guardarlo.
+                    let ya = self.objstms.lock().ok().and_then(|c| c.get(stm).cloned());
+                    let s = match ya {
+                        Some(s) => s,
+                        None => match self.decodificar_objstm(*stm) {
+                            Ok(s) => Arc::new(s),
+                            Err(_) => return,
+                        },
+                    };
+                    let mut buf: Box<[u8]> = vec![0u8; 4096].into_boxed_slice();
+                    for &(num, idx) in objs.iter() {
+                        if let Ok(t) = trozo_de(&s, idx, num)
+                            && Ficha::candidato_crudo(t)
+                        {
+                            let mut p = Parser::new(Lexer::new(Lector::con_bufer(EnMemoria::new(t), 0, buf)), true);
+                            let o = p.objeto();
+                            buf = p.lexer.lector.soltar_bufer();
+                            v = guardar(v, num, o);
+                        }
+                    }
+                }
+                Tarea::Sueltos(objs) => {
+                    // Un tramo contiguo del fichero de una vez (los objetos van ordenados por
+                    // desplazamiento), con margen tras el último. Un objeto que llegue al borde
+                    // del tramo se lee aparte, por el camino de siempre.
+                    let (ini, fin) = (objs[0].1, objs[objs.len() - 1].1.saturating_add(MARGEN_TRAMO));
+                    let fin = fin.min(self.fuente.longitud());
+                    let tramo = (fin - ini <= TOPE_TRAMO).then(|| {
+                        let mut b = vec![0u8; (fin - ini) as usize];
+                        leer_exacto(self.fuente.as_ref(), ini, &mut b).map(|n| {
+                            b.truncate(n);
+                            b
+                        })
+                    });
+                    for (k, &(num, off)) in objs.iter().enumerate() {
+                        let o = match &tramo {
+                            Some(Ok(b)) if ((off - ini) as usize) < b.len() => {
+                                let trozo = &b[(off - ini) as usize..];
+                                // Prefiltro hasta el objeto siguiente (o el margen).
+                                let hasta = objs.get(k + 1).map_or(trozo.len(), |o| ((o.1 - off) as usize).min(trozo.len()));
+                                if !Ficha::candidato_crudo(&trozo[..hasta]) {
+                                    continue;
+                                }
+                                let lector = Lector::con_capacidad(EnMemoria::new(trozo), off, trozo.len().min(4096));
+                                match objeto_suelto(lector, num) {
+                                    Ok((o, false)) => Ok(o),
+                                    _ => self.leer_objeto_en(off, num),
+                                }
+                            }
+                            _ => self.leer_objeto_en(off, num),
+                        };
+                        v = guardar(v, num, o);
+                    }
+                }
+            }
+            if let Ok(mut s) = salida.lock() {
+                s.push(v);
+            }
+        });
+        let mut arbol = Arbol::new(n);
+        for v in salida.into_inner().unwrap_or_default() {
+            for (num, f, r) in v {
+                arbol.poner(num, f, r);
+            }
+        }
+        arbol
+    }
+
+    /// Las fichas del árbol, si el documento es grande y hay varios hilos. Se sacan una vez.
+    fn arbol(&self) -> Option<&Arbol> {
+        self.arbol
+            .get_or_init(|| (self.ejecutor.hilos() > 1 && self.xref.len() >= self.topes.escaneo_desde).then(|| self.escanear_arbol()))
+            .as_ref()
+    }
+
+    /// Un stream decodificado entero a memoria, con tope. Ruta rápida: si su único filtro es
+    /// FlateDecode sin parámetros y los datos crudos son pocos, se leen de una vez y se
+    /// descomprimen de una vez ([`inflar`] da lo mismo que leer [`filtros::Flate`] entero). Si
+    /// no, el camino normal en streaming.
+    pub fn decodificar_entero(&self, f: &Flujo, tope: usize) -> Resultado<Vec<u8>> {
+        const TOPE_CRUDO: u64 = 64 << 20;
+        let solo_flate = match f.dic.get(b"Filter") {
+            Some(Objeto::Nombre(n)) => n.es(b"FlateDecode") || n.es(b"Fl"),
+            Some(Objeto::Array(a)) => a.len() == 1 && a[0].como_nombre().is_some_and(|n| n.es(b"FlateDecode") || n.es(b"Fl")),
+            _ => false,
+        };
+        if solo_flate && matches!(f.dic.get(b"DecodeParms"), None | Some(Objeto::Nulo)) {
+            let largo = f.dic.get(b"Length").and_then(|o| self.resolver(o).ok()).and_then(|v| v.como_entero());
+            let fin = fin_con_largo(&self.fuente, f.inicio, largo)?;
+            if fin - f.inicio <= TOPE_CRUDO {
+                let mut crudo = vec![0u8; (fin - f.inicio) as usize];
+                let n = leer_exacto(self.fuente.as_ref(), f.inicio, &mut crudo)?;
+                crudo.truncate(n);
+                return Ok(inflar(&crudo, tope)?);
+            }
+        }
+        let mut o = self.abrir_flujo(f)?;
+        Ok(leer_todo(&mut o, tope)?)
     }
 
     /// Los bytes crudos de un stream, sin decodificar.
@@ -286,21 +474,51 @@ impl Documento {
     }
 
     /// La página `i` (desde 0). Baja por el árbol guiándose por `/Count` y comprobando que las
-    /// cuentas cuadran en cada nodo del camino; si algo no cuadra, indexa el árbol entero.
+    /// cuentas cuadran en cada nodo del camino; si algo no cuadra o está muy honda, indexa el
+    /// árbol entero.
     pub fn pagina(&self, i: usize) -> Resultado<Pagina> {
         if let Some(Ok(v)) = self.paginas.get() {
             return v.get(i).cloned().ok_or_else(|| error!("la página no existe"));
         }
-        match paginas::buscar(self, i) {
-            Ok(Some(p)) => Ok(p),
-            Ok(None) | Err(_) => self.paginas()?.get(i).cloned().ok_or_else(|| error!("la página no existe")),
+        if let Ok(u) = self.ultima.lock()
+            && let Some((j, p)) = u.as_ref()
+            && *j == i
+        {
+            return Ok(p.clone());
         }
+        let p = self.pagina_sin_cache(i)?;
+        if let Ok(mut u) = self.ultima.lock() {
+            *u = Some((i, p.clone()));
+        }
+        Ok(p)
+    }
+
+    fn pagina_sin_cache(&self, i: usize) -> Resultado<Pagina> {
+        match paginas::buscar(self, i, None) {
+            Ok(Busqueda::Encontrada(p)) => return Ok(p),
+            Ok(Busqueda::Lejos) => {
+                // Muy honda: con las fichas sacadas en paralelo se baja hasta el fondo.
+                if let Some(a) = self.arbol()
+                    && let Ok(Busqueda::Encontrada(p)) = paginas::buscar(self, i, Some(a))
+                {
+                    return Ok(p);
+                }
+            }
+            _ => {}
+        }
+        self.paginas()?.get(i).cloned().ok_or_else(|| error!("la página no existe"))
+    }
+
+    /// El diccionario de una página.
+    pub fn dic_pagina<'a>(&'a self, p: &'a Pagina) -> Resultado<Valor<'a>> {
+        self.resolver(&p.objeto)
     }
 
     /// Todas las páginas, en orden: el camino normal. El índice se construye una vez, sin
     /// recursión.
     pub fn paginas(&self) -> Resultado<&[Pagina]> {
-        match self.paginas.get_or_init(|| paginas::indexar(self)) {
+        let r = self.paginas.get_or_init(|| paginas::indexar(self, self.arbol().map(|a| &a.fichas)));
+        match r {
             Ok(v) => Ok(v),
             Err(e) => Err(e.clone()),
         }

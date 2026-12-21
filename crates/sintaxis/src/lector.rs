@@ -28,6 +28,17 @@ impl<O: Origen> Lector<O> {
         Self { origen, buf: vec![0u8; tam.max(16)].into_boxed_slice(), ini: 0, fin: 0, base, agotado: false }
     }
 
+    /// Con un búfer ya reservado (para reutilizarlo de un objeto a otro sin pedir memoria).
+    pub fn con_bufer(origen: O, base: u64, buf: Box<[u8]>) -> Self {
+        let buf = if buf.is_empty() { vec![0u8; 16].into_boxed_slice() } else { buf };
+        Self { origen, buf, ini: 0, fin: 0, base, agotado: false }
+    }
+
+    /// Devuelve el búfer para reutilizarlo.
+    pub fn soltar_bufer(self) -> Box<[u8]> {
+        self.buf
+    }
+
     /// El origen del que se lee.
     pub fn origen(&self) -> &O {
         &self.origen
@@ -82,6 +93,21 @@ impl<O: Origen> Lector<O> {
             self.ini += 1;
         }
         Ok(b)
+    }
+
+    /// Llena `buf` todo lo posible y dice cuántos bytes puso (menos solo al final).
+    pub fn leer_exacto(&mut self, buf: &mut [u8]) -> Resultado<usize> {
+        let mut n = 0;
+        while n < buf.len() {
+            if self.ini == self.fin && !self.rellenar()? {
+                break;
+            }
+            let k = (buf.len() - n).min(self.fin - self.ini);
+            buf[n..n + k].copy_from_slice(&self.buf[self.ini..self.ini + k]);
+            self.ini += k;
+            n += k;
+        }
+        Ok(n)
     }
 
     /// Los bytes que quedan en el búfer, sin pedir más al origen (para rutas rápidas del lexer).

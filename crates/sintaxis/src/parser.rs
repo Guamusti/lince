@@ -13,6 +13,9 @@ enum Marco {
     Dic(Dic, Option<Nombre>),
 }
 
+/// Capacidad inicial de un diccionario: casi todos caben sin crecer.
+const CAPACIDAD_DIC: usize = 8;
+
 pub struct Parser<O: Origen> {
     pub lexer: Lexer<O>,
     /// Hasta dos tokens adelantados (para `n g R`), sin reservar memoria.
@@ -87,7 +90,11 @@ impl<O: Origen> Parser<O> {
                     if pila.len() >= TOPE_ANIDAMIENTO {
                         return Err(error!("objetos anidados a más de {TOPE_ANIDAMIENTO} niveles"));
                     }
-                    pila.push(if t == Token::AbreArray { Marco::Array(Vec::new()) } else { Marco::Dic(Dic::default(), None) });
+                    pila.push(if t == Token::AbreArray {
+                        Marco::Array(Vec::new())
+                    } else {
+                        Marco::Dic(Dic(Vec::with_capacity(CAPACIDAD_DIC)), None)
+                    });
                     t = self.token()?;
                     continue;
                 }

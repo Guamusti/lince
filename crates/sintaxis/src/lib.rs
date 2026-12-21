@@ -7,6 +7,7 @@
 //! se recorren con pilas explícitas y topes.
 
 mod documento;
+mod ejecutor;
 mod error;
 mod flujos;
 mod fuente;
@@ -18,6 +19,7 @@ mod parser;
 mod xref;
 
 pub use documento::{Documento, Topes, Valor};
+pub use ejecutor::{Ejecutor, Secuencial};
 pub use error::{Error, Resultado};
 pub use fuente::{Fuente, FuenteMemoria, Tramo};
 pub use lector::Lector;
