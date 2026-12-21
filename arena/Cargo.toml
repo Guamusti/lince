@@ -1,8 +1,16 @@
 [package]
 name = "motor-arena"
+description = "Adaptador del motor para pdf-arena (protocolo de medir/adaptadores/comun.h)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+
+[[bin]]
+name = "motor-arena"
+path = "src/main.rs"
+
+[dependencies]
+motor.workspace = true
 
 [lints]
 workspace = true
