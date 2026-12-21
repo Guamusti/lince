@@ -6,16 +6,21 @@
 //! Nada aquí recurre sin tope: los objetos anidados, el árbol de páginas y las cadenas `/Prev`
 //! se recorren con pilas explícitas y topes.
 
+mod documento;
 mod error;
 mod fuente;
 mod lector;
 mod lexer;
 mod objeto;
+mod paginas;
 mod parser;
+mod xref;
 
+pub use documento::{Documento, Topes};
 pub use error::{Error, Resultado};
 pub use fuente::{Fuente, FuenteMemoria, Tramo};
 pub use lector::Lector;
 pub use lexer::{Lexer, Palabra, Token};
 pub use objeto::{Dic, Flujo, Nombre, Objeto, Ref};
+pub use paginas::Pagina;
 pub use parser::Parser;
