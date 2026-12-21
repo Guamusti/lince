@@ -21,6 +21,7 @@ mod reparar;
 mod resumen;
 mod xref;
 
+pub use filtros::Cabecera;
 pub use documento::{Documento, Topes, Valor};
 pub use ejecutor::{Ejecutor, Secuencial};
 pub use error::{Error, Resultado};

@@ -9,7 +9,7 @@ use raster::{
     Caja, Capa, Celda, Extra, Grupo, Mascara, Matriz, Mezcla, Op, Pintor, Punto, Regla, RellenoPatron, Reparto, Tinta,
     Trayecto, lum,
 };
-use sintaxis::{Dic, Documento, Flujo, Objeto, Ref, Resultado};
+use sintaxis::{Cabecera, Dic, Documento, Flujo, Nombre, Objeto, Ref, Resultado};
 
 use crate::color::{Espacio, booleano, cargar_funcion, entero, numeros};
 use crate::contenido::{Contenidos, Interprete};
@@ -44,10 +44,10 @@ pub struct Cache {
     patrones: HashMap<Ref, Option<Arc<Patron>>>,
     /// Última malla dibujada: con qué matriz y en qué marco.
     mallas: Vec<(usize, Matriz, Marco, Arc<dyn Pintor>)>,
-    imagenes: HashMap<(Ref, bool, usize, usize), Arc<Textura>>,
+    imagenes: HashMap<(Ref, bool, u32, usize, usize), Arc<Textura>>,
     peso_imagenes: usize,
     /// Lo que dicen de sí mismos los JPEG.
-    jpeg: HashMap<Ref, Option<[usize; 3]>>,
+    jpeg: HashMap<Ref, Option<Cabecera>>,
     /// Texturas de grupos pequeños: con qué estado se dibujaron y a qué escala.
     texturas: HashMap<Ref, (Estado, u32, Arc<Textura>)>,
     usos: HashMap<Ref, u32>,
@@ -766,6 +766,16 @@ impl<'a> Interprete<'a> {
             };
             p = Arc::new(Calada { alfa: p, color });
         } else {
+            if matches!(d.get(b"SMaskInData"), Some(Objeto::Entero(1 | 2))) && !d.contiene(b"SMask") {
+                // La opacidad va en la propia imagen, en otro canal.
+                let mut g = f.clone();
+                poner_parametro(self.doc, &mut g.dic, b"Opacidad", Objeto::Bool(true))?;
+                let n = d.get(b"ColorSpace").and_then(|o| self.espacio_de(o)).map_or(0, |e| e.componentes());
+                poner_parametro(self.doc, &mut g.dic, b"Colores", Objeto::Entero(n as i64))?;
+                if let Some(alfa) = self.pintor_imagen(&g, clave, &ctm, Some(false), None)? {
+                    p = Arc::new(Calada { alfa, color: Err(p) });
+                }
+            }
             for (k, mascara) in [(&b"SMask"[..], false), (b"Mask", true)] {
                 let Some(o) = d.get(k) else { continue };
                 let v = self.doc.resolver(o)?;
@@ -796,6 +806,40 @@ impl<'a> Interprete<'a> {
             Some(o) if alfa.is_none() => self.espacio_de(o),
             _ => None,
         };
+        // Sin espacio, el de los componentes que traiga el JPEG o el JPX.
+        let jpeg = match clave {
+            Some(r) => *self.cache.jpeg.entry(r).or_insert_with(|| doc.cabecera_imagen(f)),
+            None => None,
+        };
+        let (pu, pv) = (m.a.hypot(m.b).max(1e-3), m.c.hypot(m.d).max(1e-3));
+        let mut espacio = espacio;
+        let mut reducida = None;
+        let mut red = 0;
+        if let Some(c) = jpeg {
+            let quiere = espacio.as_ref().map_or(1, |e| e.componentes());
+            if alfa.is_none() && (espacio.is_none() || quiere > c.todos || !c.jpx && quiere != c.canales) {
+                espacio = Some(Arc::new(match c.canales {
+                    1 => Espacio::Gris,
+                    4 => Espacio::Cmyk,
+                    _ => Espacio::Rgb,
+                }));
+            }
+            if c.jpx {
+                // JPEG 2000: se decodifica solo hasta el doble de la resolución con la que se va a ver.
+                let sobra = (c.ancho as f64 / pu).min(c.alto as f64 / pv);
+                red = (sobra.log2().floor() as i32 - 1).clamp(0, c.niveles as i32) as u32;
+                let mut g = f.clone();
+                poner_parametro(self.doc, &mut g.dic, b"Reduccion", Objeto::Entero(red as i64))?;
+                if let (Some(e), None) = (&espacio, alfa) {
+                    poner_parametro(self.doc, &mut g.dic, b"Colores", Objeto::Entero(e.componentes() as i64))?;
+                }
+                if matches!(espacio.as_deref(), Some(Espacio::Indexado { .. })) {
+                    poner_parametro(self.doc, &mut g.dic, b"Indices", Objeto::Bool(true))?;
+                }
+                reducida = Some(g);
+            }
+        }
+        let f = reducida.as_ref().unwrap_or(f);
         let abrir = |s: &mut Self| -> Resultado<Option<Box<dyn Origen + Send>>> {
             match datos.clone() {
                 Some(d) => Ok(Some(Box::new(Propio::new(d)))),
@@ -808,24 +852,9 @@ impl<'a> Interprete<'a> {
                 },
             }
         };
-        // Sin espacio, el de los componentes que traiga el JPEG.
-        let jpeg = match clave {
-            Some(r) => *self.cache.jpeg.entry(r).or_insert_with(|| doc.cabecera_jpeg(f)),
-            None => None,
-        };
-        let espacio = match (espacio, jpeg) {
-            (e, Some([_, _, n])) if alfa.is_none() && e.as_ref().is_none_or(|e| e.componentes() != n) => {
-                Some(Arc::new(match n {
-                    1 => Espacio::Gris,
-                    4 => Espacio::Cmyk,
-                    _ => Espacio::Rgb,
-                }))
-            }
-            (e, _) => e,
-        };
-        let Some(info) = Imagen::new(doc, &f.dic, espacio, jpeg) else { return Ok(None) };
+        let propias = jpeg.map(|c| (c.ancho.div_ceil(1 << red), c.alto.div_ceil(1 << red)));
+        let Some(info) = Imagen::new(doc, &f.dic, espacio, propias) else { return Ok(None) };
         let (w, h) = (info.ancho, info.alto);
-        let (pu, pv) = (m.a.hypot(m.b).max(1e-3), m.c.hypot(m.d).max(1e-3));
         let recto = m.b == 0.0 && m.c == 0.0;
         let girado = m.a == 0.0 && m.d == 0.0;
         let en_alfa = |t: Textura| -> Textura {
@@ -865,7 +894,7 @@ impl<'a> Interprete<'a> {
         // Entera si es pequeña; si no, a unos dos texeles por píxel.
         let entre = |n: usize, p: f64| if w * h > IMAGEN_CHICA { ((n as f64 / (2.0 * p)) as usize).max(1) } else { 1 };
         let entre = (entre(w, pu), entre(h, pv));
-        let clave = clave.map(|r| (r, alfa.is_some(), entre.0, entre.1));
+        let clave = clave.map(|r| (r, alfa.is_some(), red, entre.0, entre.1));
         let t = match clave.and_then(|k| self.cache.imagenes.get(&k)) {
             Some(t) => t.clone(),
             None => {
@@ -1079,4 +1108,24 @@ impl Pintor for Repetida {
             };
         }
     }
+}
+
+/// Añade un parámetro para el último filtro de una imagen, conservando los que haya.
+fn poner_parametro(doc: &Documento, d: &mut Dic, clave: &[u8], v: Objeto) -> Resultado<()> {
+    let filtros = d.get(b"Filter").map(|o| doc.resolver(o)).transpose()?;
+    let n = filtros.and_then(|f| f.como_array().map(|a| a.len())).unwrap_or(1).max(1);
+    let mut todos = match d.get(b"DecodeParms").map(|o| doc.resolver(o)).transpose()?.as_deref() {
+        Some(Objeto::Array(a)) => a.clone(),
+        Some(o) => vec![o.clone()],
+        None => vec![],
+    };
+    todos.resize(n, Objeto::Nulo);
+    let mut p = match &*doc.resolver(&todos[n - 1])? {
+        Objeto::Dic(p) => p.clone(),
+        _ => Dic::default(),
+    };
+    p.poner(Nombre::new(clave), v);
+    todos[n - 1] = Objeto::Dic(p);
+    d.poner(Nombre::new(b"DecodeParms"), Objeto::Array(todos));
+    Ok(())
 }

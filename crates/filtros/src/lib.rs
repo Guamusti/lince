@@ -5,12 +5,13 @@
 //! ser una bomba. Este crate no sabe nada de objetos PDF: quien lo usa traduce `/DecodeParms` a
 //! los parámetros de cada filtro.
 //!
-//! Están todos menos JPX.
+//! Están todos los de ISO 32000-1.
 
 mod ccitt;
 mod dct;
 mod flate;
 mod jbig2;
+mod jpx;
 mod mq;
 mod predictor;
 mod simples;
@@ -19,8 +20,23 @@ pub use ccitt::{Fax, ParametrosFax};
 pub use dct::{Dct, cabecera_jpeg};
 pub use flate::{Flate, inflar};
 pub use jbig2::Jbig2;
+pub use jpx::{Jpx, ParametrosJpx, cabecera_jpx};
 pub use predictor::{Parametros, Predictor};
 pub use simples::{A85, Bytes, Hex, Lzw, PorGolpes, Tiradas};
+
+/// Lo que dice la cabecera de una imagen JPEG o JPEG 2000.
+#[derive(Clone, Copy, Debug)]
+pub struct Cabecera {
+    pub ancho: usize,
+    pub alto: usize,
+    /// Canales de color, y cuántos hay contando los demás.
+    pub canales: usize,
+    pub todos: usize,
+    /// JPEG 2000: se pueden pedir menos canales y menos resolución.
+    pub jpx: bool,
+    /// Veces que se puede dejar en la mitad sin decodificarla entera.
+    pub niveles: u32,
+}
 
 /// Error de un filtro: un mensaje corto para el usuario.
 #[derive(Debug, Clone, PartialEq, Eq)]

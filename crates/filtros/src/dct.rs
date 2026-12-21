@@ -3,7 +3,7 @@
 //! Los coeficientes de un JPEG progresivo se guardan enteros; los secuenciales se decodifican y se
 //! entregan fila de bloques a fila de bloques.
 
-use crate::{ErrorFiltro, Origen, leer_todo};
+use crate::{Cabecera, ErrorFiltro, Origen, leer_todo};
 
 /// Bytes comprimidos y píxeles que se admiten.
 const TOPE_CRUDO: usize = 1 << 30;
@@ -559,8 +559,8 @@ fn muestras(b: &[i16], q: &[u16; 64], sal: &mut [u8], paso: usize) {
     }
 }
 
-/// Componentes de color de un JPEG, mirando solo su cabecera.
-pub fn cabecera_jpeg(d: &[u8]) -> Option<[usize; 3]> {
+/// Tamaño y componentes de un JPEG, mirando solo su cabecera.
+pub fn cabecera_jpeg(d: &[u8]) -> Option<Cabecera> {
     let mut p = 2;
     while p + 9 < d.len() {
         if d[p] != 0xff {
@@ -572,7 +572,9 @@ pub fn cabecera_jpeg(d: &[u8]) -> Option<[usize; 3]> {
             0x01 | 0xd0..=0xd8 => p += 2,
             0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf => {
                 let u16_en = |i: usize| u16::from_be_bytes([d[i], d[i + 1]]) as usize;
-                return Some([u16_en(p + 7), u16_en(p + 5), d[p + 9] as usize]);
+                let n = d[p + 9] as usize;
+                let (ancho, alto) = (u16_en(p + 7), u16_en(p + 5));
+                return Some(Cabecera { ancho, alto, canales: n, todos: n, jpx: false, niveles: 0 });
             }
             _ => p += 2 + u16::from_be_bytes([d[p + 2], d[p + 3]]) as usize,
         }

@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use filtros::{A85, Bytes, Dct, Fax, Flate, Hex, Jbig2, Lzw, Origen, Parametros, ParametrosFax, PorGolpes, Predictor, Tiradas};
+use filtros::{A85, Bytes, Dct, Fax, Flate, Hex, Jbig2, Jpx, Lzw, Origen, Parametros, ParametrosFax, ParametrosJpx, PorGolpes, Predictor, Tiradas};
 
 use crate::xref::leer_exacto;
 use crate::{Fuente, Objeto, Resultado, error};
@@ -65,6 +65,16 @@ pub fn aplicar_filtros(
                 };
                 Box::new(Jbig2::new(o, globales))
             }
+            // Estos parámetros no son de PDF: los pone el intérprete.
+            b"JPXDecode" => Box::new(Jpx::new(
+                o,
+                ParametrosJpx {
+                    opacidad: si(b"Opacidad"),
+                    indices: si(b"Indices"),
+                    colores: ent(b"Colores", 0).max(0) as usize,
+                    reduccion: ent(b"Reduccion", 0).clamp(0, 32) as u32,
+                },
+            )),
             b"Crypt" => o,
             otro => return Err(error!("filtro /{} sin implementar todavía", String::from_utf8_lossy(otro))),
         };

@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::ops::Deref;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use filtros::{EnMemoria, Origen, inflar, leer_todo};
+use filtros::{Cabecera, EnMemoria, Origen, inflar, leer_todo};
 
 use crate::cifrado::Cifrado;
 use crate::flujos::{aplicar_filtros, fin_con_largo};
@@ -599,24 +599,26 @@ impl Documento {
         })
     }
 
-    /// Ancho, alto y componentes de un stream cuyo último filtro es DCT.
-    pub fn cabecera_jpeg(&self, f: &Flujo) -> Option<[usize; 3]> {
+    /// La cabecera de imagen de un stream cuyo último filtro es DCT o JPX.
+    pub fn cabecera_imagen(&self, f: &Flujo) -> Option<Cabecera> {
         let filtro = self.resolver(f.dic.get(b"Filter")?).ok()?;
         let ultimo = match &*filtro {
             Objeto::Array(a) => self.resolver(a.last()?).ok()?.compartido(),
             o => Arc::new(o.clone()),
         };
-        (ultimo.es_nombre(b"DCTDecode") || ultimo.es_nombre(b"DCT")).then_some(())?;
+        let jpx = ultimo.es_nombre(b"JPXDecode");
+        (jpx || ultimo.es_nombre(b"DCTDecode") || ultimo.es_nombre(b"DCT")).then_some(())?;
         let mut o = match &*filtro {
             Objeto::Array(a) if a.len() > 1 => {
-                // Se quita el DCT y se aplica el resto.
+                // Se quita el último y se aplica el resto.
                 let mut dic = f.dic.clone();
                 dic.poner(crate::Nombre::new(b"Filter"), Objeto::Array(a[..a.len() - 1].to_vec()));
                 self.filtrar(self.flujo_crudo(f).ok()?, &dic).ok()?
             }
             _ => self.flujo_crudo(f).ok()?,
         };
-        let mut b = vec![0u8; 1 << 16];
+        // En JP2 puede ir antes un perfil de color.
+        let mut b = vec![0u8; if jpx { 1 << 22 } else { 1 << 16 }];
         let mut n = 0;
         while let Ok(k) = o.leer(&mut b[n..]) {
             n += k;
@@ -624,7 +626,7 @@ impl Documento {
                 break;
             }
         }
-        filtros::cabecera_jpeg(&b[..n])
+        if jpx { filtros::cabecera_jpx(&b[..n]) } else { filtros::cabecera_jpeg(&b[..n]) }
     }
 
     /// Un stream decodificado, en streaming.
