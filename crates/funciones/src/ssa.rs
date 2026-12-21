@@ -1,0 +1,601 @@
+//! Forma intermedia de una función tipo 4: un grafo de operaciones sin pila ni saltos.
+//!
+//! Al construirlo se normaliza (constantes plegadas, operandos conmutativos en orden, restas de
+//! constantes como sumas) para que dos formas de escribir lo mismo den los mismos nodos, y se lleva de
+//! cada valor un intervalo y si es entero seguro. Con eso, `compilar` parte el programa en tramos:
+//!
+//! - **bucles**: el mismo trozo repetido, que cada punto recorre a su ritmo (ver `bucle`);
+//! - **enteros pequeños**: todo exacto en f32, con el doble de puntos por registro;
+//! - **el resto**, en f64.
+
+use std::collections::HashMap;
+use std::ops::Range;
+
+use crate::bucle::{self, Bucle};
+use crate::maquina::Real;
+use crate::num::{Op, escalar};
+
+pub use crate::maquina::{Codigo, Reparto};
+use crate::maquina::{Abstracta, Cod, TOPE_REGS};
+
+/// Un valor: un nodo, una constante o una entrada, según los dos bits de arriba.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Id(u32);
+
+const ES_ENTRADA: u32 = 1 << 30;
+const ES_CTE: u32 = 1 << 31;
+pub const NADIE: Id = Id(u32::MAX);
+
+impl Id {
+    pub fn nodo(self) -> Option<usize> {
+        (self.0 < ES_ENTRADA).then_some(self.0 as usize)
+    }
+
+    pub fn de_nodo(i: usize) -> Id {
+        Id(i as u32)
+    }
+
+    fn cte(self) -> Option<usize> {
+        (self.0 & ES_CTE != 0 && self != NADIE).then_some((self.0 & !ES_CTE) as usize)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Tipo {
+    Entero,
+    Real,
+    Bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Nodo {
+    pub op: Op,
+    pub a: Id,
+    pub b: Id,
+    pub c: Id,
+}
+
+impl Nodo {
+    pub fn operandos(&self) -> [Id; 3] {
+        [self.a, self.b, self.c]
+    }
+}
+
+/// Lo que se sabe de un valor. `entero`: seguro que es un entero finito.
+#[derive(Debug, Clone, Copy)]
+struct Info {
+    min: f64,
+    max: f64,
+    entero: bool,
+}
+
+const NI_IDEA: Info = Info { min: f64::NEG_INFINITY, max: f64::INFINITY, entero: false };
+const EXACTO64: f64 = (1u64 << 53) as f64;
+const EXACTO32: f64 = (1u32 << 24) as f64;
+
+impl Info {
+    fn mayor(&self) -> f64 {
+        self.min.abs().max(self.max.abs())
+    }
+    fn cabe32(&self) -> bool {
+        self.entero && self.mayor() <= EXACTO32
+    }
+}
+
+pub struct Grafo {
+    pub nodos: Vec<Nodo>,
+    info: Vec<Info>,
+    ya: HashMap<Nodo, u32>,
+    ctes: Vec<f64>,
+    ya_ctes: HashMap<u64, u32>,
+    entradas: Vec<Info>,
+}
+
+fn conmuta(op: Op) -> bool {
+    matches!(
+        op,
+        Op::Suma | Op::Mul | Op::Igual | Op::Distinto | Op::Y | Op::O | Op::Xor | Op::YBits | Op::OBits | Op::XorBits
+    )
+}
+
+impl Grafo {
+    pub fn new(dominio: &[(f64, f64)]) -> Grafo {
+        Grafo {
+            nodos: Vec::new(),
+            info: Vec::new(),
+            ya: HashMap::new(),
+            ctes: Vec::new(),
+            ya_ctes: HashMap::new(),
+            entradas: dominio.iter().map(|&(min, max)| Info { min, max: max.max(min), entero: false }).collect(),
+        }
+    }
+
+    pub fn entrada(&self, i: usize) -> Id {
+        Id(i as u32 | ES_ENTRADA)
+    }
+
+    pub fn cte(&mut self, x: f64) -> Id {
+        let ctes = &mut self.ctes;
+        let i = *self.ya_ctes.entry(x.to_bits()).or_insert_with(|| {
+            ctes.push(x);
+            ctes.len() as u32 - 1
+        });
+        Id(i | ES_CTE)
+    }
+
+    pub fn constante_de(&self, v: Id) -> Option<f64> {
+        v.cte().map(|i| self.ctes[i])
+    }
+
+    fn info(&self, v: Id) -> Info {
+        if let Some(x) = self.constante_de(v) {
+            return if x.is_nan() { NI_IDEA } else { Info { min: x, max: x, entero: x.fract() == 0.0 } };
+        }
+        match v.nodo() {
+            Some(i) => self.info[i],
+            None => self.entradas[(v.0 & !ES_ENTRADA) as usize],
+        }
+    }
+
+    /// Si el valor es un entero y le caben `veces` sumas de `paso` sin perder exactitud.
+    pub fn acumula(&self, v: Id, paso: f64, veces: usize) -> bool {
+        let i = self.info(v);
+        i.entero && paso.fract() == 0.0 && i.mayor() + paso.abs() * veces as f64 <= EXACTO64 / 4.0
+    }
+
+    pub fn nodo(&mut self, op: Op, mut a: Id, mut b: Id) -> Id {
+        if let (Some(x), Some(y)) = (self.constante_de(a), self.constante_de(b)) {
+            return self.cte(escalar(op, x, y));
+        }
+        if op == Op::Resta
+            && let Some(k) = self.constante_de(b)
+        {
+            let k = self.cte(-k);
+            return self.nodo(Op::Suma, a, k);
+        }
+        // Las constantes son los identificadores más altos: quedan a la derecha.
+        if conmuta(op) && a > b {
+            std::mem::swap(&mut a, &mut b);
+        }
+        if op == Op::Mul && self.constante_de(b) == Some(1.0) {
+            return a;
+        }
+        if matches!(op, Op::Truncar | Op::Suelo | Op::Techo | Op::Redondeo) && self.info(a).entero {
+            return a;
+        }
+        let info = self.estimar(op, a, b);
+        self.meter(Nodo { op, a, b, c: NADIE }, info)
+    }
+
+    /// `c ? a : b`.
+    pub fn elegir(&mut self, c: Id, a: Id, b: Id) -> Id {
+        if a == b {
+            return a;
+        }
+        if let Some(k) = self.constante_de(c) {
+            return if k != 0.0 { a } else { b };
+        }
+        if let Some(i) = c.nodo()
+            && self.nodos[i].op == Op::No
+        {
+            return self.elegir(self.nodos[i].a, b, a);
+        }
+        let (x, y) = (self.info(a), self.info(b));
+        let info = Info { min: x.min.min(y.min), max: x.max.max(y.max), entero: x.entero && y.entero };
+        self.meter(Nodo { op: Op::Elegir, a, b, c }, info)
+    }
+
+    fn meter(&mut self, n: Nodo, info: Info) -> Id {
+        let nodos = &mut self.nodos;
+        let infos = &mut self.info;
+        Id(*self.ya.entry(n).or_insert_with(|| {
+            nodos.push(n);
+            infos.push(info);
+            nodos.len() as u32 - 1
+        }))
+    }
+
+    fn estimar(&self, op: Op, a: Id, b: Id) -> Info {
+        let (x, y) = (self.info(a), self.info(b));
+        let entre = |min: f64, max: f64, entero: bool| {
+            if min.is_nan() || max.is_nan() {
+                return NI_IDEA;
+            }
+            Info { min, max, entero: entero && min.abs().max(max.abs()) <= EXACTO64 }
+        };
+        let e = x.entero && y.entero;
+        match op {
+            Op::Suma => entre(x.min + y.min, x.max + y.max, e),
+            Op::Resta => entre(x.min - y.max, x.max - y.min, e),
+            Op::Mul => {
+                let p = [x.min * y.min, x.min * y.max, x.max * y.min, x.max * y.max];
+                if p.iter().any(|v| v.is_nan()) {
+                    return NI_IDEA;
+                }
+                entre(p.iter().copied().fold(f64::INFINITY, f64::min), p.iter().copied().fold(f64::NEG_INFINITY, f64::max), e)
+            }
+            Op::Neg => entre(-x.max, -x.min, x.entero),
+            Op::Abs => entre(if x.min > 0.0 { x.min } else { 0.0 }, x.mayor(), x.entero),
+            // Sin valores raros a la entrada, un redondeo da un entero.
+            Op::Truncar | Op::Suelo | Op::Techo | Op::Redondeo if self.finito(a) => {
+                entre(escalar(op, x.min, 0.0), escalar(op, x.max, 0.0), true)
+            }
+            Op::Mod if e && (y.min > 0.0 || y.max < 0.0) => {
+                let m = (y.mayor() - 1.0).min(x.mayor());
+                entre(if x.min < 0.0 { -m } else { 0.0 }, if x.max > 0.0 { m } else { 0.0 }, true)
+            }
+            Op::Igual | Op::Distinto | Op::Menor | Op::MenorIgual | Op::Y | Op::O | Op::Xor | Op::No => entre(0.0, 1.0, true),
+            _ => NI_IDEA,
+        }
+    }
+
+    /// Si es seguro que no es NaN ni infinito: un entero, o una entrada (que ya viene en su dominio).
+    fn finito(&self, v: Id) -> bool {
+        let i = self.info(v);
+        i.mayor() <= EXACTO64 && (i.entero || v.nodo().is_none())
+    }
+
+    /// Quita lo que no lleva a ninguna salida y vuelve a numerar.
+    fn podar(&mut self, salidas: &mut [Id]) {
+        let mut vivo = vec![false; self.nodos.len()];
+        for i in salidas.iter().filter_map(|s| s.nodo()) {
+            vivo[i] = true;
+        }
+        for i in (0..self.nodos.len()).rev() {
+            if vivo[i] {
+                self.nodos[i].operandos().iter().filter_map(|o| o.nodo()).for_each(|j| vivo[j] = true);
+            }
+        }
+        let mut nuevo = vec![0u32; self.nodos.len()];
+        let mut k = 0;
+        for i in 0..self.nodos.len() {
+            if vivo[i] {
+                let otro = |o: Id| o.nodo().map_or(o, |j| Id(nuevo[j]));
+                let n = self.nodos[i];
+                self.nodos[k] = Nodo { op: n.op, a: otro(n.a), b: otro(n.b), c: otro(n.c) };
+                self.info[k] = self.info[i];
+                nuevo[i] = k as u32;
+                k += 1;
+            }
+        }
+        self.nodos.truncate(k);
+        self.info.truncate(k);
+        for s in salidas {
+            if let Some(i) = s.nodo() {
+                *s = Id(nuevo[i]);
+            }
+        }
+    }
+
+    /// `None` si el programa tiene demasiados valores vivos a la vez.
+    pub fn compilar(mut self, mut salidas: Vec<Id>) -> Option<Compilado> {
+        self.ya = HashMap::new();
+        self.podar(&mut salidas);
+        let n = self.nodos.len();
+        let repes = bucle::buscar(&self.nodos, &salidas);
+
+        // Tramos: los bucles y, entre ellos, trozos en f32 o en f64.
+        let mut tramos: Vec<(Range<usize>, Clase)> = Vec::new();
+        let mut i = 0;
+        for r in repes.iter().map(Some).chain([None]) {
+            let fin = r.map_or(n, |r| r.cuerpo().start);
+            self.trocear(i..fin, &mut tramos);
+            if let Some(r) = r {
+                tramos.push((r.cuerpo().start..r.fin(), Clase::Bucle(*r)));
+                i = r.fin();
+            }
+        }
+
+        // Valores que pasan de un tramo a otro.
+        let mut de_tramo = vec![0u32; n];
+        for (k, (r, _)) in tramos.iter().enumerate() {
+            de_tramo[r.clone()].fill(k as u32);
+        }
+        let mut cruces = Cruces { de: HashMap::new(), n: self.entradas.len() };
+        for i in 0..self.entradas.len() {
+            cruces.de.insert(self.entrada(i), i);
+        }
+        for (k, (r, clase)) in tramos.iter().enumerate() {
+            let r = if let Clase::Bucle(b) = clase { b.cuerpo() } else { r.clone() };
+            for o in self.nodos[r].iter().flat_map(Nodo::operandos) {
+                if o.nodo().is_some_and(|j| de_tramo[j] != k as u32) {
+                    cruces.apuntar(o);
+                }
+            }
+        }
+        salidas.iter().filter(|s| s.nodo().is_some()).for_each(|&s| cruces.apuntar(s));
+        if cruces.n > TOPE_REGS {
+            return None;
+        }
+
+        let mut hechos = Vec::with_capacity(tramos.len());
+        for (r, clase) in tramos {
+            hechos.push(match clase {
+                Clase::F64 => Tramo::F64(self.recto(r, false, &cruces)?),
+                Clase::F32 => Tramo::F32(self.recto(r, true, &cruces)?),
+                Clase::Bucle(b) => Tramo::Bucle(Bucle::new(&self, b, &cruces)?),
+            });
+        }
+        let salidas = salidas
+            .iter()
+            .map(|s| match self.constante_de(*s) {
+                Some(k) => Err(k),
+                None => Ok(cruces.de[s]),
+            })
+            .collect();
+        Some(Compilado { tramos: hechos, valores: cruces.n, salidas })
+    }
+
+    fn cabe32(&self, i: usize) -> bool {
+        let n = &self.nodos[i];
+        let op = matches!(
+            n.op,
+            Op::Suma
+                | Op::Resta
+                | Op::Mul
+                | Op::Neg
+                | Op::Abs
+                | Op::Igual
+                | Op::Distinto
+                | Op::Menor
+                | Op::MenorIgual
+                | Op::Y
+                | Op::O
+                | Op::Xor
+                | Op::No
+                | Op::Elegir
+        ) || self.modulo(n).is_some();
+        op && self.info[i].cabe32() && n.operandos().iter().all(|&o| o == NADIE || self.info(o).cabe32())
+    }
+
+    /// `v mod p` con v ≥ 0 y p constante, si el cociente se puede redondear en f32.
+    fn modulo(&self, n: &Nodo) -> Option<f64> {
+        let p = self.constante_de(n.b).filter(|_| n.op == Op::Mod)?;
+        let v = self.info(n.a);
+        ((2.0..=EXACTO32).contains(&p) && v.min >= 0.0 && v.max / p < (1 << 21) as f64).then_some(p)
+    }
+
+    fn trocear(&self, r: Range<usize>, t: &mut Vec<(Range<usize>, Clase)>) {
+        const MINIMO: usize = 32;
+        let mut desde = r.start;
+        let mut i = r.start;
+        while i < r.end {
+            let ini = i;
+            while i < r.end && self.cabe32(i) {
+                i += 1;
+            }
+            if i - ini >= MINIMO {
+                if ini > desde {
+                    t.push((desde..ini, Clase::F64));
+                }
+                t.push((ini..i, Clase::F32));
+                desde = i;
+            }
+            i = i.max(ini + 1);
+        }
+        if r.end > desde {
+            t.push((desde..r.end, Clase::F64));
+        }
+    }
+
+    /// Instrucciones de unos nodos seguidos, aún con identificadores en vez de registros.
+    pub fn instrucciones(&self, r: Range<usize>) -> Vec<Abstracta> {
+        let mut v = Vec::with_capacity(r.len());
+        for i in r {
+            self.una(i, &mut v);
+        }
+        v
+    }
+
+    fn una(&self, i: usize, v: &mut Vec<Abstracta>) {
+        let n = &self.nodos[i];
+        let d = Id::de_nodo(i);
+        let (ka, kb) = (self.constante_de(n.a), self.constante_de(n.b));
+        if n.op == Op::Elegir {
+            for (o, k) in [(n.a, ka), (n.b, kb)] {
+                if let Some(k) = k {
+                    v.push(Abstracta { cod: Cod::Cte, d: o, o: [NADIE; 3], k, p: 0.0 });
+                }
+            }
+            v.push(Abstracta { cod: Cod::Elegir, d, o: [n.a, n.b, n.c], k: 0.0, p: 0.0 });
+            return;
+        }
+        let (cod, o, k) = match (ka, kb) {
+            (Some(k), _) => (Cod::KR(n.op), [n.b, NADIE, NADIE], k),
+            (_, Some(k)) => (Cod::RK(n.op), [n.a, NADIE, NADIE], k),
+            _ => (Cod::RR(n.op), [n.a, n.b, NADIE], 0.0),
+        };
+        v.push(Abstracta { cod, d, o, k, p: 0.0 });
+    }
+
+    /// Como `instrucciones`, para enteros exactos en f32: `a·b + c + k mod p` va en una sola, y los
+    /// restos que solo se usan para calcular otros con el mismo módulo se quedan sin normalizar.
+    fn instrucciones32(&self, r: Range<usize>, cruces: &Cruces) -> Vec<Abstracta> {
+        let ini = r.start;
+        let mut usos = vec![0u32; r.len()];
+        // Módulo al que va a parar el valor por todos sus usos: 0, no se sabe aún; NaN, no hay uno solo.
+        let mut acaba = vec![0f64; r.len()];
+        for i in r.clone().rev() {
+            let n = &self.nodos[i];
+            if cruces.de.contains_key(&Id::de_nodo(i)) {
+                acaba[i - ini] = f64::NAN;
+                usos[i - ini] += 2;
+            }
+            let positivos = || self.info(n.a).min >= 0.0 && self.info(n.b).min >= 0.0;
+            let deja = match n.op {
+                Op::Mod => self.modulo(n).unwrap_or(f64::NAN),
+                Op::Suma | Op::Mul if positivos() => acaba[i - ini],
+                _ => f64::NAN,
+            };
+            for j in n.operandos().iter().filter_map(|o| o.nodo()).filter(|&j| j >= ini) {
+                usos[j - ini] += 1;
+                let a = &mut acaba[j - ini];
+                *a = if *a == 0.0 || *a == deja { deja } else { f64::NAN };
+            }
+        }
+        let mut absorbido = vec![false; r.len()];
+        let mut fundidas: HashMap<usize, Abstracta> = HashMap::new();
+        for i in r.clone().rev() {
+            if let Some(p) = self.modulo(&self.nodos[i])
+                && let Some((o, k, dentro)) = self.fundir(self.nodos[i].a, ini, &usos)
+            {
+                dentro.iter().for_each(|&j| absorbido[j - ini] = true);
+                let cod = Cod::MulSumaMod { laxo: acaba[i - ini] == p };
+                fundidas.insert(i, Abstracta { cod, d: Id::de_nodo(i), o, k, p });
+            }
+        }
+        let mut v = Vec::with_capacity(r.len());
+        for i in r.filter(|i| !absorbido[i - ini]) {
+            if let Some(f) = fundidas.get(&i) {
+                v.push(*f);
+            } else if let Some(p) = self.modulo(&self.nodos[i]) {
+                let cod = Cod::Mod { laxo: acaba[i - ini] == p };
+                v.push(Abstracta { cod, d: Id::de_nodo(i), o: [self.nodos[i].a, NADIE, NADIE], k: 0.0, p });
+            } else {
+                self.una(i, &mut v);
+            }
+        }
+        v
+    }
+
+    /// Si `v` es una suma de un producto, un valor y constantes, todos positivos y sin más usos.
+    fn fundir(&self, v: Id, ini: usize, usos: &[u32]) -> Option<([Id; 3], f64, Vec<usize>)> {
+        let mut pend = vec![v];
+        let (mut prod, mut suelto, mut k) = (None, None, 0.0);
+        let mut dentro = Vec::new();
+        while let Some(o) = pend.pop() {
+            if let Some(x) = self.constante_de(o) {
+                k += x;
+                continue;
+            }
+            match o.nodo().filter(|&j| j >= ini && usos[j - ini] == 1).map(|j| (j, self.nodos[j])) {
+                Some((j, n)) if n.op == Op::Suma && self.info(n.a).min >= 0.0 && self.info(n.b).min >= 0.0 => {
+                    dentro.push(j);
+                    pend.extend([n.a, n.b]);
+                }
+                Some((j, n)) if n.op == Op::Mul && prod.is_none() && self.constante_de(n.b).is_none() => {
+                    dentro.push(j);
+                    prod = Some((n.a, n.b));
+                }
+                _ if suelto.is_none() => suelto = Some(o),
+                _ => return None,
+            }
+        }
+        let (a, b) = prod?;
+        Some(([a, b, suelto?], k, dentro))
+    }
+
+    fn recto(&self, r: Range<usize>, corto: bool, cruces: &Cruces) -> Option<Recto> {
+        let ins = if corto { self.instrucciones32(r.clone(), cruces) } else { self.instrucciones(r.clone()) };
+        let mut fuera: Vec<Id> = ins
+            .iter()
+            .flat_map(|i| i.o)
+            .filter(|&o| o != NADIE && self.constante_de(o).is_none() && o.nodo().is_none_or(|j| j < r.start))
+            .collect();
+        fuera.sort_unstable();
+        fuera.dedup();
+        let dejar: Vec<Id> = r.map(Id::de_nodo).filter(|i| cruces.de.contains_key(i)).collect();
+        let mut rep = Reparto::default();
+        let entran = fuera.iter().map(|&o| (cruces.de[&o], rep.fijar(o))).collect();
+        let codigo = rep.repartir(&ins, &dejar)?;
+        let salen = dejar.iter().map(|d| (rep.de[d], cruces.de[d])).collect();
+        Some(Recto { codigo, entran, salen })
+    }
+}
+
+enum Clase {
+    F64,
+    F32,
+    Bucle(bucle::Repeticion),
+}
+
+/// Qué valores se guardan entre tramos y en qué hueco.
+pub struct Cruces {
+    pub de: HashMap<Id, usize>,
+    n: usize,
+}
+
+impl Cruces {
+    fn apuntar(&mut self, v: Id) {
+        let n = &mut self.n;
+        self.de.entry(v).or_insert_with(|| {
+            *n += 1;
+            *n - 1
+        });
+    }
+}
+
+/// Un tramo que se hace de arriba abajo.
+struct Recto {
+    codigo: Codigo,
+    /// (valor, registro)
+    entran: Vec<(usize, u16)>,
+    /// (registro, valor)
+    salen: Vec<(u16, usize)>,
+}
+
+impl Recto {
+    fn evaluar<T: Real>(&self, n: usize, valores: &mut [Vec<f64>]) {
+        const LOTE: usize = 512;
+        let mut regs: Vec<Vec<T>> = self.codigo.registros(LOTE.min(n));
+        for ini in (0..n).step_by(LOTE) {
+            let m = LOTE.min(n - ini);
+            for &(v, r) in &self.entran {
+                pasar(&mut regs[r as usize][..m], &valores[v][ini..ini + m], T::de);
+            }
+            self.codigo.correr(&mut regs, m);
+            for &(r, v) in &self.salen {
+                pasar(&mut valores[v][ini..ini + m], &regs[r as usize][..m], T::a);
+            }
+        }
+    }
+}
+
+fn pasar<A, B: Copy>(d: &mut [A], s: &[B], f: impl Fn(B) -> A) {
+    for (d, &s) in d.iter_mut().zip(s) {
+        *d = f(s);
+    }
+}
+
+enum Tramo {
+    F64(Recto),
+    F32(Recto),
+    Bucle(Bucle),
+}
+
+pub struct Compilado {
+    tramos: Vec<Tramo>,
+    valores: usize,
+    /// Hueco de cada salida, o su valor si es constante.
+    salidas: Vec<Result<usize, f64>>,
+}
+
+impl Compilado {
+    pub fn bucles(&self) -> usize {
+        self.tramos.iter().filter(|t| matches!(t, Tramo::Bucle(_))).count()
+    }
+
+    pub fn evaluar(&self, n: usize, ent: &[Vec<f64>], sal: &mut [Vec<f64>]) {
+        const LOTE: usize = 4096;
+        let mut valores = vec![vec![0.0; LOTE.min(n)]; self.valores];
+        for ini in (0..n).step_by(LOTE) {
+            let m = LOTE.min(n - ini);
+            for (v, e) in valores.iter_mut().zip(ent) {
+                v[..m].copy_from_slice(&e[ini..ini + m]);
+            }
+            for t in &self.tramos {
+                match t {
+                    Tramo::F64(r) => r.evaluar::<f64>(m, &mut valores),
+                    Tramo::F32(r) => r.evaluar::<f32>(m, &mut valores),
+                    Tramo::Bucle(b) => b.evaluar(m, &mut valores),
+                }
+            }
+            for (s, d) in self.salidas.iter().zip(sal.iter_mut()) {
+                match s {
+                    Ok(v) => d[ini..ini + m].copy_from_slice(&valores[*v][..m]),
+                    Err(k) => d[ini..ini + m].fill(*k),
+                }
+            }
+        }
+    }
+}
