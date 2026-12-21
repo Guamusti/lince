@@ -233,7 +233,7 @@ impl Documento {
                 .and_then(|d| d.get(b"Predictor"))
                 .and_then(Objeto::como_entero)
                 .unwrap_or(1);
-            o = match nombre.0.as_slice() {
+            o = match nombre.bytes() {
                 b"FlateDecode" | b"Fl" => {
                     if predictor > 1 {
                         return Err(error!("FlateDecode con predictor {predictor}: llega en la fase 2"));

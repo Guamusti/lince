@@ -1,15 +1,51 @@
 //! Objetos PDF (ISO 32000-1, 7.3).
 
-/// Un nombre (`/Tipo`), con los escapes `#xx` ya resueltos.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
-pub struct Nombre(pub Vec<u8>);
+/// Un nombre (`/Tipo`), con los escapes `#xx` ya resueltos. Los cortos (casi todos) se guardan
+/// sin reservar memoria.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct Nombre(Repr);
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum Repr {
+    Corto { n: u8, b: [u8; 22] },
+    Largo(Box<[u8]>),
+}
+
+impl Default for Nombre {
+    fn default() -> Self {
+        Nombre::new(b"")
+    }
+}
 
 impl Nombre {
+    pub fn new(s: &[u8]) -> Self {
+        if s.len() <= 22 {
+            let mut b = [0u8; 22];
+            b[..s.len()].copy_from_slice(s);
+            Nombre(Repr::Corto { n: s.len() as u8, b })
+        } else {
+            Nombre(Repr::Largo(s.into()))
+        }
+    }
+    #[inline]
+    pub fn bytes(&self) -> &[u8] {
+        match &self.0 {
+            Repr::Corto { n, b } => &b[..*n as usize],
+            Repr::Largo(b) => b,
+        }
+    }
+    #[inline]
     pub fn es(&self, b: &[u8]) -> bool {
-        self.0 == b
+        self.bytes() == b
     }
     pub fn texto(&self) -> String {
-        String::from_utf8_lossy(&self.0).into_owned()
+        String::from_utf8_lossy(self.bytes()).into_owned()
+    }
+}
+
+impl std::fmt::Debug for Nombre {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "/{}", String::from_utf8_lossy(self.bytes()))
     }
 }
 
@@ -26,7 +62,7 @@ pub struct Dic(pub Vec<(Nombre, Objeto)>);
 
 impl Dic {
     pub fn get(&self, clave: &[u8]) -> Option<&Objeto> {
-        self.0.iter().rev().find(|(k, _)| k.0 == clave).map(|(_, v)| v)
+        self.0.iter().rev().find(|(k, _)| k.bytes() == clave).map(|(_, v)| v)
     }
     pub fn contiene(&self, clave: &[u8]) -> bool {
         self.get(clave).is_some()
@@ -111,6 +147,6 @@ impl Objeto {
         }
     }
     pub fn es_nombre(&self, b: &[u8]) -> bool {
-        matches!(self, Objeto::Nombre(n) if n.0 == b)
+        matches!(self, Objeto::Nombre(n) if n.es(b))
     }
 }

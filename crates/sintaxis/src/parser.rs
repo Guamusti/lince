@@ -1,8 +1,6 @@
 //! Parser de objetos sobre el lexer. Iterativo: los arrays y diccionarios anidados se apilan en
 //! una pila explícita con tope, nunca en la pila del sistema.
 
-use std::collections::VecDeque;
-
 use filtros::Origen;
 
 use crate::{Dic, Lexer, Nombre, Objeto, Ref, Resultado, Token, error};
@@ -17,34 +15,48 @@ enum Marco {
 
 pub struct Parser<O: Origen> {
     pub lexer: Lexer<O>,
-    vista: VecDeque<Token>,
+    /// Hasta dos tokens adelantados (para `n g R`), sin reservar memoria.
+    vista: [Option<Token>; 2],
+    nvista: usize,
     /// En los content streams no hay referencias: `1 0 R` no se busca.
     pub refs: bool,
 }
 
 impl<O: Origen> Parser<O> {
     pub fn new(lexer: Lexer<O>, refs: bool) -> Self {
-        Self { lexer, vista: VecDeque::with_capacity(2), refs }
+        Self { lexer, vista: [None, None], nvista: 0, refs }
     }
 
     pub fn token(&mut self) -> Resultado<Token> {
-        match self.vista.pop_front() {
-            Some(t) => Ok(t),
-            None => self.lexer.token(),
+        if self.nvista == 0 {
+            return self.lexer.token();
         }
+        let t = self.vista[0].take().expect("vista");
+        self.vista[0] = self.vista[1].take();
+        self.nvista -= 1;
+        Ok(t)
     }
 
     fn mirar(&mut self, i: usize) -> Resultado<&Token> {
-        while self.vista.len() <= i {
+        while self.nvista <= i {
             let t = self.lexer.token()?;
-            self.vista.push_back(t);
+            self.vista[self.nvista] = Some(t);
+            self.nvista += 1;
         }
-        Ok(&self.vista[i])
+        Ok(self.vista[i].as_ref().expect("vista"))
+    }
+
+    /// Devuelve un token a la cabeza de la vista.
+    fn devolver(&mut self, t: Token) {
+        debug_assert!(self.nvista < 2);
+        self.vista[1] = self.vista[0].take();
+        self.vista[0] = Some(t);
+        self.nvista += 1;
     }
 
     /// Si hay tokens adelantados (para saber dónde está de verdad el lexer).
     pub fn hay_vista(&self) -> bool {
-        !self.vista.is_empty()
+        self.nvista > 0
     }
 
     /// Lee un objeto completo.
@@ -116,7 +128,7 @@ impl<O: Origen> Parser<O> {
                         return Err(error!("se esperaba un objeto y llegó «{}»", String::from_utf8_lossy(p.bytes())));
                     } else if p.es(b"endobj") || p.es(b"stream") || p.es(b"obj") {
                         // Un objeto sin cerrar que se come al siguiente: se cierra aquí.
-                        self.vista.push_front(Token::Palabra(p));
+                        self.devolver(Token::Palabra(p));
                         t = Token::Fin;
                         continue;
                     } else {
@@ -202,7 +214,7 @@ mod tests {
     fn sin_cerrar_se_cierra() {
         assert_eq!(parse(b"<</A [1 2"), {
             let mut d = Dic::default();
-            d.insertar(Nombre(b"A".to_vec()), Objeto::Array(vec![Objeto::Entero(1), Objeto::Entero(2)]));
+            d.insertar(Nombre::new(b"A"), Objeto::Array(vec![Objeto::Entero(1), Objeto::Entero(2)]));
             Objeto::Dic(d)
         });
     }

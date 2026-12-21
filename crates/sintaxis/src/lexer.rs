@@ -22,6 +22,20 @@ impl Palabra {
         }
         p
     }
+    /// Como `new`, pero una palabra de más de 23 bytes queda marcada como larga.
+    #[inline]
+    fn new_o_larga(s: &[u8]) -> Self {
+        let mut p = Palabra { b: [0; 23], n: 0 };
+        if s.len() <= 23 {
+            p.b[..s.len()].copy_from_slice(s);
+            p.n = s.len() as u8;
+        } else {
+            p.b.copy_from_slice(&s[..23]);
+            p.n = 255;
+        }
+        p
+    }
+
     #[inline]
     fn empujar(&mut self, c: u8) {
         // Una palabra de más de 23 bytes no es ningún operador: se trunca y no coincidirá con
@@ -68,19 +82,71 @@ pub enum Token {
     Fin,
 }
 
-#[inline]
-pub fn es_blanco(c: u8) -> bool {
-    matches!(c, b' ' | b'\n' | b'\r' | b'\t' | 0x0c | 0x00)
-}
+/// Clase de cada byte: 0 regular, 1 blanco, 2 delimitador.
+const CLASE: [u8; 256] = {
+    let mut t = [0u8; 256];
+    let blancos = [b' ', b'\n', b'\r', b'\t', 0x0c, 0x00];
+    let mut i = 0;
+    while i < blancos.len() {
+        t[blancos[i] as usize] = 1;
+        i += 1;
+    }
+    let delim = b"()<>[]{}/%";
+    let mut i = 0;
+    while i < delim.len() {
+        t[delim[i] as usize] = 2;
+        i += 1;
+    }
+    t
+};
 
 #[inline]
-pub fn es_delimitador(c: u8) -> bool {
-    matches!(c, b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%')
+pub fn es_blanco(c: u8) -> bool {
+    CLASE[c as usize] == 1
 }
 
 #[inline]
 pub fn es_regular(c: u8) -> bool {
-    !es_blanco(c) && !es_delimitador(c)
+    CLASE[c as usize] == 0
+}
+
+/// Longitud del token regular al principio de `v`, si termina dentro de `v` (le sigue un
+/// blanco o un delimitador). Si llega al final de la ventana no se sabe dónde acaba: `None`.
+#[inline]
+fn regular_en(v: &[u8]) -> Option<usize> {
+    v.iter().position(|&c| CLASE[c as usize] != 0)
+}
+
+/// Número entero o real escrito sin rarezas (`-12`, `3.25`, `.5`): la ruta rápida. Cualquier
+/// otra forma devuelve `None` y la lee el camino normal.
+#[inline]
+fn numero_simple(t: &[u8]) -> Option<Token> {
+    let (neg, cifras) = match t.first()? {
+        b'-' => (true, &t[1..]),
+        b'+' => (false, &t[1..]),
+        _ => (false, t),
+    };
+    if cifras.is_empty() || cifras.len() > 18 {
+        return None;
+    }
+    let mut entero: i64 = 0;
+    let mut punto = None;
+    for (i, &c) in cifras.iter().enumerate() {
+        match c {
+            b'0'..=b'9' => entero = entero * 10 + (c - b'0') as i64,
+            b'.' if punto.is_none() => punto = Some(i),
+            _ => return None,
+        }
+    }
+    match punto {
+        None => Some(Token::Entero(if neg { -entero } else { entero })),
+        Some(_) if cifras.len() == 1 => None, // "." suelto
+        Some(_) => {
+            // Redondeo correcto: lo hace la biblioteca estándar.
+            let v: f64 = std::str::from_utf8(cifras).ok()?.parse().ok()?;
+            Some(Token::Real(if neg { -v } else { v }))
+        }
+    }
 }
 
 fn hex(c: u8) -> Option<u8> {
@@ -135,10 +201,29 @@ impl<O: Origen> Lexer<O> {
             self.saltar_blancos()?;
             let Some(c) = self.lector.mirar()? else { return Ok(Token::Fin) };
             return Ok(match c {
-                b'0'..=b'9' | b'+' | b'-' | b'.' => self.numero()?,
+                b'0'..=b'9' | b'+' | b'-' | b'.' => {
+                    let v = self.lector.ventana();
+                    if let Some(n) = regular_en(v)
+                        && let Some(t) = numero_simple(&v[..n])
+                    {
+                        self.lector.consumir(n);
+                        t
+                    } else {
+                        self.numero()?
+                    }
+                }
                 b'/' => {
-                    self.lector.avanzar();
-                    Token::Nombre(self.nombre()?)
+                    let v = &self.lector.ventana()[1..];
+                    if let Some(n) = regular_en(v)
+                        && !v[..n].contains(&b'#')
+                    {
+                        let nombre = Nombre::new(&v[..n]);
+                        self.lector.consumir(n + 1);
+                        Token::Nombre(nombre)
+                    } else {
+                        self.lector.avanzar();
+                        Token::Nombre(self.nombre()?)
+                    }
                 }
                 b'(' => {
                     self.lector.avanzar();
@@ -183,6 +268,12 @@ impl<O: Origen> Lexer<O> {
                     continue; // ')' suelto: se ignora
                 }
                 _ => {
+                    let v = self.lector.ventana();
+                    if let Some(n) = regular_en(v) {
+                        let p = Palabra::new_o_larga(&v[..n]);
+                        self.lector.consumir(n);
+                        return Ok(Token::Palabra(p));
+                    }
                     let mut p = Palabra::new(b"");
                     while let Some(c) = self.lector.mirar()? {
                         if !es_regular(c) {
@@ -289,7 +380,7 @@ impl<O: Origen> Lexer<O> {
                 v.push(c);
             }
         }
-        Ok(Nombre(v))
+        Ok(Nombre::new(&v))
     }
 
     fn cadena(&mut self) -> Resultado<Vec<u8>> {
@@ -433,12 +524,12 @@ mod tests {
             t,
             vec![
                 Token::AbreDic,
-                Token::Nombre(Nombre(b"A".to_vec())),
+                Token::Nombre(Nombre::new(b"A")),
                 Token::AbreArray,
                 Token::Entero(1),
                 Token::Entero(2),
                 Token::CierraArray,
-                Token::Nombre(Nombre(b"B C".to_vec())),
+                Token::Nombre(Nombre::new(b"B C")),
                 Token::Cadena(b"x".to_vec()),
                 Token::CierraDic,
                 Token::Palabra(Palabra::new(b"re")),
@@ -459,7 +550,7 @@ mod tests {
     fn sin_cerrar_no_revienta() {
         assert_eq!(tokens(b"(abc"), vec![Token::Cadena(b"abc".to_vec())]);
         assert_eq!(tokens(b"<ab"), vec![Token::Cadena(vec![0xab])]);
-        assert_eq!(tokens(b"/"), vec![Token::Nombre(Nombre(vec![]))]);
+        assert_eq!(tokens(b"/"), vec![Token::Nombre(Nombre::new(b""))]);
     }
 
     #[test]
@@ -478,7 +569,7 @@ mod tests {
         }
         let mut lx = Lexer::new(Lector::new(Goteo(b"12.5 /Nom (c) re"), 0));
         assert_eq!(lx.token().expect("t"), Token::Real(12.5));
-        assert_eq!(lx.token().expect("t"), Token::Nombre(Nombre(b"Nom".to_vec())));
+        assert_eq!(lx.token().expect("t"), Token::Nombre(Nombre::new(b"Nom")));
         assert_eq!(lx.token().expect("t"), Token::Cadena(b"c".to_vec()));
         assert_eq!(lx.token().expect("t"), Token::Palabra(Palabra::new(b"re")));
         assert_eq!(lx.token().expect("t"), Token::Fin);

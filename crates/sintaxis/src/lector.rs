@@ -20,7 +20,12 @@ pub struct Lector<O: Origen> {
 impl<O: Origen> Lector<O> {
     /// `base` es la posición absoluta del primer byte que dará el origen (0 en un stream).
     pub fn new(origen: O, base: u64) -> Self {
-        Self { origen, buf: vec![0u8; TAM].into_boxed_slice(), ini: 0, fin: 0, base, agotado: false }
+        Self::con_capacidad(origen, base, TAM)
+    }
+
+    /// Con un búfer de `tam` bytes: pequeño para objetos sueltos, grande para streams.
+    pub fn con_capacidad(origen: O, base: u64, tam: usize) -> Self {
+        Self { origen, buf: vec![0u8; tam.max(16)].into_boxed_slice(), ini: 0, fin: 0, base, agotado: false }
     }
 
     /// El origen del que se lee.

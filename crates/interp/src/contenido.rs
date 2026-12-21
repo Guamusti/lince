@@ -124,7 +124,7 @@ impl Interprete<'_> {
     }
 
     fn espacio(&mut self, trazo: bool) {
-        let e = match self.operandos.last().and_then(Objeto::como_nombre).map(|n| n.0.as_slice()) {
+        let e = match self.operandos.last().and_then(Objeto::como_nombre).map(|n| n.bytes()) {
             Some(b"DeviceGray" | b"G") => Espacio::Gris,
             Some(b"DeviceRGB" | b"RGB") => Espacio::Rgb,
             Some(b"DeviceCMYK" | b"CMYK") => Espacio::Cmyk,

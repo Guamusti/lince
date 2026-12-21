@@ -58,7 +58,7 @@ impl Xref {
             siguiente = trailer.get(b"Prev").and_then(Objeto::como_entero).and_then(|p| u64::try_from(p).ok());
             // Las claves del trailer más nuevo mandan; las viejas solo rellenan huecos.
             for (k, v) in trailer.0 {
-                if !xref.trailer.contiene(&k.0) && !k.es(b"Prev") {
+                if !xref.trailer.contiene(k.bytes()) && !k.es(b"Prev") {
                     xref.trailer.insertar(k, v);
                 }
             }
