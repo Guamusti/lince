@@ -178,6 +178,11 @@ impl Bucle {
         Some(Bucle { codigo, veces: veces as u32, entran, estado, contadores: cuentan.len(), salen })
     }
 
+    pub fn resumen(&self) -> String {
+        let (e, c) = (self.estado.len() - self.contadores, self.contadores);
+        format!("{} × {}, estado {e} y {c} contadores", self.veces, self.codigo.resumen())
+    }
+
     pub fn evaluar(&self, n: usize, valores: &mut [Vec<f64>]) {
         let mut regs: Vec<Vec<f64>> = self.codigo.registros(ANCHO);
         let puros = self.estado.len() - self.contadores;

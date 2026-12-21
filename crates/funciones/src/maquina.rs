@@ -146,24 +146,35 @@ macro_rules! real {
 real!(f32, 12_582_912.0);
 real!(f64, 6_755_399_441_055_744.0);
 
-#[inline(always)]
+/// Los registros se recorren por bloques enteros: el último se calcula aunque sobren puntos, que no lee nadie.
+pub const BLOQUE: usize = 16;
+
+// Cada bucle va en su propia función, con tiras de la misma longitud: dentro de `correr`, que es enorme, el
+// compilador no siempre los vectoriza.
+#[inline(never)]
 fn dos<T: Real>(d: &mut [T], a: &[T], b: &[T], f: impl Fn(T, T) -> T) {
-    for ((d, &a), &b) in d.iter_mut().zip(a).zip(b) {
-        *d = f(a, b);
+    let n = d.len() / BLOQUE * BLOQUE;
+    let (d, a, b) = (&mut d[..n], &a[..n], &b[..n]);
+    for i in 0..n {
+        d[i] = f(a[i], b[i]);
     }
 }
 
-#[inline(always)]
+#[inline(never)]
 fn una<T: Real>(d: &mut [T], a: &[T], f: impl Fn(T) -> T) {
-    for (d, &a) in d.iter_mut().zip(a) {
-        *d = f(a);
+    let n = d.len() / BLOQUE * BLOQUE;
+    let (d, a) = (&mut d[..n], &a[..n]);
+    for i in 0..n {
+        d[i] = f(a[i]);
     }
 }
 
-#[inline(always)]
+#[inline(never)]
 fn tres<T: Real>(d: &mut [T], [a, b, c]: [&[T]; 3], f: impl Fn(T, T, T) -> T) {
-    for (((d, &a), &b), &c) in d.iter_mut().zip(a).zip(b).zip(c) {
-        *d = f(a, b, c);
+    let n = d.len() / BLOQUE * BLOQUE;
+    let (d, a, b, c) = (&mut d[..n], &a[..n], &b[..n], &c[..n]);
+    for i in 0..n {
+        d[i] = f(a[i], b[i], c[i]);
     }
 }
 
@@ -184,12 +195,17 @@ fn normal<T: Real>(r: T, p: T) -> T {
 }
 
 impl Codigo {
+    pub fn resumen(&self) -> String {
+        format!("{} instrucciones, {} registros", self.ins.len(), self.regs)
+    }
+
     pub fn registros<T: Real>(&self, ancho: usize) -> Vec<Vec<T>> {
-        vec![vec![T::default(); ancho]; self.regs]
+        vec![vec![T::default(); ancho.next_multiple_of(BLOQUE)]; self.regs]
     }
 
     /// Ejecuta todo sobre los `n` primeros puntos de cada registro.
     pub fn correr<T: Real>(&self, regs: &mut [Vec<T>], n: usize) {
+        let n = n.next_multiple_of(BLOQUE);
         let bit = |v: bool| if v { T::UNO } else { T::default() };
         for i in &self.ins {
             let mut dst = std::mem::take(&mut regs[i.d as usize]);

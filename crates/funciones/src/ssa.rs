@@ -571,6 +571,16 @@ pub struct Compilado {
 }
 
 impl Compilado {
+    /// Tramos y cuántas instrucciones y registros lleva cada uno.
+    pub fn resumen(&self) -> String {
+        let v = self.tramos.iter().map(|t| match t {
+            Tramo::F64(r) => format!("f64({})", r.codigo.resumen()),
+            Tramo::F32(r) => format!("f32({})", r.codigo.resumen()),
+            Tramo::Bucle(b) => format!("bucle({})", b.resumen()),
+        });
+        v.collect::<Vec<_>>().join(" ")
+    }
+
     pub fn bucles(&self) -> usize {
         self.tramos.iter().filter(|t| matches!(t, Tramo::Bucle(_))).count()
     }

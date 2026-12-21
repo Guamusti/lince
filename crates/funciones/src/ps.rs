@@ -308,6 +308,11 @@ impl Programa {
     }
 
     #[doc(hidden)]
+    pub fn resumen(&self) -> String {
+        self.compilado.as_ref().map_or("intérprete".into(), Compilado::resumen)
+    }
+
+    #[doc(hidden)]
     pub fn bucles(&self) -> usize {
         self.compilado.as_ref().map_or(0, Compilado::bucles)
     }
