@@ -1,4 +1,4 @@
-use crate::Punto;
+use crate::{Caja, Matriz, Punto};
 
 /// Un path ya en coordenadas de dispositivo (píxeles), con las curvas aplanadas.
 #[derive(Debug, Clone, Default)]
@@ -8,6 +8,9 @@ pub struct Trayecto {
     /// Subpaths: (inicio, fin) en `puntos`, y si se cerró con `h`.
     pub subs: Vec<(usize, usize, bool)>,
     abierto: Option<usize>,
+    /// Marca los puntos interiores de las curvas aplanadas: ahí un trazo no lleva unión. Vacío si
+    /// el path no tiene curvas (y si no, tan largo como `puntos` o más corto: lo que falta, `false`).
+    suaves: Vec<bool>,
 }
 
 /// Tolerancia de aplanado de curvas, en píxeles.
@@ -26,6 +29,7 @@ impl Trayecto {
 
     pub fn vaciar(&mut self) {
         self.puntos.clear();
+        self.suaves.clear();
         self.subs.clear();
         self.abierto = None;
     }
@@ -45,6 +49,7 @@ impl Trayecto {
             return;
         }
         self.cerrar_sub(false);
+        self.suaves.truncate(self.puntos.len());
         self.abierto = Some(self.puntos.len());
         self.puntos.push(p);
     }
@@ -73,6 +78,10 @@ impl Trayecto {
         let m = dd(p0, p1, p2).max(dd(p1, p2, p3));
         let n = (0.75 * m / TOLERANCIA).sqrt().ceil();
         let n = if n.is_finite() { n.clamp(1.0, TOPE_SEGMENTOS) as usize } else { 1 };
+        if n > 1 {
+            self.suaves.resize(self.puntos.len(), false);
+            self.suaves.resize(self.puntos.len() + n - 1, true);
+        }
         for i in 1..n {
             let t = i as f64 / n as f64;
             let u = 1.0 - t;
@@ -104,5 +113,42 @@ impl Trayecto {
     /// Recorre los subpaths como listas de puntos.
     pub fn subtrayectos(&self) -> impl Iterator<Item = (&[Punto], bool)> {
         self.subs.iter().map(|&(i, f, c)| (&self.puntos[i..f], c))
+    }
+
+    /// Si el punto `i` es interior de una curva aplanada.
+    pub fn suave(&self, i: usize) -> bool {
+        self.suaves.get(i).copied().unwrap_or(false)
+    }
+
+    /// Añade un polígono cerrado.
+    pub fn poligono(&mut self, pts: impl IntoIterator<Item = Punto>) {
+        self.cerrar_sub(false);
+        let ini = self.puntos.len();
+        self.puntos.extend(pts);
+        if self.puntos.len() > ini {
+            self.subs.push((ini, self.puntos.len(), true));
+        }
+    }
+
+    pub fn rectangulo(&mut self, c: &Caja) {
+        self.poligono(c.esquinas());
+    }
+
+    /// El mismo path con todos los puntos transformados (las curvas ya están aplanadas).
+    pub fn transformado(&self, m: &Matriz) -> Trayecto {
+        Trayecto {
+            puntos: self.puntos.iter().map(|&p| m.aplicar(p)).collect(),
+            subs: self.subs.clone(),
+            abierto: self.abierto,
+            suaves: self.suaves.clone(),
+        }
+    }
+
+    pub fn caja(&self) -> Caja {
+        let mut c = Caja::VACIA;
+        for &p in &self.puntos {
+            c.meter(p);
+        }
+        c
     }
 }

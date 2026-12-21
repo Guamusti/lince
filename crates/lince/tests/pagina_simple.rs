@@ -105,7 +105,7 @@ fn lo_que_no_se_dibuja_se_avisa_y_no_rompe() {
     let img = abrir(pdf).dibujar(1, 10).expect("dibujar");
     assert_eq!(px(&img, 1, 8), [255, 0, 0]);
     assert!(img.avisos.contains("texto (fase 7)"));
-    assert!(img.avisos.contains("trazos (fase 3)"));
+
 }
 
 #[test]

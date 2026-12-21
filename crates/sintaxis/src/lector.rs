@@ -39,6 +39,11 @@ impl<O: Origen> Lector<O> {
         self.buf
     }
 
+    /// Devuelve el origen.
+    pub fn soltar_origen(self) -> O {
+        self.origen
+    }
+
     /// El origen del que se lee.
     pub fn origen(&self) -> &O {
         &self.origen

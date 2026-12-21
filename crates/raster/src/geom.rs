@@ -14,6 +14,74 @@ impl Punto {
     }
 }
 
+/// Un rectángulo alineado con los ejes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Caja {
+    pub x0: f64,
+    pub y0: f64,
+    pub x1: f64,
+    pub y1: f64,
+}
+
+impl Caja {
+    pub const VACIA: Caja =
+        Caja { x0: f64::INFINITY, y0: f64::INFINITY, x1: f64::NEG_INFINITY, y1: f64::NEG_INFINITY };
+    pub const TODO: Caja =
+        Caja { x0: f64::NEG_INFINITY, y0: f64::NEG_INFINITY, x1: f64::INFINITY, y1: f64::INFINITY };
+
+    pub const fn new(x0: f64, y0: f64, x1: f64, y1: f64) -> Self {
+        Self { x0, y0, x1, y1 }
+    }
+    #[inline]
+    pub fn meter(&mut self, p: Punto) {
+        self.x0 = self.x0.min(p.x);
+        self.y0 = self.y0.min(p.y);
+        self.x1 = self.x1.max(p.x);
+        self.y1 = self.y1.max(p.y);
+    }
+    pub fn es_vacia(&self) -> bool {
+        // Escrito así para que un NaN cuente como vacía.
+        !(self.x0 <= self.x1 && self.y0 <= self.y1)
+    }
+    pub fn cortar(&self, o: &Caja) -> Caja {
+        Caja { x0: self.x0.max(o.x0), y0: self.y0.max(o.y0), x1: self.x1.min(o.x1), y1: self.y1.min(o.y1) }
+    }
+    pub fn unir(&self, o: &Caja) -> Caja {
+        Caja { x0: self.x0.min(o.x0), y0: self.y0.min(o.y0), x1: self.x1.max(o.x1), y1: self.y1.max(o.y1) }
+    }
+    pub fn crecer(&self, d: f64) -> Caja {
+        Caja { x0: self.x0 - d, y0: self.y0 - d, x1: self.x1 + d, y1: self.y1 + d }
+    }
+    pub fn toca(&self, o: &Caja) -> bool {
+        self.x0 <= o.x1 && o.x0 <= self.x1 && self.y0 <= o.y1 && o.y0 <= self.y1
+    }
+    pub fn contiene(&self, o: &Caja) -> bool {
+        self.x0 <= o.x0 && self.y0 <= o.y0 && self.x1 >= o.x1 && self.y1 >= o.y1
+    }
+    pub fn ancho(&self) -> f64 {
+        self.x1 - self.x0
+    }
+    pub fn alto(&self) -> f64 {
+        self.y1 - self.y0
+    }
+    pub fn esquinas(&self) -> [Punto; 4] {
+        [
+            Punto::new(self.x0, self.y0),
+            Punto::new(self.x1, self.y0),
+            Punto::new(self.x1, self.y1),
+            Punto::new(self.x0, self.y1),
+        ]
+    }
+    /// Caja de la imagen de esta por una matriz.
+    pub fn por(&self, m: &Matriz) -> Caja {
+        let mut c = Caja::VACIA;
+        for p in self.esquinas() {
+            c.meter(m.aplicar(p));
+        }
+        c
+    }
+}
+
 /// Matriz afín de PDF `[a b c d e f]`: (x, y) ↦ (a·x + c·y + e, b·x + d·y + f).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Matriz {
@@ -41,6 +109,64 @@ impl Matriz {
     #[inline]
     pub fn aplicar(&self, p: Punto) -> Punto {
         Punto { x: self.a * p.x + self.c * p.y + self.e, y: self.b * p.x + self.d * p.y + self.f }
+    }
+
+    /// La parte lineal, sin traslación.
+    #[inline]
+    pub fn vector(&self, p: Punto) -> Punto {
+        Punto { x: self.a * p.x + self.c * p.y, y: self.b * p.x + self.d * p.y }
+    }
+
+    pub const fn escala(s: f64) -> Self {
+        Self { a: s, b: 0.0, c: 0.0, d: s, e: 0.0, f: 0.0 }
+    }
+
+    pub const fn mover(x: f64, y: f64) -> Self {
+        Self { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: x, f: y }
+    }
+
+    pub fn det(&self) -> f64 {
+        self.a * self.d - self.b * self.c
+    }
+
+    pub fn es_finita(&self) -> bool {
+        [self.a, self.b, self.c, self.d, self.e, self.f].iter().all(|v| v.is_finite())
+    }
+
+    /// `None` si no tiene inversa (aplasta el plano).
+    pub fn inversa(&self) -> Option<Matriz> {
+        let d = self.det();
+        let i = 1.0 / d;
+        if d == 0.0 || !i.is_finite() || !self.es_finita() {
+            return None;
+        }
+        Some(Matriz {
+            a: self.d * i,
+            b: -self.b * i,
+            c: -self.c * i,
+            d: self.a * i,
+            e: (self.c * self.f - self.d * self.e) * i,
+            f: (self.b * self.e - self.a * self.f) * i,
+        })
+    }
+
+    /// Cuánto agranda como mucho una longitud (norma espectral).
+    pub fn escala_max(&self) -> f64 {
+        let (e, f) = ((self.a + self.d) * 0.5, (self.a - self.d) * 0.5);
+        let (g, h) = ((self.b + self.c) * 0.5, (self.b - self.c) * 0.5);
+        e.hypot(h) + f.hypot(g)
+    }
+
+    /// Escala media: raíz del factor de área.
+    pub fn escala_media(&self) -> f64 {
+        self.det().abs().sqrt()
+    }
+
+    /// Giro y escala uniforme, sin sesgo (con o sin reflejo).
+    pub fn es_semejanza(&self) -> bool {
+        let e = 1e-9 * (self.a.abs() + self.b.abs() + self.c.abs() + self.d.abs());
+        ((self.a - self.d).abs() <= e && (self.b + self.c).abs() <= e)
+            || ((self.a + self.d).abs() <= e && (self.b - self.c).abs() <= e)
     }
 
     /// `m` aplicada primero y luego `self`: es lo que hace `cm` con la CTM (CTM' = m × CTM).

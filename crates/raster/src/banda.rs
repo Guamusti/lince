@@ -1,0 +1,696 @@
+//! Pinta una lista de dibujo en una banda de filas, y reparte las bandas entre los hilos.
+
+use std::sync::{Arc, Mutex};
+
+use crate::cobertura::Escaner;
+use crate::lista::{Capa, Celda, Forma, Geo, Grupo, Lista, Op, RellenoPatron, Tinta};
+use crate::mezcla::{Px, componer, normal};
+use crate::recorte::{Corte, Nivel, Tmp};
+use crate::{Caja, Matriz, Punto, Regla};
+
+/// Reparte `n` tareas independientes; vuelve cuando han terminado todas.
+pub type Reparto<'a> = &'a (dyn Fn(usize, &(dyn Fn(usize) + Sync)) + 'a);
+
+/// Filas por banda.
+const FILAS: usize = 16;
+/// Muestras por lado de cada píxel al pintar mosaicos pequeños: las piezas de una celda se tapan unas
+/// a otras, y componer coberturas parciales dejaría ver el fondo por las juntas.
+const SS: usize = 4;
+/// Celdas proyectadas a menos de estos píxeles (de la banda en la que se pinta, casi siempre la
+/// sobremuestreada) se sustituyen por su color medio.
+const CELDA_MIN: f64 = 1.0;
+/// Celdas proyectadas a más de esto se pintan sin sobremuestrear.
+const CELDA_GRANDE: f64 = 64.0;
+/// Celdas dibujadas una a una por relleno y banda, como mucho.
+const TOPE_CELDAS: f64 = 4e6;
+/// Un color liso opaco sobre al menos estos píxeles se deja pendiente.
+const PEND_MIN: usize = 16;
+/// Lado al que se dibuja una celda para calcular su color medio.
+const LADO_MEDIA: usize = 240;
+
+/// Memoria de trabajo de un hilo.
+#[derive(Default)]
+pub struct Taller {
+    esc: Escaner,
+    corte: Corte,
+    tmp: Tmp,
+    colores: Vec<Px>,
+    /// No dibujar celdas anidadas: solo su color medio.
+    solo_medias: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Pend {
+    a: u32,
+    b: u32,
+    c: [f32; 3],
+}
+
+struct Banda<'a> {
+    /// Origen en píxeles del dispositivo.
+    x0: usize,
+    y0: usize,
+    ancho: usize,
+    alto: usize,
+    px: &'a mut [Px],
+    /// Lo que hay debajo de un grupo no aislado.
+    fondo: Option<Vec<Px>>,
+    /// Un tramo opaco y liso por fila que aún no se ha escrito: si otro lo tapa, no hace falta.
+    pend: Vec<Option<Pend>>,
+    niveles: Vec<Nivel>,
+    prof: u32,
+    /// Ya sobremuestreada.
+    fina: bool,
+}
+
+impl<'a> Banda<'a> {
+    fn new(x0: usize, y0: usize, ancho: usize, alto: usize, px: &'a mut [Px]) -> Self {
+        Banda { x0, y0, ancho, alto, px, fondo: None, pend: vec![None; alto], niveles: vec![], prof: 0, fina: false }
+    }
+
+    /// Ventana en la que se puede pintar.
+    fn ventana(&self) -> (usize, usize, usize, usize) {
+        self.niveles.last().map_or((0, 0, self.ancho, self.alto), |n| (n.x0, n.y0, n.x1, n.y1))
+    }
+
+    /// Parte de la ventana que toca una caja en píxeles de la banda.
+    fn dentro(&self, c: &Caja) -> Option<(usize, usize, usize, usize)> {
+        let (x0, y0, x1, y1) = self.ventana();
+        let a = c.x0.floor().max(x0 as f64);
+        let b = c.y0.floor().max(y0 as f64);
+        let d = c.x1.ceil().min(x1 as f64);
+        let e = c.y1.ceil().min(y1 as f64);
+        (a < d && b < e).then_some((a as usize, b as usize, d as usize, e as usize))
+    }
+
+    #[inline]
+    fn filas(&self, y: usize) -> (usize, usize) {
+        self.niveles.last().map_or((0, self.ancho), |n| if y >= n.y0 && y < n.y1 { n.filas[y - n.y0] } else { (0, 0) })
+    }
+
+    #[inline]
+    fn volcar(&mut self, y: usize) {
+        if let Some(p) = self.pend[y].take() {
+            self.px[y * self.ancho..][p.a as usize..p.b as usize].fill([p.c[0], p.c[1], p.c[2], 1.0]);
+        }
+    }
+
+    /// Un tramo de cobertura constante.
+    fn tramo(&mut self, t: &mut Taller, y: usize, a: usize, b: usize, c: f32, tinta: &Tinta) {
+        let (e0, e1) = self.filas(y);
+        let (a, b) = (a.max(e0), b.min(e1));
+        if a >= b || c <= 0.0 {
+            return;
+        }
+        if c >= 1.0 && tinta.alfa >= 1.0 && tinta.extra.is_none() {
+            if let Some(p) = self.pend[y]
+                && !(a <= p.a as usize && b >= p.b as usize)
+            {
+                self.volcar(y);
+            }
+            if b - a >= PEND_MIN {
+                self.pend[y] = Some(Pend { a: a as u32, b: b as u32, c: tinta.rgb });
+            } else {
+                self.pend[y] = None;
+                self.px[y * self.ancho..][a..b].fill([tinta.rgb[0], tinta.rgb[1], tinta.rgb[2], 1.0]);
+            }
+            return;
+        }
+        self.volcar(y);
+        self.colorear(t, y, a, b, |_| c, tinta);
+    }
+
+    /// Coberturas píxel a píxel desde `x`.
+    #[inline]
+    fn fila(&mut self, t: &mut Taller, y: usize, x: usize, cob: &[f32], tinta: &Tinta) {
+        let (e0, e1) = self.filas(y);
+        let (a, b) = (x.max(e0), (x + cob.len()).min(e1));
+        if a >= b {
+            return;
+        }
+        self.volcar(y);
+        self.colorear(t, y, a, b, |i| cob[i - x], tinta);
+    }
+
+    #[inline]
+    fn colorear(&mut self, t: &mut Taller, y: usize, a: usize, b: usize, cob: impl Fn(usize) -> f32, tinta: &Tinta) {
+        let i0 = y * self.ancho;
+        let Some(ex) = tinta.extra.as_deref() else {
+            for (x, p) in self.px[i0 + a..i0 + b].iter_mut().enumerate() {
+                let c = cob(a + x);
+                if c > 0.0 {
+                    normal(p, tinta.rgb, c * tinta.alfa);
+                }
+            }
+            return;
+        };
+        let (dx, dy) = (self.x0, self.y0 + y);
+        t.colores.clear();
+        t.colores.resize(b - a, [tinta.rgb[0], tinta.rgb[1], tinta.rgb[2], 1.0]);
+        if let Some(p) = &ex.pintor {
+            p.fila(dx + a, dy, &mut t.colores);
+        }
+        for x in a..b {
+            let q = t.colores[x - a];
+            let mut al = cob(x) * tinta.alfa * q[3];
+            if al <= 0.0 {
+                continue;
+            }
+            if let Some(m) = &ex.mascara {
+                al *= m.en(dx + x, dy);
+            }
+            let f = self.fondo.as_ref().map(|f| f[i0 + x]);
+            componer(&mut self.px[i0 + x], [q[0], q[1], q[2]], al, ex.mezcla, f);
+        }
+    }
+
+    fn caja_de(&self, g: &Geo, m: Option<&Matriz>) -> Caja {
+        let c = m.map_or(g.caja, |m| g.caja.por(m));
+        Caja::new(c.x0 - self.x0 as f64, c.y0 - self.y0 as f64, c.x1 - self.x0 as f64, c.y1 - self.y0 as f64)
+    }
+
+    /// El rectángulo de un path, en píxeles de la banda, si sigue alineado con los ejes.
+    fn rect(&self, lista: &Lista, g: &Geo, m: Option<&Matriz>) -> Option<Caja> {
+        if g.forma != Forma::Rect || m.is_some_and(|m| !((m.b == 0.0 && m.c == 0.0) || (m.a == 0.0 && m.d == 0.0))) {
+            return None;
+        }
+        let mut c = Caja::VACIA;
+        for k in [0, 2] {
+            let p = lista.pts[g.pt0 as usize + k];
+            c.meter(m.map_or(p, |m| m.aplicar(p)));
+        }
+        Some(Caja::new(c.x0 - self.x0 as f64, c.y0 - self.y0 as f64, c.x1 - self.x0 as f64, c.y1 - self.y0 as f64))
+    }
+
+    /// Carga en el escáner las aristas de un path, relativas a la ventana `v`.
+    fn cargar(&self, esc: &mut Escaner, lista: &Lista, g: &Geo, m: Option<&Matriz>, v: (usize, usize, usize, usize)) {
+        esc.limpiar();
+        let (ox, oy) = ((self.x0 + v.0) as f64, (self.y0 + v.1) as f64);
+        let alto = (v.3 - v.1) as f64;
+        for s in lista.subs(g) {
+            match m {
+                None => esc.poligono(s.iter().map(|p| Punto::new(p.x - ox, p.y - oy)), alto),
+                Some(m) => esc.poligono(
+                    s.iter().map(|&p| {
+                        let q = m.aplicar(p);
+                        Punto::new(q.x - ox, q.y - oy)
+                    }),
+                    alto,
+                ),
+            }
+        }
+    }
+
+    fn pintar(&mut self, t: &mut Taller, lista: &Lista, g: &Geo, m: Option<&Matriz>, tinta: &Tinta) {
+        let Some(v) = self.dentro(&self.caja_de(g, m)) else { return };
+        if let Some(r) = self.rect(lista, g, m) {
+            let (x0, x1) = (r.x0.max(v.0 as f64), r.x1.min(v.2 as f64));
+            if x0 >= x1 {
+                return;
+            }
+            let (i0, i1) = (x0 as usize, x1 as usize);
+            let (f0, f1) = (x0.ceil() as usize, i1);
+            for y in v.1..v.3 {
+                let h = r.y1.min((y + 1) as f64) - r.y0.max(y as f64);
+                if h <= 0.0 {
+                    continue;
+                }
+                let h = if h > 1.0 - 1e-9 { 1.0 } else { h };
+                if f0 > i1 {
+                    // Todo dentro de un píxel.
+                    self.tramo(t, y, i0, i0 + 1, (h * (x1 - x0)) as f32, tinta);
+                    continue;
+                }
+                if f0 < f1 {
+                    self.tramo(t, y, f0, f1, h as f32, tinta);
+                }
+                if f0 > i0 {
+                    self.tramo(t, y, i0, i0 + 1, (h * (f0 as f64 - x0)) as f32, tinta);
+                }
+                let resto = x1 - f1 as f64;
+                if resto > 1e-9 {
+                    self.tramo(t, y, f1, f1 + 1, (h * resto) as f32, tinta);
+                }
+            }
+            return;
+        }
+        let mut esc = std::mem::take(&mut t.esc);
+        self.cargar(&mut esc, lista, g, m, v);
+        esc.rellenar(v.2 - v.0, v.3 - v.1, g.regla, g.forma != Forma::General, |f, x, c| {
+            self.fila(t, v.1 + f, v.0 + x, c, tinta)
+        });
+        t.esc = esc;
+    }
+
+    fn discos(&mut self, pts: &[[f32; 2]], r: f32, tinta: &Tinta) {
+        let (x0, y0, x1, y1) = self.ventana();
+        let (ox, oy) = (self.x0 as f32, self.y0 as f32);
+        let (wx0, wy0, wx1, wy1) = (x0 as f32 - r, y0 as f32 - r, x1 as f32 + r, y1 as f32 + r);
+        let r2 = r * r;
+        let area = std::f32::consts::PI * r2;
+        // Área del disco más allá de una recta a distancia `d` del centro.
+        let casquete = |d: f32| {
+            if d >= r {
+                0.0
+            } else if d <= -r {
+                area
+            } else {
+                r2 * (d / r).acos() - d * (r2 - d * d).sqrt()
+            }
+        };
+        for &[cx, cy] in pts {
+            let (cx, cy) = (cx - ox, cy - oy);
+            if !(cx > wx0 && cx < wx1 && cy > wy0 && cy < wy1) {
+                continue;
+            }
+            // El disco mide menos de un píxel: toca como mucho 2 × 2.
+            let (bx, by) = ((cx - r).floor(), (cy - r).floor());
+            let (dx, dy) = (bx + 1.0 - cx, by + 1.0 - cy);
+            let (der, aba) = (casquete(dx), casquete(dy));
+            let esq = if der <= 0.0 || aba <= 0.0 { 0.0 } else { cuadrante(dx, dy, r, area, &casquete) };
+            let celdas = [(0, 0, area - der - aba + esq), (1, 0, der - esq), (0, 1, aba - esq), (1, 1, esq)];
+            for (i, j, a) in celdas {
+                if a <= 1e-9 {
+                    continue;
+                }
+                let (x, y) = (bx as i64 + i, by as i64 + j);
+                if x < x0 as i64 || y < y0 as i64 || x >= x1 as i64 || y >= y1 as i64 {
+                    continue;
+                }
+                let (x, y) = (x as usize, y as usize);
+                let (e0, e1) = self.filas(y);
+                if x >= e0 && x < e1 {
+                    if self.pend[y].is_some() {
+                        self.volcar(y);
+                    }
+                    normal(&mut self.px[y * self.ancho + x], tinta.rgb, a.min(1.0) * tinta.alfa);
+                }
+            }
+        }
+    }
+
+    fn recortar(&mut self, t: &mut Taller, lista: &Lista, g: Option<(&Geo, Regla)>, caja: &Caja, m: Option<&Matriz>) {
+        let rect = match g {
+            Some((g, _)) => self.rect(lista, g, m),
+            None => Some(*caja),
+        };
+        let v = self.ventana();
+        if let Some(r) = &rect
+            && r.contiene(&Caja::new(v.0 as f64, v.1 as f64, v.2 as f64, v.3 as f64))
+        {
+            return; // no recorta nada
+        }
+        if self.niveles.last().is_none_or(|n| n.prof != self.prof) {
+            let w = self.dentro(caja).unwrap_or((v.0, v.1, v.0, v.1));
+            let n = Nivel::new(self.niveles.last(), w, self.prof);
+            self.niveles.push(n);
+        }
+        let Some(mut n) = self.niveles.pop() else { return };
+        let v = (n.x0, n.y0, n.x1, n.y1);
+        let alto = v.3 - v.1;
+        if n.vivas > 0 {
+            match (rect, g) {
+                (Some(r), _) => t.corte.rect((r.x0, r.x1), (r.y0, r.y1), v.1, alto),
+                (None, Some((g, regla))) => {
+                    // Las x quedan relativas a la banda.
+                    self.cargar(&mut t.esc, lista, g, m, (0, v.1, v.2, v.3));
+                    t.corte.path(&t.esc.aristas, regla, g.forma != Forma::General, alto);
+                }
+                _ => {}
+            }
+            for f in 0..alto {
+                let y = v.1 + f;
+                let fila = &self.px[y * self.ancho..][..self.ancho];
+                let pend = self.pend[y];
+                n.cortar_fila(f, &t.corte, &mut t.tmp, |x| match pend {
+                    Some(p) if x >= p.a as usize && x < p.b as usize => [p.c[0], p.c[1], p.c[2], 1.0],
+                    _ => fila[x],
+                });
+                // El tramo pendiente solo hace falta donde aún se puede ver.
+                if let Some(p) = &mut self.pend[y]
+                    && n.prof == self.prof
+                {
+                    let (e0, e1) = n.filas[f];
+                    if p.a as usize >= n.x0 && p.b as usize <= n.x1 {
+                        p.a = p.a.max(e0 as u32);
+                        p.b = p.b.min(e1 as u32);
+                        if p.a >= p.b {
+                            self.pend[y] = None;
+                        }
+                    }
+                }
+            }
+        }
+        self.niveles.push(n);
+    }
+
+    fn restaurar(&mut self) {
+        self.prof = self.prof.saturating_sub(1);
+        while self.niveles.last().is_some_and(|n| n.prof > self.prof) {
+            let Some(n) = self.niveles.pop() else { break };
+            let w = n.x1 - n.x0;
+            for y in n.y0..n.y1 {
+                self.volcar(y);
+                let f = (y - n.y0) * w;
+                let padre = self.niveles.last();
+                for x in 0..w {
+                    let c = n.c[f + x];
+                    let cp = padre.map_or(1.0, |p| p.c[(y - p.y0) * (p.x1 - p.x0) + x + n.x0 - p.x0]);
+                    if c != cp && cp > 1e-6 {
+                        let q = &mut self.px[y * self.ancho + n.x0 + x];
+                        let s = n.fuera[f + x];
+                        for k in 0..4 {
+                            q[k] = (s[k] + q[k] * c) / cp;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn grupo(&mut self, t: &mut Taller, g: &Grupo) {
+        let caja = Caja::new(
+            g.x0 as f64 - self.x0 as f64,
+            g.y0 as f64 - self.y0 as f64,
+            g.x1 as f64 - self.x0 as f64,
+            g.y1 as f64 - self.y0 as f64,
+        );
+        let Some((x0, y0, x1, y1)) = self.dentro(&caja) else { return };
+        for y in y0..y1 {
+            self.volcar(y);
+        }
+        let (w, h) = (x1 - x0, y1 - y0);
+        let mut px = vec![[0.0; 4]; w * h];
+        if let Some(c) = &g.capa {
+            for y in 0..h {
+                let (cx, cy) = (self.x0 + x0, self.y0 + y0 + y);
+                if cy >= c.y0 && cy < c.y0 + c.alto && cx >= c.x0 {
+                    let i = (cy - c.y0) * c.ancho + cx - c.x0;
+                    let n = w.min(c.ancho - (cx - c.x0).min(c.ancho));
+                    px[y * w..][..n].copy_from_slice(&c.px[i..i + n]);
+                }
+            }
+        }
+        {
+            let mut b = Banda::new(self.x0 + x0, self.y0 + y0, w, h, &mut px);
+            if !g.aislado && g.lista.funde {
+                let mut f = Vec::with_capacity(w * h);
+                for y in y0..y1 {
+                    let i = y * self.ancho;
+                    match &self.fondo {
+                        None => f.extend_from_slice(&self.px[i + x0..i + x1]),
+                        Some(d) => f.extend(self.px[i + x0..i + x1].iter().zip(&d[i + x0..i + x1]).map(|(p, q)| {
+                            std::array::from_fn::<f32, 4, _>(|k| p[k] + q[k] * (1.0 - p[3]))
+                        })),
+                    }
+                }
+                b.fondo = Some(f);
+            }
+            b.ejecutar(t, &g.lista, None, None);
+            b.terminar();
+        }
+        for y in 0..h {
+            let (e0, e1) = self.filas(y0 + y);
+            for x in e0.max(x0)..e1.min(x1) {
+                let q = px[y * w + x - x0];
+                if q[3] <= 0.0 {
+                    continue;
+                }
+                let mut a = g.alfa;
+                if let Some(m) = &g.mascara {
+                    a *= m.en(self.x0 + x, self.y0 + y0 + y);
+                }
+                let i = (y0 + y) * self.ancho + x;
+                let k = 1.0 / q[3];
+                componer(&mut self.px[i], [q[0] * k, q[1] * k, q[2] * k], q[3] * a, g.mezcla, self.fondo.as_ref().map(|f| f[i]));
+            }
+        }
+    }
+
+    fn patron(&mut self, t: &mut Taller, lista: &Lista, p: &RellenoPatron, m: Option<&Matriz>) {
+        let caja = self.caja_de(&p.geo, m);
+        let Some(v) = self.dentro(&caja) else { return };
+        let mc = m.map_or(p.m, |m| m.tras(&p.m));
+        let (px, py) = p.celda.paso;
+        let lado = (mc.det() * px * py).abs().sqrt();
+        let fina = self.fina || t.solo_medias;
+        let min = if fina { CELDA_MIN } else { CELDA_MIN / SS as f64 };
+        // Celdas de la rejilla que tocan la ventana.
+        let ventana = Caja::new(
+            (self.x0 + v.0) as f64,
+            (self.y0 + v.1) as f64,
+            (self.x0 + v.2) as f64,
+            (self.y0 + v.3) as f64,
+        );
+        let rango = mc.inversa().map(|i| {
+            let c = ventana.por(&i);
+            let b = &p.celda.caja;
+            let eje = |a0: f64, a1: f64, b0: f64, b1: f64, s: f64| {
+                let (u, w) = ((a0 - b1) / s, (a1 - b0) / s);
+                (u.min(w).ceil(), u.max(w).floor())
+            };
+            (eje(c.x0, c.x1, b.x0, b.x1, px), eje(c.y0, c.y1, b.y0, b.y1, py))
+        });
+        let vale = |r: &((f64, f64), (f64, f64))| {
+            let n = (r.0.1 - r.0.0 + 1.0).max(0.0) * (r.1.1 - r.1.0 + 1.0).max(0.0);
+            n <= TOPE_CELDAS && r.0.0.abs() < 1e15 && r.1.0.abs() < 1e15
+        };
+        let r = match rango {
+            Some(r) if lado >= min && !t.solo_medias && vale(&r) => r,
+            _ => {
+                let c = media(t, &p.celda);
+                if c[3] > 0.0 {
+                    let k = 1.0 / c[3];
+                    let ti = Tinta::lisa([c[0] * k, c[1] * k, c[2] * k], c[3].min(1.0) * p.alfa);
+                    self.pintar(t, lista, &p.geo, m, &ti);
+                }
+                return;
+            }
+        };
+        if !fina && (lado < CELDA_GRANDE || p.alfa < 1.0) {
+            // En una banda SS veces más fina, y luego se promedia.
+            for y in v.1..v.3 {
+                self.volcar(y);
+            }
+            let (w, h) = (v.2 - v.0, v.3 - v.1);
+            let mut px = vec![[0.0; 4]; w * h * SS * SS];
+            let k = SS as f64;
+            let mut b = Banda::new(0, 0, w * SS, h * SS, &mut px);
+            b.fina = true;
+            let aqui = Matriz::new(k, 0.0, 0.0, k, -k * ventana.x0, -k * ventana.y0);
+            let m2 = m.map_or(aqui, |m| aqui.tras(m));
+            b.patron(t, lista, &RellenoPatron { geo: p.geo, celda: p.celda.clone(), m: p.m, alfa: 1.0 }, Some(&m2));
+            b.terminar();
+            for y in 0..h {
+                let (e0, e1) = self.filas(v.1 + y);
+                for x in e0.max(v.0)..e1.min(v.2) {
+                    let mut s = [0.0f32; 4];
+                    for j in 0..SS {
+                        let i = (y * SS + j) * w * SS + (x - v.0) * SS;
+                        for q in &px[i..i + SS] {
+                            for c in 0..4 {
+                                s[c] += q[c];
+                            }
+                        }
+                    }
+                    if s[3] > 0.0 {
+                        let k = 1.0 / s[3];
+                        let a = s[3] / (SS * SS) as f32 * p.alfa;
+                        normal(&mut self.px[(v.1 + y) * self.ancho + x], [s[0] * k, s[1] * k, s[2] * k], a);
+                    }
+                }
+            }
+            return;
+        }
+        self.prof += 1;
+        self.recortar(t, lista, Some((&p.geo, p.geo.regla)), &caja, m);
+        let ((i0, i1), (j0, j1)) = r;
+        for j in j0 as i64..=j1 as i64 {
+            for i in i0 as i64..=i1 as i64 {
+                let mm = mc.tras(&Matriz::mover(i as f64 * px, j as f64 * py));
+                let c = p.celda.caja.por(&mm);
+                let c = Caja::new(
+                    c.x0 - self.x0 as f64,
+                    c.y0 - self.y0 as f64,
+                    c.x1 - self.x0 as f64,
+                    c.y1 - self.y0 as f64,
+                );
+                if self.dentro(&c).is_none() {
+                    continue;
+                }
+                if p.celda.recortar {
+                    let mut l = Lista::default();
+                    let mut tr = crate::Trayecto::new();
+                    tr.rectangulo(&p.celda.caja);
+                    if let Some(g) = l.geo(&tr, Regla::NoNulo) {
+                        self.prof += 1;
+                        self.recortar(t, &l, Some((&g, Regla::NoNulo)), &c, Some(&mm));
+                        self.ejecutar(t, &p.celda.lista, None, Some(&mm));
+                        self.restaurar();
+                    }
+                } else {
+                    self.ejecutar(t, &p.celda.lista, None, Some(&mm));
+                }
+            }
+        }
+        self.restaurar();
+    }
+
+    /// Ejecuta las operaciones `cuales` (o todas) con una transformación opcional.
+    fn ejecutar(&mut self, t: &mut Taller, lista: &Lista, cuales: Option<&[u32]>, m: Option<&Matriz>) {
+        let mut una = |b: &mut Self, op: &Op| match op {
+            Op::Guardar => b.prof += 1,
+            Op::Restaurar => b.restaurar(),
+            Op::Recortar(g) => {
+                let c = b.caja_de(g, m);
+                b.recortar(t, lista, Some((g, g.regla)), &c, m)
+            }
+            Op::Pintar(g, tinta) => b.pintar(t, lista, g, m, tinta),
+            Op::Discos(i, f, r, tinta) => b.discos(&lista.discos[*i as usize..*f as usize], *r, tinta),
+            Op::Grupo(g) => b.grupo(t, g),
+            Op::Patron(p) => b.patron(t, lista, p, m),
+        };
+        match cuales {
+            Some(v) => v.iter().for_each(|&i| una(self, &lista.ops[i as usize])),
+            None => lista.ops.iter().for_each(|o| una(self, o)),
+        }
+    }
+
+    fn terminar(&mut self) {
+        while !self.niveles.is_empty() {
+            self.prof = self.niveles.last().map_or(1, |n| n.prof.max(1));
+            if self.niveles.last().is_some_and(|n| n.prof == 0) {
+                // Recorte sin `Guardar`: se resuelve como si lo hubiera.
+                if let Some(n) = self.niveles.last_mut() {
+                    n.prof = 1;
+                }
+            }
+            self.restaurar();
+        }
+        for y in 0..self.alto {
+            self.volcar(y);
+        }
+    }
+}
+
+/// Área del disco de radio `r` con x > `a` e y > `b`.
+fn cuadrante(a: f32, b: f32, r: f32, area: f32, casquete: &impl Fn(f32) -> f32) -> f32 {
+    let r2 = r * r;
+    if a * a + b * b >= r2 {
+        return match (a > 0.0, b > 0.0) {
+            (true, true) => 0.0,
+            (true, false) => casquete(a),
+            (false, true) => casquete(b),
+            (false, false) => area - casquete(-a) - casquete(-b),
+        };
+    }
+    let x = (r2 - b * b).max(0.0).sqrt();
+    let f = |x: f32| 0.5 * (x * (r2 - x * x).max(0.0).sqrt() + r2 * (x / r).clamp(-1.0, 1.0).asin());
+    // Con la esquina en la mitad de abajo, más allá de `x` la cuerda entera queda por encima de `b`.
+    let resto = if b < 0.0 { casquete(x) } else { 0.0 };
+    f(x) - f(a) - b * (x - a) + resto
+}
+
+/// Color medio (premultiplicado) de un patrón: la integral de su celda, con las celdas anidadas por su
+/// media, entre el área del paso.
+pub fn media(t: &mut Taller, c: &Arc<Celda>) -> Px {
+    if let Some(m) = c.media.get() {
+        return *m;
+    }
+    let previo = std::mem::replace(&mut t.solo_medias, true);
+    let n = LADO_MEDIA;
+    let b = c.caja;
+    let mut s = [0.0f64; 4];
+    if b.ancho() > 0.0 && b.alto() > 0.0 && b.ancho().is_finite() && b.alto().is_finite() {
+        let mut px = vec![[0.0; 4]; n * n];
+        let (ex, ey) = (n as f64 / b.ancho(), n as f64 / b.alto());
+        let m = Matriz::new(ex, 0.0, 0.0, ey, -b.x0 * ex, -b.y0 * ey);
+        let mut banda = Banda::new(0, 0, n, n, &mut px);
+        banda.ejecutar(t, &c.lista, None, Some(&m));
+        banda.terminar();
+        for p in &px {
+            for k in 0..4 {
+                s[k] += p[k] as f64;
+            }
+        }
+        let f = (b.ancho() * b.alto()) / (c.paso.0 * c.paso.1).abs() / (n * n) as f64;
+        s = s.map(|v| v * f);
+        if s[3] > 1.0 {
+            let k = 1.0 / s[3];
+            s = s.map(|v| v * k);
+        }
+    }
+    t.solo_medias = previo;
+    *c.media.get_or_init(|| s.map(|v| v as f32))
+}
+
+/// Filas que toca una operación, o `None` si es de estado.
+fn filas_de(lista: &Lista, op: &Op) -> Option<(f64, f64)> {
+    match op {
+        Op::Guardar | Op::Restaurar | Op::Recortar(_) => None,
+        Op::Pintar(g, _) => Some((g.caja.y0, g.caja.y1)),
+        Op::Patron(p) => Some((p.geo.caja.y0, p.geo.caja.y1)),
+        Op::Grupo(g) => Some((g.y0 as f64, g.y1 as f64)),
+        Op::Discos(i, f, r, _) => {
+            let d = &lista.discos[*i as usize..*f as usize];
+            let (mut a, mut b) = (f32::INFINITY, f32::NEG_INFINITY);
+            for p in d {
+                a = a.min(p[1]);
+                b = b.max(p[1]);
+            }
+            Some(((a - r) as f64, (b + r) as f64))
+        }
+    }
+}
+
+/// Pinta la lista sobre la capa, por bandas.
+pub fn pintar_lista(capa: &mut Capa, lista: &Lista, reparto: Reparto) {
+    if capa.ancho == 0 || capa.alto == 0 || lista.ops.is_empty() {
+        return;
+    }
+    let n = capa.alto.div_ceil(FILAS);
+    let mut por_banda: Vec<Vec<u32>> = vec![Vec::new(); n];
+    for (i, op) in lista.ops.iter().enumerate() {
+        let (a, b) = match filas_de(lista, op) {
+            None => (0, n),
+            Some((y0, y1)) => {
+                let y = |v: f64| ((v - capa.y0 as f64) / FILAS as f64).clamp(-1.0, n as f64 + 1.0);
+                (y(y0).floor().max(0.0) as usize, (y(y1).floor() + 1.0).max(0.0) as usize)
+            }
+        };
+        for v in &mut por_banda[a.min(n)..b.min(n)] {
+            v.push(i as u32);
+        }
+    }
+    let (ancho, x0, y0) = (capa.ancho, capa.x0, capa.y0);
+    let trozos: Vec<Mutex<&mut [Px]>> = capa.px.chunks_mut(FILAS * ancho).map(Mutex::new).collect();
+    // Cada hilo reaprovecha la memoria de trabajo de una banda a otra.
+    let talleres: Mutex<Vec<Taller>> = Mutex::new(Vec::new());
+    reparto(n, &|i| {
+        let Ok(mut px) = trozos[i].lock() else { return };
+        let alto = px.len() / ancho;
+        let mut t = talleres.lock().ok().and_then(|mut v| v.pop()).unwrap_or_default();
+        let mut b = Banda::new(x0, y0 + i * FILAS, ancho, alto, &mut px);
+        b.ejecutar(&mut t, lista, Some(&por_banda[i]), None);
+        b.terminar();
+        if let Ok(mut v) = talleres.lock() {
+            v.push(t);
+        }
+    });
+}
+
+/// Aristas de un path cualquiera, para quien quiera su cobertura sin lista.
+pub fn cobertura_de(t: &crate::Trayecto, ancho: usize, alto: usize, regla: Regla) -> Vec<f32> {
+    let mut v = vec![0.0; ancho * alto];
+    let mut l = Lista::default();
+    if let Some(g) = l.geo(t, regla) {
+        let mut e = Escaner::default();
+        for s in l.subs(&g) {
+            e.poligono(s.iter().copied(), alto as f64);
+        }
+        e.rellenar(ancho, alto, regla, g.forma != Forma::General, |f, x, c| {
+            v[f * ancho + x..][..c.len()].copy_from_slice(c);
+        });
+    }
+    v
+}

@@ -13,7 +13,7 @@
 
 use std::sync::Arc;
 
-use raster::{Lienzo, Matriz};
+use raster::Matriz;
 
 pub use interp::Avisos;
 pub use sintaxis::{Ejecutor, Error, Fuente, FuenteMemoria, Resultado, Secuencial};
@@ -104,6 +104,7 @@ pub fn encajar(w: f64, h: f64, lado: u32) -> (u32, u32) {
 
 pub struct Documento {
     doc: sintaxis::Documento,
+    ejecutor: Arc<dyn Ejecutor>,
 }
 
 impl Documento {
@@ -113,7 +114,7 @@ impl Documento {
     }
 
     pub fn abrir_con(fuente: Arc<dyn Fuente>, ejecutor: Arc<dyn Ejecutor>) -> Resultado<Self> {
-        Ok(Self { doc: sintaxis::Documento::abrir(fuente)?.con_ejecutor(ejecutor) })
+        Ok(Self { doc: sintaxis::Documento::abrir(fuente)?.con_ejecutor(ejecutor.clone()), ejecutor })
     }
 
     /// Número de páginas.
@@ -139,10 +140,10 @@ impl Documento {
         }
         let (wpt, hpt) = p.tamano_pt();
         let (wpx, hpx) = encajar(wpt, hpt, lado_px);
-        let mut lienzo = Lienzo::new(wpx as usize, hpx as usize).ok_or_else(|| Error::new("sin memoria para el lienzo"))?;
         let base = matriz_dispositivo(&p, wpx, hpx);
-        let avisos = interp::dibujar_pagina(&self.doc, &p, base, &mut lienzo)?;
-        Ok(Imagen { ancho: wpx, alto: hpx, rgb: lienzo.rgb8(), avisos })
+        let reparto = |n: usize, f: &(dyn Fn(usize) + Sync)| self.ejecutor.para_cada(n, f);
+        let (capa, avisos) = interp::dibujar_pagina(&self.doc, &p, base, wpx as usize, hpx as usize, &reparto)?;
+        Ok(Imagen { ancho: wpx, alto: hpx, rgb: capa.rgb8_sobre_blanco(), avisos })
     }
 }
 

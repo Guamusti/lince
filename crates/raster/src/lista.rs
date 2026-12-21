@@ -1,0 +1,295 @@
+//! Lista de dibujo: lo que hay que pintar, ya en píxeles, para que cada banda lo pinte por su cuenta.
+
+use std::sync::{Arc, OnceLock};
+
+use crate::{Caja, Matriz, Mezcla, Px, Punto, Regla, Trayecto};
+
+/// Colores que cambian de píxel a píxel: sombreados, imágenes, texturas.
+pub trait Pintor: Send + Sync {
+    /// Color (sin premultiplicar) y alfa de los píxeles `x0..x0 + sal.len()` de la fila `y`.
+    fn fila(&self, x0: usize, y: usize, sal: &mut [Px]);
+}
+
+/// Máscara suave: un factor por píxel.
+#[derive(Debug, Default)]
+pub struct Mascara {
+    pub x0: usize,
+    pub y0: usize,
+    pub ancho: usize,
+    pub alto: usize,
+    pub v: Vec<f32>,
+    /// Valor fuera de la ventana.
+    pub fuera: f32,
+}
+
+impl Mascara {
+    #[inline]
+    pub fn en(&self, x: usize, y: usize) -> f32 {
+        if x >= self.x0 && y >= self.y0 && x - self.x0 < self.ancho && y - self.y0 < self.alto {
+            self.v[(y - self.y0) * self.ancho + x - self.x0]
+        } else {
+            self.fuera
+        }
+    }
+}
+
+/// Lo que se sale del caso normal de color liso.
+#[derive(Clone, Default)]
+pub struct Extra {
+    pub pintor: Option<Arc<dyn Pintor>>,
+    pub mezcla: Mezcla,
+    pub mascara: Option<Arc<Mascara>>,
+}
+
+#[derive(Clone)]
+pub struct Tinta {
+    pub rgb: [f32; 3],
+    pub alfa: f32,
+    pub extra: Option<Arc<Extra>>,
+}
+
+impl Tinta {
+    pub fn lisa(rgb: [f32; 3], alfa: f32) -> Self {
+        Self { rgb, alfa, extra: None }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Forma {
+    /// Rectángulo alineado con los ejes: cuatro puntos en orden.
+    Rect,
+    /// Un solo subpath convexo.
+    Convexa,
+    General,
+}
+
+/// Un path guardado en la lista.
+#[derive(Debug, Clone, Copy)]
+pub struct Geo {
+    pub sub0: u32,
+    pub sub1: u32,
+    pub pt0: u32,
+    pub regla: Regla,
+    pub forma: Forma,
+    pub caja: Caja,
+}
+
+/// Contenido de un grupo de transparencia.
+pub struct Grupo {
+    pub lista: Lista,
+    /// Lo ya pintado, si el grupo era tan grande que se fue pintando por el camino.
+    pub capa: Option<Capa>,
+    pub x0: usize,
+    pub y0: usize,
+    pub x1: usize,
+    pub y1: usize,
+    pub alfa: f32,
+    pub mezcla: Mezcla,
+    pub mascara: Option<Arc<Mascara>>,
+    /// Aislado: no ve el fondo. Si no lo está y dentro hay modos de fusión, los aplica sobre él.
+    pub aislado: bool,
+}
+
+/// Celda de un patrón de mosaico, en su propio espacio.
+pub struct Celda {
+    pub lista: Lista,
+    pub caja: Caja,
+    pub paso: (f64, f64),
+    /// Si lo que se dibuja se sale de la caja y hay que recortarlo.
+    pub recortar: bool,
+    pub media: OnceLock<Px>,
+}
+
+pub struct RellenoPatron {
+    pub geo: Geo,
+    pub celda: Arc<Celda>,
+    /// Del espacio de la celda al de la lista.
+    pub m: Matriz,
+    pub alfa: f32,
+}
+
+pub enum Op {
+    Guardar,
+    Restaurar,
+    Recortar(Geo),
+    Pintar(Geo, Tinta),
+    /// Discos de menos de un píxel, cada uno una pintura aparte: rango en `discos`, y radio.
+    Discos(u32, u32, f32, Tinta),
+    Grupo(Box<Grupo>),
+    Patron(Box<RellenoPatron>),
+}
+
+#[derive(Default)]
+pub struct Lista {
+    pub ops: Vec<Op>,
+    pub pts: Vec<Punto>,
+    pub fines: Vec<u32>,
+    pub discos: Vec<[f32; 2]>,
+    /// Si contiene algo atado a los píxeles (grupos, texturas): no se puede repetir transformada.
+    pub fija: bool,
+    /// Si algún modo de fusión no es Normal.
+    pub funde: bool,
+}
+
+/// Si los puntos forman un polígono convexo (o degenerado sin cruces).
+fn es_convexo(p: &[Punto]) -> bool {
+    let n = p.len();
+    if n < 3 {
+        return true;
+    }
+    let mut signo = 0.0f64;
+    let (mut cx, mut cy) = (0, 0); // cambios de sentido en x y en y
+    let (mut ux, mut uy) = (0.0f64, 0.0f64);
+    let (mut px, mut py) = (0.0f64, 0.0f64); // primer sentido
+    let mut ant = Punto::new(p[0].x - p[n - 1].x, p[0].y - p[n - 1].y);
+    for i in 0..n {
+        let q = p[(i + 1) % n];
+        let d = Punto::new(q.x - p[i].x, q.y - p[i].y);
+        if d.x == 0.0 && d.y == 0.0 {
+            continue;
+        }
+        let z = ant.x * d.y - ant.y * d.x;
+        if z != 0.0 {
+            if signo * z < 0.0 {
+                return false;
+            }
+            signo = z;
+        } else if ant.x * d.x + ant.y * d.y < 0.0 && n > 2 && signo == 0.0 && i > 0 {
+            // Media vuelta sin área: puede plegarse varias veces.
+            return false;
+        }
+        if d.x != 0.0 {
+            if ux * d.x < 0.0 {
+                cx += 1;
+            }
+            if px == 0.0 {
+                px = d.x;
+            }
+            ux = d.x;
+        }
+        if d.y != 0.0 {
+            if uy * d.y < 0.0 {
+                cy += 1;
+            }
+            if py == 0.0 {
+                py = d.y;
+            }
+            uy = d.y;
+        }
+        ant = d;
+    }
+    cx += (ux * px < 0.0) as i32;
+    cy += (uy * py < 0.0) as i32;
+    cx <= 2 && cy <= 2
+}
+
+fn es_rect(p: &[Punto]) -> bool {
+    let p = if p.len() == 5 && p[0] == p[4] { &p[..4] } else { p };
+    p.len() == 4
+        && ((p[0].x == p[1].x && p[1].y == p[2].y && p[2].x == p[3].x && p[3].y == p[0].y)
+            || (p[0].y == p[1].y && p[1].x == p[2].x && p[2].y == p[3].y && p[3].x == p[0].x))
+}
+
+impl Lista {
+    /// Guarda un path. `None` si no tiene área posible o no es finito.
+    pub fn geo(&mut self, t: &Trayecto, regla: Regla) -> Option<Geo> {
+        self.geo_subs(t, 0..t.subs.len(), regla)
+    }
+
+    /// Guarda algunos subpaths de un path.
+    pub fn geo_subs(&mut self, t: &Trayecto, subs: std::ops::Range<usize>, regla: Regla) -> Option<Geo> {
+        let mut caja = Caja::VACIA;
+        let (pt0, sub0) = (self.pts.len(), self.fines.len());
+        let mut utiles = 0;
+        for &(i, f, _) in &t.subs[subs.clone()] {
+            if f - i < 3 {
+                continue;
+            }
+            for &p in &t.puntos[i..f] {
+                if !p.es_finito() {
+                    self.pts.truncate(pt0);
+                    self.fines.truncate(sub0);
+                    return None;
+                }
+                caja.meter(p);
+            }
+            self.pts.extend_from_slice(&t.puntos[i..f]);
+            self.fines.push(self.pts.len() as u32);
+            utiles += 1;
+        }
+        if utiles == 0 {
+            return None;
+        }
+        let forma = if utiles == 1 {
+            let p = &self.pts[pt0..];
+            if es_rect(p) {
+                self.pts.truncate(pt0 + 4);
+                self.fines[sub0] = self.pts.len() as u32;
+                Forma::Rect
+            } else if es_convexo(p) {
+                Forma::Convexa
+            } else {
+                Forma::General
+            }
+        } else {
+            Forma::General
+        };
+        Some(Geo { sub0: sub0 as u32, sub1: self.fines.len() as u32, pt0: pt0 as u32, regla, forma, caja })
+    }
+
+    pub fn subs<'a>(&'a self, g: &Geo) -> impl Iterator<Item = &'a [Punto]> + use<'a> {
+        let mut ini = g.pt0 as usize;
+        self.fines[g.sub0 as usize..g.sub1 as usize].iter().map(move |&f| {
+            let s = &self.pts[ini..f as usize];
+            ini = f as usize;
+            s
+        })
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ops.is_empty()
+    }
+
+    /// Bytes que ocupa, más o menos.
+    pub fn peso(&self) -> usize {
+        self.ops.len() * size_of::<Op>() + self.pts.len() * 16 + self.fines.len() * 4 + self.discos.len() * 8
+    }
+
+    pub fn vaciar(&mut self) {
+        self.ops.clear();
+        self.pts.clear();
+        self.fines.clear();
+        self.discos.clear();
+    }
+}
+
+/// Un rectángulo de píxeles RGBA premultiplicados.
+#[derive(Clone)]
+pub struct Capa {
+    pub x0: usize,
+    pub y0: usize,
+    pub ancho: usize,
+    pub alto: usize,
+    pub px: Vec<Px>,
+}
+
+impl Capa {
+    /// Una capa transparente. `None` si no hay memoria.
+    pub fn new(x0: usize, y0: usize, ancho: usize, alto: usize) -> Option<Capa> {
+        let n = ancho.checked_mul(alto)?;
+        let mut px = Vec::new();
+        px.try_reserve_exact(n).ok()?;
+        px.resize(n, [0.0; 4]);
+        Some(Capa { x0, y0, ancho, alto, px })
+    }
+
+    /// RGB de 8 bits sobre blanco.
+    pub fn rgb8_sobre_blanco(&self) -> Vec<u8> {
+        let mut v = Vec::with_capacity(self.px.len() * 3);
+        for p in &self.px {
+            let f = 1.0 - p[3];
+            v.extend(p[..3].iter().map(|c| ((c + f).clamp(0.0, 1.0) * 255.0 + 0.5) as u8));
+        }
+        v
+    }
+}

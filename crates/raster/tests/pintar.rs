@@ -1,0 +1,288 @@
+//! Las rutas rápidas del rasterizador contra el camino general y contra muestreo a lo bruto.
+
+use raster::{Caja, Capa, Lista, Matriz, Op, Pluma, Punto, Regla, Remate, Tinta, Trayecto, Union, cobertura_de, pintar_lista, trazar};
+
+struct Azar(u64);
+impl Azar {
+    fn f(&mut self, a: f64, b: f64) -> f64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        a + (b - a) * ((self.0 >> 11) as f64 / (1u64 << 53) as f64)
+    }
+}
+
+fn poli(p: &[(f64, f64)]) -> Trayecto {
+    let mut t = Trayecto::new();
+    t.poligono(p.iter().map(|&(x, y)| Punto::new(x, y)));
+    t
+}
+
+/// Número de vueltas por muestreo a lo bruto, con `n` × `n` muestras por píxel.
+fn a_lo_bruto(t: &Trayecto, w: usize, h: usize, regla: Regla, n: usize) -> Vec<f32> {
+    let mut v = vec![0.0; w * h];
+    for j in 0..h * n {
+        let y = (j as f64 + 0.5) / n as f64;
+        for i in 0..w * n {
+            let x = (i as f64 + 0.5) / n as f64;
+            let mut k = 0;
+            for (s, _) in t.subtrayectos() {
+                for a in 0..s.len() {
+                    let (p, q) = (s[a], s[(a + 1) % s.len()]);
+                    if (p.y <= y) != (q.y <= y) && p.x + (q.x - p.x) * (y - p.y) / (q.y - p.y) < x {
+                        k += if q.y > p.y { 1 } else { -1 };
+                    }
+                }
+            }
+            if regla.dentro(k) {
+                v[j / n * w + i / n] += 1.0 / (n * n) as f32;
+            }
+        }
+    }
+    v
+}
+
+fn iguales(a: &[f32], b: &[f32], tol: f32, que: &str) {
+    for (i, (x, y)) in a.iter().zip(b).enumerate() {
+        assert!((x - y).abs() < tol, "{que}: celda {i}: {x} frente a {y}");
+    }
+}
+
+#[test]
+fn relleno_general_con_cruces_y_solapes() {
+    let mut r = Azar(88172645463325252);
+    for caso in 0..30 {
+        let mut t = Trayecto::new();
+        for _ in 0..1 + caso % 3 {
+            let n = 3 + caso % 9;
+            t.poligono((0..n).map(|_| Punto::new(r.f(-2.0, 10.0), r.f(-2.0, 10.0))).collect::<Vec<_>>());
+        }
+        for regla in [Regla::NoNulo, Regla::ParImpar] {
+            iguales(&cobertura_de(&t, 8, 8, regla), &a_lo_bruto(&t, 8, 8, regla, 40), 0.03, &format!("caso {caso} {regla:?}"));
+        }
+    }
+}
+
+#[test]
+fn convexo_igual_que_general() {
+    let c = [(1.2, 0.3), (6.7, 1.1), (7.4, 4.9), (3.3, 7.8), (0.4, 5.0)];
+    let rapido = cobertura_de(&poli(&c), 8, 8, Regla::NoNulo);
+    // Un segundo subpath sin área obliga a ir por el camino general.
+    let mut t = poli(&c);
+    t.poligono([Punto::new(2.0, 2.0), Punto::new(3.0, 3.0), Punto::new(2.0, 2.0)]);
+    iguales(&rapido, &cobertura_de(&t, 8, 8, Regla::NoNulo), 1e-5, "convexo");
+    let area: f32 = rapido.iter().sum();
+    let real: f64 = (0..5).map(|i| (c[i].0 * c[(i + 1) % 5].1 - c[(i + 1) % 5].0 * c[i].1) * 0.5).sum();
+    assert!((area as f64 - real).abs() < 1e-3, "{area} {real}");
+}
+
+#[test]
+fn tira_finisima_no_se_pierde() {
+    // 0,004 px de alto: la cobertura es exactamente esa.
+    let t = poli(&[(0.0, 3.2), (8.0, 3.2), (8.0, 3.204), (0.0, 3.204)]);
+    let mut dos = t.clone();
+    dos.poligono([Punto::new(0.0, 5.0), Punto::new(8.0, 5.0), Punto::new(8.0, 5.004), Punto::new(0.0, 5.004)]);
+    for (c, f) in [(cobertura_de(&t, 8, 8, Regla::NoNulo), 3), (cobertura_de(&dos, 8, 8, Regla::NoNulo), 5)] {
+        assert!((c[f * 8 + 2] - 0.004).abs() < 1e-5, "{}", c[f * 8 + 2]);
+    }
+}
+
+#[test]
+fn fila_densa_igual_que_exacta() {
+    // Muchas agujas que se cruzan: suma de muchas veces el mismo path (misma unión).
+    let mut r = Azar(1234567);
+    let base: Vec<Vec<Punto>> = (0..40)
+        .map(|_| {
+            let (x, y) = (r.f(0.0, 16.0), r.f(0.0, 16.0));
+            vec![Punto::new(x, y), Punto::new(r.f(0.0, 16.0), r.f(0.0, 16.0)), Punto::new(x + 0.3, y + 0.2)]
+        })
+        .map(|mut v: Vec<Punto>| {
+            // Todas en el mismo sentido, para que no se anulen.
+            if (v[1].x - v[0].x) * (v[2].y - v[0].y) < (v[1].y - v[0].y) * (v[2].x - v[0].x) {
+                v.reverse();
+            }
+            v
+        })
+        .collect();
+    let mut uno = Trayecto::new();
+    base.iter().for_each(|b| uno.poligono(b.iter().copied()));
+    let mut muchos = Trayecto::new();
+    for _ in 0..3000 {
+        base.iter().for_each(|b| muchos.poligono(b.iter().copied()));
+    }
+    let (a, b) = (cobertura_de(&uno, 16, 16, Regla::NoNulo), cobertura_de(&muchos, 16, 16, Regla::NoNulo));
+    iguales(&a, &b, 0.08, "densa");
+    let (sa, sb): (f32, f32) = (a.iter().sum(), b.iter().sum());
+    assert!((sa - sb).abs() < 0.01 * sa, "{sa} {sb}");
+}
+
+fn pluma(grosor: f64, remate: Remate, union: Union) -> Pluma {
+    Pluma { grosor, remate, union, limite_inglete: 10.0, guiones: vec![], fase: 0.0 }
+}
+
+fn area_trazo(t: &Trayecto, m: &Matriz, p: &Pluma, lado: usize) -> f64 {
+    let mut s = Trayecto::new();
+    let k = trazar(t, 0..t.subs.len(), m, p, &Caja::new(0.0, 0.0, lado as f64, lado as f64), &mut s);
+    cobertura_de(&s, lado, lado, Regla::NoNulo).iter().map(|&c| c as f64).sum::<f64>() * k
+}
+
+fn linea(p: &[(f64, f64)]) -> Trayecto {
+    let mut t = Trayecto::new();
+    t.mover(Punto::new(p[0].0, p[0].1));
+    p[1..].iter().for_each(|&(x, y)| t.linea(Punto::new(x, y)));
+    t.terminar();
+    t
+}
+
+#[test]
+fn trazos_con_remates_y_uniones() {
+    let m = Matriz::IDENTIDAD;
+    let t = linea(&[(10.0, 20.0), (30.0, 20.0)]);
+    let pi = std::f64::consts::PI;
+    for (r, extra) in [(Remate::Plano, 0.0), (Remate::Cuadrado, 16.0), (Remate::Redondo, 4.0 * pi)] {
+        let a = area_trazo(&t, &m, &pluma(4.0, r, Union::Inglete), 40);
+        assert!((a - 80.0 - extra).abs() < 0.05, "{r:?}: {a}");
+    }
+    // Una ele: dos brazos de 20 × 4 que comparten media esquina, más la unión.
+    let ele = linea(&[(10.0, 30.0), (30.0, 30.0), (30.0, 10.0)]);
+    for (u, extra) in [(Union::Bisel, 2.0), (Union::Inglete, 4.0), (Union::Redonda, pi)] {
+        let a = area_trazo(&ele, &m, &pluma(4.0, Remate::Plano, u), 40);
+        assert!((a - 156.0 - extra).abs() < 0.05, "{u:?}: {a}");
+    }
+    // Cerrado: un marco.
+    let mut c = Trayecto::new();
+    c.rectangulo(&Caja::new(10.0, 10.0, 30.0, 25.0));
+    let a = area_trazo(&c, &m, &pluma(2.0, Remate::Plano, Union::Inglete), 40);
+    assert!((a - (22.0 * 17.0 - 18.0 * 13.0)).abs() < 1e-3, "{a}");
+}
+
+#[test]
+fn trazo_con_escala_no_uniforme() {
+    // El path llega en píxeles; la pluma, en unidades de usuario: vertical gruesa, horizontal fina.
+    let m = Matriz::new(4.0, 0.0, 0.0, 1.0, 0.0, 0.0);
+    let a = area_trazo(&linea(&[(20.0, 5.0), (20.0, 35.0)]), &m, &pluma(2.0, Remate::Plano, Union::Inglete), 40);
+    assert!((a - 240.0).abs() < 0.01, "{a}");
+    let a = area_trazo(&linea(&[(5.0, 20.0), (35.0, 20.0)]), &m, &pluma(2.0, Remate::Plano, Union::Inglete), 40);
+    assert!((a - 60.0).abs() < 0.01, "{a}");
+}
+
+#[test]
+fn guiones_integrados_igual_que_uno_a_uno() {
+    let m = Matriz::IDENTIDAD;
+    let t = linea(&[(2.0, 20.0), (38.0, 24.0)]);
+    let largo = (36.0f64 * 36.0 + 16.0).sqrt();
+    for periodo in [6.0, 0.5, 0.06, 0.04, 1e-6] {
+        for (remate, extra) in [(Remate::Plano, 0.0), (Remate::Cuadrado, 0.004)] {
+            let mut p = pluma(0.004, remate, Union::Inglete);
+            p.guiones = vec![periodo * 0.3, periodo * 0.7];
+            p.fase = periodo * 0.1;
+            let f = 0.3 + f64::min(extra / periodo, 0.7);
+            let a = area_trazo(&t, &m, &p, 40);
+            let e = f * largo * 0.004;
+            assert!((a - e).abs() < 0.004 * (periodo + 0.02), "periodo {periodo} {remate:?}: {a} {e}");
+        }
+    }
+}
+
+#[test]
+fn guiones_en_rectangulo_cerrado_doblan_la_esquina() {
+    let mut t = Trayecto::new();
+    t.rectangulo(&Caja::new(10.0, 10.0, 30.0, 30.0));
+    let mut p = pluma(2.0, Remate::Plano, Union::Inglete);
+    p.guiones = vec![4.0, 6.0];
+    p.fase = 2.0; // medio guion a cada lado de cada esquina
+    let mut s = Trayecto::new();
+    trazar(&t, 0..1, &Matriz::IDENTIDAD, &p, &Caja::TODO, &mut s);
+    let c = cobertura_de(&s, 40, 40, Regla::NoNulo);
+    for (x, y) in [(9, 9), (30, 9), (30, 30), (9, 30)] {
+        assert!((c[y * 40 + x] - 1.0).abs() < 1e-4, "esquina {x},{y}: {}", c[y * 40 + x]);
+    }
+    assert!(c[9 * 40 + 15] < 1e-6, "hueco");
+}
+
+fn pintar(l: &Lista, w: usize, h: usize) -> Capa {
+    let mut c = Capa::new(0, 0, w, h).expect("capa");
+    pintar_lista(&mut c, l, &|n, f| (0..n).for_each(f));
+    c
+}
+
+fn circulo(cx: f64, cy: f64, r: f64) -> Trayecto {
+    let mut t = Trayecto::new();
+    t.poligono((0..400).map(|i| {
+        let a = i as f64 / 400.0 * std::f64::consts::TAU;
+        Punto::new(cx + r * a.cos(), cy + r * a.sin())
+    }));
+    t
+}
+
+#[test]
+fn recortes_encadenados_sin_halos() {
+    // Muchos recortes por el mismo círculo y un relleno tras cada uno: el borde queda con la mezcla de
+    // un solo recorte, no con la de cincuenta.
+    let mut l = Lista::default();
+    let todo = Caja::new(0.0, 0.0, 40.0, 40.0);
+    let mut fondo = Trayecto::new();
+    fondo.rectangulo(&todo);
+    for i in 0..50 {
+        let g = l.geo(&circulo(20.0, 20.0, 15.3), Regla::NoNulo).expect("geo");
+        l.ops.push(Op::Recortar(g));
+        let g = l.geo(&fondo, Regla::NoNulo).expect("geo");
+        l.ops.push(Op::Pintar(g, Tinta::lisa([if i == 49 { 0.0 } else { 1.0 }, 0.0, 0.0], 1.0)));
+    }
+    let c = pintar(&l, 40, 40);
+    let q = cobertura_de(&circulo(20.0, 20.0, 15.3), 40, 40, Regla::NoNulo);
+    for (p, k) in c.px.iter().zip(&q) {
+        assert!((p[3] - k).abs() < 0.01 && p[0].abs() < 1e-4, "{p:?} {k}");
+    }
+}
+
+#[test]
+fn recorte_anidado_y_restaurado() {
+    let mut l = Lista::default();
+    let rect = |l: &mut Lista, x0, y0, x1, y1| {
+        let mut t = Trayecto::new();
+        t.rectangulo(&Caja::new(x0, y0, x1, y1));
+        l.geo(&t, Regla::NoNulo).expect("geo")
+    };
+    let g = rect(&mut l, 0.0, 0.0, 20.0, 20.0);
+    l.ops.push(Op::Pintar(g, Tinta::lisa([0.0, 0.0, 1.0], 1.0)));
+    l.ops.push(Op::Guardar);
+    let g = rect(&mut l, 2.5, 2.25, 12.5, 18.0);
+    l.ops.push(Op::Recortar(g));
+    l.ops.push(Op::Guardar);
+    let g = rect(&mut l, 7.5, 0.0, 30.0, 10.5);
+    l.ops.push(Op::Recortar(g));
+    let g = rect(&mut l, 0.0, 0.0, 20.0, 20.0);
+    l.ops.push(Op::Pintar(g, Tinta::lisa([1.0, 0.0, 0.0], 1.0)));
+    l.ops.push(Op::Restaurar);
+    l.ops.push(Op::Restaurar);
+    let g = rect(&mut l, 0.0, 19.0, 20.0, 20.0);
+    l.ops.push(Op::Pintar(g, Tinta::lisa([0.0, 1.0, 0.0], 1.0)));
+    let c = pintar(&l, 20, 20);
+    let rojo = |x: usize, y: usize| c.px[y * 20 + x][0];
+    assert!((rojo(9, 5) - 1.0).abs() < 1e-4);
+    assert!((rojo(7, 5) - 0.5).abs() < 1e-4, "{}", rojo(7, 5));
+    assert!((rojo(12, 5) - 0.5).abs() < 1e-4);
+    assert!((rojo(9, 2) - 0.75).abs() < 1e-4);
+    assert!((rojo(9, 10) - 0.5).abs() < 1e-4);
+    assert!((rojo(12, 10) - 0.25).abs() < 1e-4);
+    assert!(rojo(3, 5) == 0.0 && rojo(15, 5) == 0.0 && rojo(9, 15) == 0.0);
+    assert!((c.px[19 * 20 + 4][1] - 1.0).abs() < 1e-6);
+    assert!(c.px.iter().all(|p| (p[3] - 1.0).abs() < 1e-4));
+}
+
+#[test]
+fn discos_igual_que_poligonos() {
+    let mut r = Azar(99);
+    for _ in 0..200 {
+        let (x, y, ra) = (r.f(1.0, 7.0), r.f(1.0, 7.0), r.f(0.05, 0.49));
+        let mut l = Lista::default();
+        l.discos.push([x as f32, y as f32]);
+        l.ops.push(Op::Discos(0, 1, ra as f32, Tinta::lisa([0.0; 3], 1.0)));
+        let c = pintar(&l, 8, 8);
+        let q = cobertura_de(&circulo(x, y, ra), 8, 8, Regla::NoNulo);
+        for (p, k) in c.px.iter().zip(&q) {
+            assert!((p[3] - k).abs() < 1e-3, "{x} {y} {ra}: {} {k}", p[3]);
+        }
+    }
+}

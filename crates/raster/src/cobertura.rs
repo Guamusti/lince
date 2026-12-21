@@ -1,0 +1,450 @@
+//! De aristas a cobertura, fila a fila, dentro de una banda de filas.
+//!
+//! Dos caminos que dan lo mismo donde los dos valen:
+//!
+//! - **Convexo**: la suma de áreas con signo de cada arista es la cobertura exacta.
+//! - **General**: cada fila se parte en franjas entre vértices y cruces; dentro de una franja las
+//!   aristas no se cortan, así que la regla de relleno decide qué trapecios están dentro y su área
+//!   se suma exacta. Si una fila tiene demasiadas franjas y aristas, se pasa a una rejilla de
+//!   `SUB_X` × `LINEAS` muestras por píxel, con el número de vueltas exacto en cada una.
+
+use crate::Punto;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Regla {
+    NoNulo,
+    ParImpar,
+}
+
+impl Regla {
+    #[inline]
+    pub fn dentro(self, vueltas: i32) -> bool {
+        match self {
+            Regla::NoNulo => vueltas != 0,
+            Regla::ParImpar => vueltas & 1 != 0,
+        }
+    }
+}
+
+/// Arista que baja de `y0` a `y1`; `dir` es +1 si el path la recorre hacia abajo.
+#[derive(Debug, Clone, Copy)]
+pub struct Arista {
+    pub x0: f64,
+    pub y0: f64,
+    pub y1: f64,
+    /// Avance de x por unidad de y.
+    pub m: f64,
+    pub dir: i32,
+}
+
+impl Arista {
+    #[inline]
+    pub fn entre(p: Punto, q: Punto) -> Option<Arista> {
+        if p.y < q.y {
+            Some(Arista { x0: p.x, y0: p.y, y1: q.y, m: (q.x - p.x) / (q.y - p.y), dir: 1 })
+        } else if q.y < p.y {
+            Some(Arista { x0: q.x, y0: q.y, y1: p.y, m: (p.x - q.x) / (p.y - q.y), dir: -1 })
+        } else {
+            None
+        }
+    }
+    #[inline]
+    pub fn x(&self, y: f64) -> f64 {
+        self.x0 + self.m * (y - self.y0)
+    }
+}
+
+/// Trabajo (aristas × franjas) a partir del cual una fila se resuelve por muestras.
+const TOPE_FILA: usize = 1 << 20;
+/// Cortes por cruces que se resuelven exactos en una franja.
+const TOPE_CRUCES: usize = 256;
+/// Rejilla de las filas densas.
+const SUB_X: usize = 128;
+const LINEAS: usize = 8;
+/// Dos alturas más cercanas que esto son la misma.
+const EPS: f64 = 1e-7;
+
+#[derive(Clone, Copy)]
+struct Activa {
+    xa: f64,
+    xb: f64,
+    dir: i32,
+}
+
+#[derive(Default)]
+pub struct Escaner {
+    pub aristas: Vec<Arista>,
+    acc: Vec<f64>,
+    cob: Vec<f32>,
+    rango: Vec<(usize, usize)>,
+    por_fila: Vec<Vec<u32>>,
+    cortes: Vec<f64>,
+    activas: Vec<Activa>,
+    delta: Vec<i16>,
+    compactas: [Vec<[f32; 4]>; 2],
+}
+
+/// Suma a `acc` el área que deja a su derecha un tramo de recta de (`xa`) a (`xb`) que baja `d`
+/// (con signo) dentro de una fila. `w` es el ancho; lo de la izquierda cuenta entero y lo de la
+/// derecha, nada. Actualiza el rango de celdas tocadas.
+#[inline]
+fn sumar(acc: &mut [f64], w: usize, r: &mut (usize, usize), xa: f64, xb: f64, d: f64) {
+    let (l, h) = if xa <= xb { (xa, xb) } else { (xb, xa) };
+    let wf = w as f64;
+    if l >= wf {
+        return;
+    }
+    if h <= 0.0 {
+        acc[0] += d;
+        r.0 = 0;
+        r.1 = r.1.max(1);
+        return;
+    }
+    let (mut l, mut h, mut d) = (l, h, d);
+    if l < 0.0 {
+        let t = -l / (h - l);
+        acc[0] += d * t;
+        r.0 = 0;
+        r.1 = r.1.max(1);
+        d *= 1.0 - t;
+        l = 0.0;
+    }
+    if h > wf {
+        d *= (wf - l) / (h - l);
+        h = wf;
+    }
+    let i = l as usize;
+    let j = h as usize;
+    r.0 = r.0.min(i);
+    if j <= i {
+        let f = 0.5 * (l + h) - i as f64;
+        acc[i] += d * (1.0 - f);
+        acc[i + 1] += d * f;
+        r.1 = r.1.max(i + 2);
+        return;
+    }
+    // Varias celdas: el área a la derecha de la recta en cada celda, por diferencias.
+    let s = d / (h - l);
+    let mut previo = 0.0;
+    let mut x = l;
+    for c in i..=j.min(w) {
+        let fin = h.min((c + 1) as f64);
+        if fin <= x && c > i {
+            break;
+        }
+        // Altura ya recorrida que llena toda la celda, más el trapecio de este trozo.
+        let t = (fin - x) * s;
+        let ya = (x - l) * s;
+        let area = ya + t * ((c + 1) as f64 - 0.5 * (x + fin));
+        acc[c] += area - previo;
+        previo = area;
+        r.1 = r.1.max(c + 2);
+        x = fin;
+        if c + 1 > j || fin >= h {
+            acc[c + 1] += d - previo;
+            return;
+        }
+    }
+    acc[(j + 1).min(w + 1)] += d - previo;
+}
+
+impl Escaner {
+    pub fn limpiar(&mut self) {
+        self.aristas.clear();
+    }
+
+    /// Añade un polígono (se cierra solo) desplazado (`dx`, `dy`); solo lo que toca `0..alto`.
+    pub fn poligono(&mut self, pts: impl Iterator<Item = Punto>, alto: f64) {
+        let mut pts = pts;
+        let Some(p0) = pts.next() else { return };
+        let mut a = p0;
+        for b in pts {
+            self.arista(a, b, alto);
+            a = b;
+        }
+        self.arista(a, p0, alto);
+    }
+
+    #[inline]
+    fn arista(&mut self, a: Punto, b: Punto, alto: f64) {
+        if (a.y <= 0.0 && b.y <= 0.0) || (a.y >= alto && b.y >= alto) {
+            return;
+        }
+        if let Some(e) = Arista::entre(a, b) {
+            self.aristas.push(e);
+        }
+    }
+
+    /// Rellena lo acumulado en una ventana de `ancho` × `alto` píxeles y llama a `salida(fila, x
+    /// inicial, coberturas)` por cada fila con algo.
+    pub fn rellenar(
+        &mut self,
+        ancho: usize,
+        alto: usize,
+        regla: Regla,
+        convexa: bool,
+        mut salida: impl FnMut(usize, usize, &[f32]),
+    ) {
+        if self.aristas.is_empty() || ancho == 0 || alto == 0 {
+            return;
+        }
+        let fila = ancho + 3;
+        self.compactas.iter_mut().for_each(Vec::clear);
+        if self.acc.len() < fila {
+            self.acc.resize(fila, 0.0);
+        }
+        if self.cob.len() < fila {
+            self.cob.resize(fila, 0.0);
+        }
+        if convexa {
+            if self.acc.len() < fila * alto {
+                self.acc.resize(fila * alto, 0.0);
+            }
+            self.rango.clear();
+            self.rango.resize(alto, (usize::MAX, 0));
+            let (mut fa, mut fb) = (alto, 0);
+            for e in &self.aristas {
+                let y0 = e.y0.max(0.0);
+                let y1 = e.y1.min(alto as f64);
+                let ya = y0 as usize;
+                let yb = (y1.ceil() as usize).min(alto);
+                fa = fa.min(ya);
+                fb = fb.max(yb);
+                let mut y = y0;
+                let mut x = e.x(y0);
+                for f in ya..yb {
+                    let s = y1.min((f + 1) as f64);
+                    let xs = e.x(s);
+                    sumar(&mut self.acc[f * fila..][..fila], ancho, &mut self.rango[f], x, xs, (s - y) * e.dir as f64);
+                    (x, y) = (xs, s);
+                }
+            }
+            for f in fa..fb {
+                let r = self.rango[f];
+                emitir(&mut self.acc[f * fila..][..fila], &mut self.cob, r, ancho, |x, c| salida(f, x, c));
+            }
+            return;
+        }
+        if self.aristas.len() > TOPE_FILA / 4 {
+            // Tantas aristas que casi todas las filas serán densas: sin listas por fila.
+            self.compactar(alto);
+            for f in 0..alto {
+                self.fila_densa(f as f64, regla, ancho);
+                salida(f, 0, &self.cob[..ancho]);
+            }
+            return;
+        }
+        if self.por_fila.len() < alto {
+            self.por_fila.resize_with(alto, Vec::new);
+        }
+        for v in &mut self.por_fila[..alto] {
+            v.clear();
+        }
+        for (i, e) in self.aristas.iter().enumerate() {
+            let ya = e.y0.max(0.0) as usize;
+            let yb = (e.y1.ceil() as usize).min(alto);
+            for v in &mut self.por_fila[ya..yb] {
+                v.push(i as u32);
+            }
+        }
+        for f in 0..alto {
+            if self.por_fila[f].is_empty() {
+                continue;
+            }
+            let idx = std::mem::take(&mut self.por_fila[f]);
+            let mut r = (usize::MAX, 0);
+            if self.fila_exacta(f as f64, &idx, regla, ancho, &mut r) {
+                emitir(&mut self.acc[..fila], &mut self.cob, r, ancho, |x, c| salida(f, x, c));
+            } else {
+                if self.compactas.iter().all(Vec::is_empty) {
+                    self.compactar(alto);
+                }
+                self.fila_densa(f as f64, regla, ancho);
+                salida(f, 0, &self.cob[..ancho]);
+            }
+            self.por_fila[f] = idx;
+        }
+    }
+
+    /// `false` si la fila es demasiado densa y no se ha tocado nada.
+    fn fila_exacta(&mut self, y: f64, idx: &[u32], regla: Regla, w: usize, r: &mut (usize, usize)) -> bool {
+        self.cortes.clear();
+        self.cortes.push(y);
+        self.cortes.push(y + 1.0);
+        for &i in idx {
+            let e = &self.aristas[i as usize];
+            for v in [e.y0, e.y1] {
+                if v > y && v < y + 1.0 {
+                    self.cortes.push(v);
+                }
+            }
+        }
+        if self.cortes.len() > 2 {
+            self.cortes.sort_unstable_by(f64::total_cmp);
+            self.cortes.dedup_by(|b, a| *b - *a < EPS);
+        }
+        if (self.cortes.len() - 1).saturating_mul(idx.len()) > TOPE_FILA || idx.len() > TOPE_FILA / 16 {
+            return false;
+        }
+        let mut cruces = 0;
+        for k in 0..self.cortes.len() - 1 {
+            let (a, b) = (self.cortes[k], self.cortes[k + 1]);
+            self.activas.clear();
+            for &i in idx {
+                let e = &self.aristas[i as usize];
+                if e.y0 <= a + EPS && e.y1 >= b - EPS {
+                    self.activas.push(Activa { xa: e.x(a), xb: e.x(b), dir: e.dir });
+                }
+            }
+            if self.activas.len() > 1 {
+                franja(&mut self.activas, a, b, regla, &mut self.acc, w, r, &mut cruces);
+            }
+        }
+        true
+    }
+
+    /// Aristas para las filas densas, en poca memoria: x (en casillas) en `y0`, avance de x por línea
+    /// de muestreo, `y0` e `y1`, ya cortadas a la banda. Primero las que bajan y luego las que suben.
+    fn compactar(&mut self, alto: usize) {
+        for e in &self.aristas {
+            let y0 = e.y0.max(0.0);
+            let y1 = e.y1.min(alto as f64);
+            let k = SUB_X as f64;
+            let v = [e.x(y0) * k + 0.5, e.m * k / LINEAS as f64, y0, y1].map(|v| v as f32);
+            self.compactas[(e.dir < 0) as usize].push(v);
+        }
+    }
+
+    fn fila_densa(&mut self, y: f64, regla: Regla, w: usize) {
+        // Una tira de casillas por línea de muestreo. Cada arista se lee una vez y marca todas las
+        // líneas que cruza en la fila.
+        let n = w * SUB_X;
+        let tira = n + 1;
+        self.delta.resize(tira * LINEAS, 0);
+        let tope = n as f32;
+        let ult = (LINEAS - 1) as f32;
+        let yl = y as f32;
+        // La posición de una arista en unidades de línea de muestreo desde el principio de la fila.
+        for (lista, dir) in self.compactas.iter().zip([1i16, -1]) {
+            for &[x0, m, y0, y1] in lista {
+                let y0 = (y0 - yl) * LINEAS as f32 - 0.5;
+                let y1 = (y1 - yl) * LINEAS as f32 - 0.5;
+                if y1 <= 0.0 || y0 > ult {
+                    continue;
+                }
+                let a = y0.ceil().max(0.0);
+                let b = (y1.ceil() as usize).min(LINEAS);
+                let mut x = x0 + m * (a - y0);
+                for l in a as usize..b {
+                    let c = x.clamp(0.0, tope) as usize;
+                    let d = &mut self.delta[l * tira + c];
+                    *d = d.wrapping_add(dir);
+                    x += m;
+                }
+            }
+        }
+        self.cob[..w].fill(0.0);
+        for t in self.delta.chunks_exact_mut(tira) {
+            let mut v = 0i16;
+            for (c, bloque) in self.cob[..w].iter_mut().zip(t[..n].as_chunks_mut::<SUB_X>().0) {
+                let mut m = 0u32;
+                for d in bloque.iter_mut() {
+                    v = v.wrapping_add(*d);
+                    *d = 0;
+                    m += regla.dentro(v as i32) as u32;
+                }
+                *c += m as f32;
+            }
+            t[n] = 0;
+        }
+        for c in &mut self.cob[..w] {
+            *c *= 1.0 / (SUB_X * LINEAS) as f32;
+        }
+    }
+}
+
+/// Rellena la franja [a, b], que ninguna arista empieza ni acaba por dentro. Los cruces la parten.
+#[allow(clippy::too_many_arguments)]
+fn franja(
+    act: &mut [Activa],
+    a: f64,
+    b: f64,
+    regla: Regla,
+    acc: &mut [f64],
+    w: usize,
+    r: &mut (usize, usize),
+    cruces: &mut usize,
+) {
+    if act.len() <= 32 {
+        // Inserción: casi siempre vienen ya ordenadas o casi.
+        for i in 1..act.len() {
+            let mut j = i;
+            while j > 0 && act[j - 1].xa + act[j - 1].xb > act[j].xa + act[j].xb {
+                act.swap(j - 1, j);
+                j -= 1;
+            }
+        }
+    } else {
+        act.sort_unstable_by(|p, q| (p.xa + p.xb).total_cmp(&(q.xa + q.xb)));
+    }
+    const E: f64 = 1e-6;
+    if *cruces < TOPE_CRUCES {
+        // Con el orden de la mitad, un par vecino invertido arriba o abajo es un cruce.
+        let mut t = 1.0f64;
+        for p in act.windows(2) {
+            let (da, db) = (p[1].xa - p[0].xa, p[1].xb - p[0].xb);
+            if (da < -E && db > E) || (db < -E && da > E) {
+                t = t.min(da / (da - db));
+            }
+        }
+        if t > 1e-6 && t < 1.0 - 1e-6 {
+            *cruces += 1;
+            let m = a + (b - a) * t;
+            if m > a && m < b {
+                let mut abajo: Vec<Activa> = Vec::with_capacity(act.len());
+                for e in act.iter_mut() {
+                    let xm = e.xa + (e.xb - e.xa) * t;
+                    abajo.push(Activa { xa: xm, xb: e.xb, dir: e.dir });
+                    e.xb = xm;
+                }
+                franja(act, a, m, regla, acc, w, r, cruces);
+                return franja(&mut abajo, m, b, regla, acc, w, r, cruces);
+            }
+        }
+    }
+    let d = b - a;
+    let mut v = 0;
+    for e in act.iter() {
+        let antes = regla.dentro(v);
+        v += e.dir;
+        let ahora = regla.dentro(v);
+        if antes != ahora {
+            sumar(acc, w, r, e.xa, e.xb, if ahora { d } else { -d });
+        }
+    }
+}
+
+/// Suma acumulada de una fila; la deja a cero.
+#[inline]
+fn emitir(acc: &mut [f64], cob: &mut [f32], r: (usize, usize), w: usize, salida: impl FnOnce(usize, &[f32])) {
+    if r.0 >= r.1 {
+        return;
+    }
+    let mut s = 0.0;
+    for x in r.0..r.1 {
+        s += acc[x];
+        acc[x] = 0.0;
+        // El redondeo deja restos de 1e-16: se ignoran.
+        let c = s.abs() as f32;
+        cob[x] = if c < 1e-6 { 0.0 } else { c.min(1.0) };
+    }
+    let mut fin = r.1.min(w);
+    // Si queda área abierta a la derecha (lo de más allá del borde no se suma), llega hasta el final.
+    if s.abs() > 1e-6 && r.1 < w {
+        cob[r.1..w].fill((s.abs() as f32).min(1.0));
+        fin = w;
+    }
+    if r.0 < fin {
+        salida(r.0, &cob[r.0..fin]);
+    }
+}
