@@ -560,7 +560,7 @@ fn muestras(b: &[i16], q: &[u16; 64], sal: &mut [u8], paso: usize) {
 }
 
 /// Componentes de color de un JPEG, mirando solo su cabecera.
-pub fn componentes_jpeg(d: &[u8]) -> Option<usize> {
+pub fn cabecera_jpeg(d: &[u8]) -> Option<[usize; 3]> {
     let mut p = 2;
     while p + 9 < d.len() {
         if d[p] != 0xff {
@@ -570,7 +570,10 @@ pub fn componentes_jpeg(d: &[u8]) -> Option<usize> {
         match d[p + 1] {
             0xff => p += 1,
             0x01 | 0xd0..=0xd8 => p += 2,
-            0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf => return Some(d[p + 9] as usize),
+            0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf => {
+                let u16_en = |i: usize| u16::from_be_bytes([d[i], d[i + 1]]) as usize;
+                return Some([u16_en(p + 7), u16_en(p + 5), d[p + 9] as usize]);
+            }
             _ => p += 2 + u16::from_be_bytes([d[p + 2], d[p + 3]]) as usize,
         }
     }

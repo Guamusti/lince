@@ -189,7 +189,10 @@ impl Type1 {
                     if self.subs.len() <= k {
                         self.subs.resize(k + 1, vec![]);
                     }
-                    self.subs[k] = v;
+                    // Las fuentes con dos juegos de subrutinas llevan primero el de alta resolución.
+                    if self.subs[k].is_empty() {
+                        self.subs[k] = v;
+                    }
                 }
             }
         }

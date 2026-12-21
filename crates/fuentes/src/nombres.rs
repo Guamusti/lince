@@ -9,6 +9,9 @@ pub enum Codificacion {
     Estandar,
     Win,
     Mac,
+    /// Las propias de Symbol y ZapfDingbats.
+    Symbol,
+    Dingbats,
 }
 
 fn tablas() -> &'static [Vec<&'static str>] {

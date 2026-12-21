@@ -14,7 +14,7 @@ mod type1;
 mod type2;
 
 pub use cmap::CMap;
-pub use estandar::{Estilo, estandar};
+pub use estandar::{Estilo, estandar, unicode_de_glifo};
 pub use nombres::{Codificacion, unicode_de};
 
 /// Un tramo de contorno.

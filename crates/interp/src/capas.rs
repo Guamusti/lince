@@ -35,6 +35,16 @@ impl Ocultos {
 
     /// Si un grupo (OCG) o una combinación de ellos (OCMD) no se ve.
     pub fn oculta(&self, doc: &Documento, o: &Objeto) -> bool {
+        // Un grupo puede decir que no es para pantalla.
+        let no_en_pantalla = |o: &Objeto| -> Option<bool> {
+            let v = doc.resolver(o).ok()?;
+            let u = doc.resolver(v.como_dic()?.get(b"Usage")?).ok()?;
+            let w = doc.resolver(u.como_dic()?.get(b"View")?).ok()?;
+            Some(doc.resolver(w.como_dic()?.get(b"ViewState")?).ok()?.es_nombre(b"OFF"))
+        };
+        if no_en_pantalla(o) == Some(true) {
+            return true;
+        }
         if self.apagadas.is_empty() && self.solo.is_none() {
             return false;
         }

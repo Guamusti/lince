@@ -137,13 +137,19 @@ impl Xref {
                     if ini < 0 || n < 0 || n as u64 > tope {
                         return Err(error!("subsección xref imposible: {ini} {n}"));
                     }
-                    let (ini, n) = (ini as u64, n as u64);
+                    let (mut ini, n) = (ini as u64, n as u64);
                     self.crecer(ini + n)?;
-                    for num in ini..ini + n {
+                    for i in 0..n {
+                        let num = ini + i;
                         let (Token::Entero(o), Token::Entero(g), Token::Palabra(t)) = (p.token()?, p.token()?, p.token()?)
                         else {
                             return Err(error!("entrada xref mal formada en el objeto {num}"));
                         };
+                        // La cabeza de la lista de libres es siempre el objeto 0: si aparece como el 1,
+                        // la subsección está mal numerada.
+                        let corrida = i == 0 && num == 1 && o == 0 && g == 65535 && t.es(b"f");
+                        ini -= corrida as u64;
+                        let num = num - corrida as u64;
                         let e = if t.es(b"n") {
                             if o <= 0 || !(0..=65535).contains(&g) {
                                 Entrada::Libre // entradas «en uso» imposibles: como libres

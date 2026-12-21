@@ -80,10 +80,16 @@ fn a8(v: f32) -> u8 {
 }
 
 impl Imagen {
-    pub fn new(doc: &Documento, d: &Dic, espacio: Option<Arc<Espacio>>) -> Option<Imagen> {
-        let (ancho, alto) = dimensiones(doc, d)?;
+    /// `jpeg`: ancho, alto y componentes de la cabecera, que mandan sobre el diccionario.
+    pub fn new(doc: &Documento, d: &Dic, espacio: Option<Arc<Espacio>>, jpeg: Option<[usize; 3]>) -> Option<Imagen> {
+        let (ancho, alto) = match jpeg {
+            Some([w, h, _]) if w > 0 && h > 0 => (w, h),
+            _ => dimensiones(doc, d)?,
+        };
         let mascara = es_mascara(doc, d);
-        let bits = if mascara {
+        let bits = if jpeg.is_some() {
+            8
+        } else if mascara {
             1
         } else {
             entero(doc, d, b"BitsPerComponent").or_else(|| entero(doc, d, b"BPC")).unwrap_or(8) as u32

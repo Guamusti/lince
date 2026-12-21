@@ -46,6 +46,8 @@ pub struct Cache {
     mallas: Vec<(usize, Matriz, Marco, Arc<dyn Pintor>)>,
     imagenes: HashMap<(Ref, bool, usize, usize), Arc<Textura>>,
     peso_imagenes: usize,
+    /// Lo que dicen de sí mismos los JPEG.
+    jpeg: HashMap<Ref, Option<[usize; 3]>>,
     /// Texturas de grupos pequeños: con qué estado se dibujaron y a qué escala.
     texturas: HashMap<Ref, (Estado, u32, Arc<Textura>)>,
     usos: HashMap<Ref, u32>,
@@ -768,6 +770,8 @@ impl<'a> Interprete<'a> {
                 let Some(o) = d.get(k) else { continue };
                 let v = self.doc.resolver(o)?;
                 let Objeto::Flujo(m) = &*v else { continue };
+                // Una `/Mask` que no es `/ImageMask` se usa como si fuera suave.
+                let mascara = mascara && imagen::es_mascara(self.doc, &m.dic);
                 if let Some(alfa) = self.pintor_imagen(m, o.como_ref(), &ctm, Some(mascara), None)? {
                     p = Arc::new(Calada { alfa, color: Err(p) });
                     break;
@@ -805,18 +809,21 @@ impl<'a> Interprete<'a> {
             }
         };
         // Sin espacio, el de los componentes que traiga el JPEG.
-        let espacio = match espacio {
-            Some(e) => Some(e),
-            None if alfa.is_none() && cs.is_none() => doc.componentes_jpeg(f).map(|n| {
-                Arc::new(match n {
+        let jpeg = match clave {
+            Some(r) => *self.cache.jpeg.entry(r).or_insert_with(|| doc.cabecera_jpeg(f)),
+            None => None,
+        };
+        let espacio = match (espacio, jpeg) {
+            (e, Some([_, _, n])) if alfa.is_none() && e.as_ref().is_none_or(|e| e.componentes() != n) => {
+                Some(Arc::new(match n {
                     1 => Espacio::Gris,
                     4 => Espacio::Cmyk,
                     _ => Espacio::Rgb,
-                })
-            }),
-            None => None,
+                }))
+            }
+            (e, _) => e,
         };
-        let Some(info) = Imagen::new(doc, &f.dic, espacio) else { return Ok(None) };
+        let Some(info) = Imagen::new(doc, &f.dic, espacio, jpeg) else { return Ok(None) };
         let (w, h) = (info.ancho, info.alto);
         let (pu, pv) = (m.a.hypot(m.b).max(1e-3), m.c.hypot(m.d).max(1e-3));
         let recto = m.b == 0.0 && m.c == 0.0;

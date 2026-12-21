@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use fuentes::{CMap, Codificacion, Contorno, Estilo, Programa, estandar, unicode_de};
+use fuentes::{CMap, Codificacion, Contorno, Estilo, Programa, estandar, unicode_de, unicode_de_glifo};
 use raster::Matriz;
 use sintaxis::{Dic, Documento, Objeto, Ref};
 
@@ -55,12 +55,25 @@ struct Compuesta {
     /// Sin programa propio: el glifo se busca por su texto.
     sustituida: bool,
     textos: Option<CMap>,
+    /// `/Ordering` de sus CIDs.
+    orden: Orden,
     /// Rangos (a, b, ancho), ordenados.
     anchos: Vec<(u32, u32, f64)>,
     dw: f64,
     /// Rangos (a, b, [avance vertical, vx, vy]).
     verticales: Vec<(u32, u32, [f64; 3])>,
     dw2: [f64; 2],
+}
+
+/// Qué significan los CIDs de una fuente que no viene incrustada.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Orden {
+    /// Glifos de la fuente original.
+    Glifos,
+    /// `/ToUnicode /Identity-H`: Unicode.
+    Unicode,
+    /// Una colección CJK de Adobe, con el ASCII en los primeros.
+    Cjk,
 }
 
 pub struct Tipo3 {
@@ -239,8 +252,13 @@ impl Fuente {
                 let cid = f.cmap.cid(codigo, n);
                 let ancho = buscar(&f.anchos, cid).unwrap_or(f.dw) / 1000.0;
                 let g = self.programa.as_ref().and_then(|p| f.glifo(p, codigo, cid));
+                // Una sustituta más ancha que la original se estrecha.
+                let estrecha = |g| match self.programa.as_ref().and_then(|p| p.avance(g)) {
+                    Some(a) if f.sustituida && ancho > 0.0 && a > ancho => ancho / a,
+                    _ => 1.0,
+                };
                 let mut l = Letra {
-                    dibujo: g.map_or(Dibujo::Nada, |g| Dibujo::Glifo(g, 1.0)),
+                    dibujo: g.map_or(Dibujo::Nada, |g| Dibujo::Glifo(g, estrecha(g))),
                     avance: ancho,
                     origen: (0.0, 0.0),
                     blanco: n == 1 && b == 32,
@@ -261,8 +279,13 @@ impl Compuesta {
         if self.sustituida || self.unicode {
             let u = match self.textos.as_ref().and_then(|t| t.texto(codigo)) {
                 Some(t) => t.chars().next()? as u32,
-                None if self.unicode => codigo,
-                None => return None,
+                None if self.unicode || self.orden == Orden::Unicode => codigo,
+                None => match (self.orden, cid) {
+                    (Orden::Cjk, 1..=95) => cid + 31,
+                    (Orden::Cjk, 231..=325) => cid - 199, // las de media anchura de Japan1
+                    (Orden::Cjk, _) => return None,
+                    _ => unicode_de_glifo(cid)?,
+                },
             };
             return p.por_unicode(u);
         }
@@ -281,13 +304,13 @@ fn simple(doc: &Documento, d: &Dic) -> Option<(Simple, Arc<Programa>)> {
     let (base, dif) = codificacion(doc, d);
     let propio = incrustado(doc, fd).map(Arc::new);
     let sustituida = propio.is_none();
-    let (p, dingbats) = match propio {
-        Some(p) => (p, false),
+    let (p, propia) = match propio {
+        Some(p) => (p, None),
         None => estandar(&nombre, estilo(doc, fd))?,
     };
     let simbolica = fd.and_then(|d| entero(doc, d, b"Flags")).is_some_and(|b| b & 4 != 0 && b & 32 == 0);
     // Sin `/Encoding`, vale la de dentro del programa; una sustituta usa la estándar.
-    let base = if sustituida && !dingbats { base.or(Some(Codificacion::Estandar)) } else { base };
+    let base = if sustituida { propia.or(base).or(Some(Codificacion::Estandar)) } else { base };
     let declarados = anchos_simples(doc, d);
     let falta = fd.and_then(|d| doc.numero(d.get(b"MissingWidth")?)).unwrap_or(0.0);
     let hay = declarados.iter().any(Option::is_some);
@@ -337,6 +360,10 @@ fn compuesta(doc: &Documento, d: &Dic) -> Option<(Compuesta, Option<Arc<Programa
     let sustituida = propio.is_none();
     let nombre = nombre_de(h.get(b"BaseFont"), doc).unwrap_or_default();
     let p = propio.or_else(|| estandar(&nombre, estilo(doc, fd)).map(|e| e.0));
+    let info = h.get(b"CIDSystemInfo").and_then(|o| doc.resolver(o).ok());
+    let orden = info.as_ref().and_then(|v| v.como_dic()).and_then(|d| doc.resolver(d.get(b"Ordering")?).ok());
+    let cjk = matches!(orden.as_deref(), Some(Objeto::Cadena(s)) if [&b"Japan1"[..], b"GB1", b"CNS1", b"Korea1", b"KR"].contains(&s.as_slice()));
+    let directo = nombre_de(d.get(b"ToUnicode"), doc).is_some_and(|n| n.starts_with("Identity"));
     let dw2 = numeros(doc, h.get(b"DW2"));
     let c = Compuesta {
         cmap,
@@ -344,6 +371,7 @@ fn compuesta(doc: &Documento, d: &Dic) -> Option<(Compuesta, Option<Arc<Programa
         a_gid: h.get(b"CIDToGIDMap").and_then(|o| bytes_de(doc, o, 1 << 17)),
         sustituida,
         textos,
+        orden: if directo { Orden::Unicode } else if cjk { Orden::Cjk } else { Orden::Glifos },
         anchos: rangos::<1>(doc, h.get(b"W")).into_iter().map(|(a, b, [w])| (a, b, w)).collect(),
         dw: h.get(b"DW").and_then(|o| doc.numero(o)).unwrap_or(1000.0),
         verticales: rangos::<3>(doc, h.get(b"W2")),

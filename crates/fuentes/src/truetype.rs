@@ -51,10 +51,21 @@ impl TrueType {
         if let Some(h) = f.tabla(b"head") {
             let em = u16_en(h, 18).filter(|&e| e > 0).unwrap_or(1000) as f64;
             let larga = i16_en(h, 50) == Some(1);
+            // Sin su número mágico ni un tamaño creíble, las tablas no están donde dicen.
+            if u32_en(h, 12) != Some(0x5f0f_3cf5) && !(16.0..=16384.0).contains(&em) {
+                return None;
+            }
             (f.em, f.loca_larga) = (em, larga);
         }
         let por_loca = f.tabla(b"loca").map_or(0, |t| (t.len() / if f.loca_larga { 4 } else { 2 }).saturating_sub(1));
         f.n = f.tabla(b"maxp").and_then(|t| u16_en(t, 4)).map_or(por_loca, |n| n as usize);
+        // Hay fuentes que mienten sobre el formato de `loca`: manda su largo si solo cuadra con el otro.
+        let largo = f.tabla(b"loca").map_or(0, <[u8]>::len);
+        if largo == 4 * (f.n + 1) {
+            f.loca_larga = true;
+        } else if largo == 2 * (f.n + 1) {
+            f.loca_larga = false;
+        }
         f.metricas = f.tabla(b"hhea").and_then(|t| u16_en(t, 34)).unwrap_or(0) as usize;
         f.cartas = f.tabla(b"cmap").map(cartas).unwrap_or_default();
         (f.tablas.contains_key(b"glyf") || f.tablas.contains_key(b"CFF ")).then_some(f)

@@ -67,6 +67,11 @@ impl Dic {
     pub fn contiene(&self, clave: &[u8]) -> bool {
         self.get(clave).is_some()
     }
+    /// Cambia el valor de una clave, o la añade.
+    pub fn poner(&mut self, clave: Nombre, valor: Objeto) {
+        self.0.retain(|e| e.0 != clave);
+        self.insertar(clave, valor);
+    }
     pub fn insertar(&mut self, clave: Nombre, valor: Objeto) {
         self.0.push((clave, valor));
     }

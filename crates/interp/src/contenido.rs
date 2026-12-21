@@ -651,13 +651,27 @@ impl<'a> Interprete<'a> {
                 (Some(k), o) => dic.insertar(k, o),
             }
         }
+        // Si una clave está entera y abreviada, vale la abreviada.
+        for (corta, larga) in [
+            (&b"W"[..], &b"Width"[..]),
+            (b"H", b"Height"),
+            (b"BPC", b"BitsPerComponent"),
+            (b"CS", b"ColorSpace"),
+            (b"F", b"Filter"),
+            (b"DP", b"DecodeParms"),
+            (b"D", b"Decode"),
+        ] {
+            if let Some(o) = dic.get(corta).cloned() {
+                dic.poner(Nombre::new(larga), o);
+            }
+        }
         // Sin filtros se sabe cuánto ocupa; si no, se busca `EI` entre blancos.
         let sin_filtro = !dic.contiene(b"F") && !dic.contiene(b"Filter");
         let mut exacto = 0;
         if sin_filtro {
             let cs = if imagen::es_mascara(self.doc, &dic) { None } else { dic.get(b"CS").or_else(|| dic.get(b"ColorSpace")) };
             let e = cs.cloned().and_then(|o| self.espacio_de(&o));
-            exacto = imagen::Imagen::new(self.doc, &dic, e).map_or(0, |i| i.por_fila() * i.alto).min(TOPE_EN_LINEA);
+            exacto = imagen::Imagen::new(self.doc, &dic, e, None).map_or(0, |i| i.por_fila() * i.alto).min(TOPE_EN_LINEA);
         }
         let lx = &mut p.lexer.lector;
         lx.siguiente()?;
@@ -792,7 +806,7 @@ pub fn dibujar_pagina(
         }
         it.estado = Estado::new(base, Caja::new(0.0, 0.0, ancho as f64, alto as f64));
         it.recursos = None;
-        it.anotaciones(d)?;
+        it.anotaciones(d, pagina.giro)?;
         it.cerrar_pila(0)?;
     }
     if origen.roto {

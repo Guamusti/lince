@@ -14,7 +14,7 @@ mod predictor;
 mod simples;
 
 pub use ccitt::{Fax, ParametrosFax};
-pub use dct::{Dct, componentes_jpeg};
+pub use dct::{Dct, cabecera_jpeg};
 pub use flate::{Flate, inflar};
 pub use predictor::{Parametros, Predictor};
 pub use simples::{A85, Bytes, Hex, Lzw, PorGolpes, Tiradas};

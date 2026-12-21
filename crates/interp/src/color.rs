@@ -113,8 +113,9 @@ pub enum Espacio {
     Gris,
     Rgb,
     Cmyk,
+    /// CalGray y CalRGB: gammas y matriz a XYZ (por columnas), ya adaptada al blanco D65.
+    Calibrado { gris: bool, gamma: [f64; 3], m: [f64; 9] },
     Lab {
-        blanco: [f64; 3],
         rango: [f64; 4],
     },
     /// Paleta ya convertida a RGB.
@@ -136,14 +137,8 @@ fn de_cmyk(c: f32, m: f32, y: f32, k: f32) -> [f32; 3] {
     [(1.0 - c) * (1.0 - k), (1.0 - m) * (1.0 - k), (1.0 - y) * (1.0 - k)]
 }
 
-fn de_lab(c: [f64; 3], blanco: &[f64; 3], r: &[f64; 4]) -> [f32; 3] {
-    let m = (c[0].clamp(0.0, 100.0) + 16.0) / 116.0;
-    let l = m + c[1].clamp(r[0], r[1].max(r[0])) / 500.0;
-    let n = m - c[2].clamp(r[2], r[3].max(r[2])) / 200.0;
-    let g = |x: f64| if x >= 6.0 / 29.0 { x * x * x } else { 108.0 / 841.0 * (x - 4.0 / 29.0) };
-    // Se adapta al blanco de sRGB (D65) escalando XYZ.
-    let (x, y, z) = (g(l) * 0.950_47, g(m), g(n) * 1.088_83);
-    let _ = blanco;
+/// De XYZ con blanco D65 a sRGB.
+fn de_xyz([x, y, z]: [f64; 3]) -> [f32; 3] {
     let s = |v: f64| {
         let v = v.clamp(0.0, 1.0);
         (if v <= 0.003_130_8 { 12.92 * v } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 }) as f32
@@ -153,6 +148,32 @@ fn de_lab(c: [f64; 3], blanco: &[f64; 3], r: &[f64; 4]) -> [f32; 3] {
         s(-0.969_266 * x + 1.876_010_8 * y + 0.041_556 * z),
         s(0.055_643_4 * x - 0.204_025_9 * y + 1.057_225_2 * z),
     ]
+}
+
+/// CalGray (10.3.2) y CalRGB (10.3.3). El blanco del espacio se lleva al de sRGB escalando XYZ.
+fn calibrado(doc: &Documento, d: &Dic, gris: bool) -> Espacio {
+    let blanco: [f64; 3] = numeros(doc, d.get(b"WhitePoint")).try_into().unwrap_or(D65);
+    let blanco = if blanco.iter().all(|v| *v > 0.0) { blanco } else { D65 };
+    let gamma = if gris {
+        [d.get(b"Gamma").and_then(|o| doc.numero(o)).unwrap_or(1.0); 3]
+    } else {
+        numeros(doc, d.get(b"Gamma")).try_into().unwrap_or([1.0; 3])
+    };
+    let gamma = gamma.map(|g| if g > 0.0 { g } else { 1.0 });
+    let m: [f64; 9] = numeros(doc, d.get(b"Matrix")).try_into().unwrap_or([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
+    Espacio::Calibrado { gris, gamma, m: std::array::from_fn(|i| m[i] * D65[i % 3] / blanco[i % 3]) }
+}
+
+const D65: [f64; 3] = [0.950_47, 1.0, 1.088_83];
+
+fn de_lab(c: [f64; 3], r: &[f64; 4]) -> [f32; 3] {
+    let m = (c[0].clamp(0.0, 100.0) + 16.0) / 116.0;
+    let l = m + c[1].clamp(r[0], r[1].max(r[0])) / 500.0;
+    let n = m - c[2].clamp(r[2], r[3].max(r[2])) / 200.0;
+    let g = |x: f64| if x >= 6.0 / 29.0 { x * x * x } else { 108.0 / 841.0 * (x - 4.0 / 29.0) };
+    // Se adapta al blanco de sRGB (D65) escalando XYZ.
+    let (x, y, z) = (g(l) * 0.950_47, g(m), g(n) * 1.088_83);
+    de_xyz([x, y, z])
 }
 
 impl Espacio {
@@ -183,13 +204,13 @@ impl Espacio {
                     _ => return None,
                 }
             }
-            b"CalGray" => Espacio::Gris,
-            b"CalRGB" => Espacio::Rgb,
+            b"CalGray" | b"CalRGB" if a.len() > 1 => {
+                calibrado(doc, dic(1)?.como_dic()?, tipo == b"CalGray")
+            }
             b"Lab" => {
                 let v = dic(1)?;
                 let d = v.como_dic()?;
                 Espacio::Lab {
-                    blanco: numeros(doc, d.get(b"WhitePoint")).try_into().unwrap_or([0.9505, 1.0, 1.089]),
                     rango: numeros(doc, d.get(b"Range")).try_into().unwrap_or([-100.0, 100.0, -100.0, 100.0]),
                 }
             }
@@ -254,8 +275,8 @@ impl Espacio {
 
     pub fn componentes(&self) -> usize {
         match self {
-            Espacio::Gris | Espacio::Indexado(_) => 1,
-            Espacio::Rgb | Espacio::Lab { .. } => 3,
+            Espacio::Gris | Espacio::Indexado(_) | Espacio::Calibrado { gris: true, .. } => 1,
+            Espacio::Rgb | Espacio::Lab { .. } | Espacio::Calibrado { .. } => 3,
             Espacio::Cmyk => 4,
             Espacio::Tintas { n, .. } => *n,
             Espacio::Patron(b) => b.as_ref().map_or(0, |b| b.componentes()),
@@ -286,9 +307,17 @@ impl Espacio {
             Espacio::Gris => [v(0); 3],
             Espacio::Rgb => [v(0), v(1), v(2)],
             Espacio::Cmyk => de_cmyk(v(0), v(1), v(2), v(3)),
-            Espacio::Lab { blanco, rango } => {
+            Espacio::Calibrado { gris: true, gamma, .. } => {
+                let y = (v(0) as f64).powf(gamma[0]);
+                de_xyz(D65.map(|b| b * y))
+            }
+            Espacio::Calibrado { gamma, m, .. } => {
+                let c: [f64; 3] = std::array::from_fn(|i| (v(i) as f64).powf(gamma[i]));
+                de_xyz(std::array::from_fn(|k| (0..3).map(|i| m[3 * i + k] * c[i]).sum()))
+            }
+            Espacio::Lab { rango } => {
                 let v = |i: usize| c.get(i).copied().unwrap_or(0.0);
-                de_lab([v(0), v(1), v(2)], blanco, rango)
+                de_lab([v(0), v(1), v(2)], rango)
             }
             Espacio::Indexado(p) => {
                 let i = c.first().map_or(0.0, |v| v.max(0.0)) as usize;

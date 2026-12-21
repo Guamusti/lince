@@ -240,6 +240,14 @@ impl CMap {
         let i = self.cids.partition_point(|r| (r.bytes as usize, r.a) <= (bytes, codigo));
         match i.checked_sub(1).map(|i| self.cids[i]) {
             Some(r) if r.bytes as usize == bytes && codigo <= r.b => r.cid.wrapping_add(codigo - r.a),
+            // Hay quien escribe los CIDs con `bfchar`.
+            None if self.cids.is_empty() => {
+                let i = self.textos.partition_point(|r| r.0 <= codigo);
+                match i.checked_sub(1).map(|i| &self.textos[i]) {
+                    Some((a, b, t)) if codigo <= *b => t.last().map_or(0, |&t| t as u32 + codigo - a),
+                    _ => 0,
+                }
+            }
             _ => 0,
         }
     }
