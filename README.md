@@ -36,37 +36,53 @@ target/release/lince-arena FICHERO.pdf 1000 /tmp/salida 1
 El perfil `release` ya lleva `lto = "fat"` y `codegen-units = 1`. `target-cpu=native` va
 por `RUSTFLAGS` porque Cargo no lo admite por binario.
 
-## Estado (fase 1 de la hoja de ruta, §8 de AGENTS.md)
+## Estado
 
-Hecho:
+### Fase 1 (hecha): esqueleto
 
-- Lexer en streaming (los tokens pueden partirse entre trozos de búfer) y parser iterativo con
-  tope de anidamiento.
-- Xref clásica con cadena `/Prev` y detección de bucles; `/Length` dudoso → búsqueda de
-  `endstream`.
-- Árbol de páginas iterativo con herencia de `MediaBox`, `CropBox`, `Rotate` y `Resources`.
+- Lexer en streaming (los tokens pueden partirse entre trozos de búfer) con ruta rápida sobre la
+  ventana del búfer, y parser iterativo con tope de anidamiento.
 - FlateDecode en streaming. Varios content streams por página, unidos.
 - Intérprete: `q Q cm`, `m l c v y h re`, `f F f* B B* b b*` (la parte de relleno),
   `g G rg RG k K cs CS sc scn SC SCN` en gris, RGB y CMYK de dispositivo.
 - Rasterizador de área exacta por celda para segmentos rectos, no nulo y par-impar.
 - Adaptador `lince-arena` con el protocolo exacto.
 
+### Fase 2 (hecha): sintaxis completa
+
+- Xref clásica, xref streams (con predictores PNG/TIFF) y ficheros híbridos (`/XRefStm`), con
+  cadena `/Prev` y topes frente a `/Index` que desborda.
+- Object streams, decodificados una vez y cacheados.
+- Árbol de páginas sin recursión, con herencia de `MediaBox`, `CropBox`, `Rotate` y `Resources`:
+  - Página cercana: se baja por `/Count` (hasta 32 niveles) comprobando en cada nodo que las
+    cuentas de los hijos suman la del padre y que no hay ciclos.
+  - Página lejana en un documento grande: se sacan en paralelo las fichas de los objetos que
+    parecen nodos y se baja con ellas, con las mismas comprobaciones.
+  - Si algo no cuadra: el camino normal, que indexa el árbol entero.
+- Trait `Ejecutor` para paralelizar sin depender de hilos del SO (`Hilos` en nativo).
+
 Pendiente (se lee bien, se salta y sale como aviso en stderr): trazos y guiones, recortes
 (fase 3), sombreados (4), imágenes, ExtGState y transparencia (5), patrones (6), texto y
-espacios de color con nombre (7). Tampoco hay aún xref streams ni object streams (fase 2).
+espacios de color con nombre (7), reconstrucción de xref rota (8).
 
 Limitación conocida del rasterizador: con subpaths que se solapan dentro de un mismo píxel la
 cobertura es aproximada (suma de áreas con signo). La fase 3 lo sustituye por winding exacto.
 
-### Primera medida (21-12-2026, semilla 255551909, Windows x86-64)
+### Medidas (21-12-2026, semilla 255551909, Windows x86-64, 20 hilos)
 
-| PDF | abrir | página 1 | dibujo |
+| PDF | abrir | página | dibujo |
 |---|---|---|---|
-| guiones | 0,0003 s | 0,009 s | en blanco: todo son trazos (fase 3) |
-| helipuerto | 0,0003 s | 8,4 s | en blanco: todo son trazos (fase 3) |
+| infinito, pág. 1 | 0,13 s | 0,006 s | en blanco: Form XObject y texto (fases 5 y 7) |
+| infinito, pág. 517 283 | 0,13 s | 0,49 s | ídem |
+| infinito, pág. 999 999 | 0,13 s | 0,56 s | ídem |
+| guiones | 0,0003 s | 0,007 s | en blanco: todo son trazos (fase 3) |
+| helipuerto | 0,0003 s | 3,5 s | en blanco: todo son trazos (fase 3) |
 
-Los 8,4 s del helipuerto son solo leer sus 709 MB de contenido (22,5 M trazos): el lexer va
-byte a byte y es lo primero que hay que acelerar.
+Los tamaños de 27 páginas de infinito (con herencia lejana, giros y `/UserUnit 75000`)
+coinciden con los que calcula `generar.py`. Corpus hostil (26 casos más 150 de fuzzing): ningún
+cuelgue ni señal; 105 de los de fuzzing dan error al abrir porque su xref está rota (fase 8).
+
+`LINCE_HILOS=n` fija los hilos del adaptador, para medir.
 
 ## Dependencias
 
