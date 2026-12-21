@@ -5,11 +5,13 @@
 //! ser una bomba. Este crate no sabe nada de objetos PDF: quien lo usa traduce `/DecodeParms` a
 //! los parámetros de cada filtro.
 //!
-//! Fase 1: FlateDecode sin predictor. El resto llega en las fases 2, 5 y 7.
+//! Fase 2: FlateDecode con predictores PNG y TIFF. El resto llega en las fases 5 y 7.
 
 mod flate;
+mod predictor;
 
 pub use flate::Flate;
+pub use predictor::{Parametros, Predictor};
 
 /// Error de un filtro: un mensaje corto para el usuario.
 #[derive(Debug, Clone, PartialEq, Eq)]
