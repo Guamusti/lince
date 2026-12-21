@@ -1,0 +1,401 @@
+//! Diccionarios de fuente: qué glifo y qué avance tiene cada código (ISO 32000-1, 9.6 y 9.7).
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use fuentes::{CMap, Codificacion, Contorno, Estilo, Programa, estandar, unicode_de};
+use raster::Matriz;
+use sintaxis::{Dic, Documento, Objeto, Ref};
+
+use crate::color::{entero, numeros};
+
+/// Bytes de un programa de fuente o de un CMap ya decodificados.
+const TOPE_PROGRAMA: usize = 128 << 20;
+const TOPE_CMAP: usize = 32 << 20;
+/// Entradas de `/W` y `/W2` como mucho.
+const TOPE_ANCHOS: usize = 1 << 20;
+
+/// Un glifo listo para dibujar, en unidades de texto.
+pub struct Glifo {
+    pub c: Contorno,
+    /// x0, y0, x1, y1 de los puntos de control.
+    pub caja: [f64; 4],
+}
+
+/// Un código de una cadena, con lo que hace falta para ponerlo en la página.
+pub struct Letra {
+    pub dibujo: Dibujo,
+    /// Avance en unidades de texto: horizontal, o vertical si la fuente lo es.
+    pub avance: f64,
+    /// De dónde a dónde va el origen en escritura vertical.
+    pub origen: (f64, f64),
+    /// Un solo byte con el código 32: le afecta `Tw`.
+    pub blanco: bool,
+}
+
+pub enum Dibujo {
+    Nada,
+    /// Glifo y cuánto se estrecha.
+    Glifo(u32, f64),
+    /// Procedimiento de una Type 3.
+    Proc(u8),
+}
+
+struct Simple {
+    glifos: Vec<Option<u32>>,
+    anchos: Vec<f64>,
+    estrecha: Vec<f64>,
+}
+
+struct Compuesta {
+    cmap: CMap,
+    /// Los códigos son Unicode, no CIDs.
+    unicode: bool,
+    a_gid: Option<Vec<u8>>,
+    /// Sin programa propio: el glifo se busca por su texto.
+    sustituida: bool,
+    textos: Option<CMap>,
+    /// Rangos (a, b, ancho), ordenados.
+    anchos: Vec<(u32, u32, f64)>,
+    dw: f64,
+    /// Rangos (a, b, [avance vertical, vx, vy]).
+    verticales: Vec<(u32, u32, [f64; 3])>,
+    dw2: [f64; 2],
+}
+
+pub struct Tipo3 {
+    pub procs: Vec<Option<Objeto>>,
+    pub matriz: Matriz,
+    pub recursos: Option<Arc<Objeto>>,
+    anchos: Vec<f64>,
+}
+
+enum Clase {
+    Simple(Simple),
+    Compuesta(Box<Compuesta>),
+    Tipo3(Tipo3),
+}
+
+pub struct Fuente {
+    clase: Clase,
+    programa: Option<Arc<Programa>>,
+    glifos: Mutex<HashMap<u32, Arc<Glifo>>>,
+}
+
+fn nombre_de(o: Option<&Objeto>, doc: &Documento) -> Option<String> {
+    let v = doc.resolver(o?).ok()?;
+    Some(String::from_utf8_lossy(v.como_nombre()?.bytes()).into_owned())
+}
+
+fn bytes_de(doc: &Documento, o: &Objeto, tope: usize) -> Option<Vec<u8>> {
+    match &*doc.resolver(o).ok()? {
+        Objeto::Flujo(f) => doc.decodificar_entero(f, tope).ok(),
+        _ => None,
+    }
+}
+
+/// `/Encoding` de una fuente simple: la de base y los nombres de `/Differences`.
+fn codificacion(doc: &Documento, d: &Dic) -> (Option<Codificacion>, HashMap<u8, String>) {
+    let mut dif = HashMap::new();
+    let Some(v) = d.get(b"Encoding").and_then(|o| doc.resolver(o).ok()) else { return (None, dif) };
+    if let Some(n) = v.como_nombre() {
+        return (Codificacion::de_nombre(n.bytes()), dif);
+    }
+    let Some(e) = v.como_dic() else { return (None, dif) };
+    let base = nombre_de(e.get(b"BaseEncoding"), doc).and_then(|n| Codificacion::de_nombre(n.as_bytes()));
+    if let Some(a) = e.get(b"Differences").and_then(|o| doc.resolver(o).ok()) {
+        let mut c = 0i64;
+        for o in a.como_array().unwrap_or(&[]) {
+            match o {
+                Objeto::Nombre(n) => {
+                    if let Ok(c) = u8::try_from(c) {
+                        dif.insert(c, String::from_utf8_lossy(n.bytes()).into_owned());
+                    }
+                    c = c.saturating_add(1);
+                }
+                o => c = doc.numero(o).map_or(c, |v| v as i64),
+            }
+        }
+    }
+    (base, dif)
+}
+
+/// `/Widths` por código, en unidades de glifo; lo que falta, `None`.
+fn anchos_simples(doc: &Documento, d: &Dic) -> Vec<Option<f64>> {
+    let mut v = vec![None; 256];
+    let ini = entero(doc, d, b"FirstChar").unwrap_or(0);
+    if let Some(a) = d.get(b"Widths").and_then(|o| doc.resolver(o).ok()) {
+        for (i, o) in a.como_array().unwrap_or(&[]).iter().take(256).enumerate() {
+            if let Some(s) = ini.checked_add(i as i64).and_then(|k| usize::try_from(k).ok()).and_then(|k| v.get_mut(k)) {
+                *s = doc.numero(o).filter(|v| v.is_finite());
+            }
+        }
+    }
+    v
+}
+
+fn buscar<T: Copy>(v: &[(u32, u32, T)], c: u32) -> Option<T> {
+    let i = v.partition_point(|r| r.0 <= c);
+    v.get(i.checked_sub(1)?).filter(|r| c <= r.1).map(|r| r.2)
+}
+
+/// Un array `/W` (K = 1) o `/W2` (K = 3).
+fn rangos<const K: usize>(doc: &Documento, o: Option<&Objeto>) -> Vec<(u32, u32, [f64; K])> {
+    let mut sal = Vec::new();
+    let Some(v) = o.and_then(|o| doc.resolver(o).ok()) else { return sal };
+    let a = v.como_array().unwrap_or(&[]);
+    let cid = |o: &Objeto| doc.numero(o).filter(|v| (0.0..=4e9).contains(v)).map(|v| v as u32);
+    let mut i = 0;
+    while i + 1 < a.len() && sal.len() < TOPE_ANCHOS {
+        let Some(c) = cid(&a[i]) else { break };
+        let Ok(s) = doc.resolver(&a[i + 1]) else { break };
+        if s.como_array().is_some() {
+            for (k, w) in numeros(doc, Some(&a[i + 1])).chunks_exact(K).enumerate() {
+                let c = c.saturating_add(k as u32);
+                sal.push((c, c, std::array::from_fn(|j| w[j])));
+            }
+            i += 2;
+        } else {
+            let (Some(b), Some(w)) = (cid(&a[i + 1]), a.get(i + 2..i + 2 + K)) else { break };
+            sal.push((c, b, std::array::from_fn(|j| doc.numero(&w[j]).unwrap_or(0.0))));
+            i += 2 + K;
+        }
+    }
+    sal.sort_by_key(|r| r.0);
+    sal
+}
+
+/// El programa incrustado, si lo hay y se puede leer.
+fn incrustado(doc: &Documento, descriptor: Option<&Dic>) -> Option<Programa> {
+    let d = descriptor?;
+    [&b"FontFile3"[..], b"FontFile2", b"FontFile"]
+        .iter()
+        .find_map(|k| Programa::abrir(bytes_de(doc, d.get(k)?, TOPE_PROGRAMA)?))
+}
+
+fn estilo(doc: &Documento, d: Option<&Dic>) -> Estilo {
+    let b = d.and_then(|d| entero(doc, d, b"Flags")).unwrap_or(0);
+    let peso = d.and_then(|d| doc.numero(d.get(b"FontWeight")?)).unwrap_or(400.0);
+    Estilo {
+        fija: b & 1 != 0,
+        serifa: b & 2 != 0,
+        cursiva: b & 64 != 0,
+        negrita: b & (1 << 18) != 0 || peso >= 600.0,
+    }
+}
+
+impl Fuente {
+    pub fn cargar(doc: &Documento, o: &Objeto) -> Option<Fuente> {
+        let v = doc.resolver(o).ok()?;
+        let d = v.como_dic()?;
+        let (clase, programa) = match nombre_de(d.get(b"Subtype"), doc)?.as_str() {
+            "Type0" => {
+                let (c, p) = compuesta(doc, d)?;
+                (Clase::Compuesta(Box::new(c)), p)
+            }
+            "Type3" => (Clase::Tipo3(tipo3(doc, d)?), None),
+            _ => {
+                let (s, p) = simple(doc, d)?;
+                (Clase::Simple(s), Some(p))
+            }
+        };
+        Some(Fuente { clase, programa, glifos: Mutex::default() })
+    }
+
+    pub fn vertical(&self) -> bool {
+        matches!(&self.clase, Clase::Compuesta(c) if c.cmap.vertical)
+    }
+
+    pub fn tipo3(&self) -> Option<&Tipo3> {
+        match &self.clase {
+            Clase::Tipo3(t) => Some(t),
+            _ => None,
+        }
+    }
+
+    pub fn glifo(&self, g: u32) -> Option<Arc<Glifo>> {
+        let p = self.programa.as_ref()?;
+        let mut m = self.glifos.lock().ok()?;
+        let g = m.entry(g).or_insert_with(|| {
+            let c = p.contorno(g);
+            let caja = c.caja().unwrap_or([0.0; 4]);
+            Arc::new(Glifo { c, caja })
+        });
+        Some(g.clone())
+    }
+
+    /// La siguiente letra de una cadena y los bytes que ocupa (al menos uno).
+    pub fn letra(&self, s: &[u8]) -> (Letra, usize) {
+        let b = s[0];
+        let i = b as usize;
+        let una = |dibujo, avance| (Letra { dibujo, avance, origen: (0.0, 0.0), blanco: b == 32 }, 1);
+        match &self.clase {
+            Clase::Simple(f) => {
+                una(f.glifos[i].map_or(Dibujo::Nada, |g| Dibujo::Glifo(g, f.estrecha[i])), f.anchos[i])
+            }
+            Clase::Tipo3(f) => una(if f.procs[i].is_some() { Dibujo::Proc(b) } else { Dibujo::Nada }, f.anchos[i]),
+            Clase::Compuesta(f) => {
+                let (codigo, n) = f.cmap.siguiente(s);
+                let cid = f.cmap.cid(codigo, n);
+                let ancho = buscar(&f.anchos, cid).unwrap_or(f.dw) / 1000.0;
+                let g = self.programa.as_ref().and_then(|p| f.glifo(p, codigo, cid));
+                let mut l = Letra {
+                    dibujo: g.map_or(Dibujo::Nada, |g| Dibujo::Glifo(g, 1.0)),
+                    avance: ancho,
+                    origen: (0.0, 0.0),
+                    blanco: n == 1 && b == 32,
+                };
+                if f.cmap.vertical {
+                    let [w, x, y] = buscar(&f.verticales, cid).unwrap_or([f.dw2[1], ancho * 500.0, f.dw2[0]]);
+                    l.avance = w / 1000.0;
+                    l.origen = (x / 1000.0, y / 1000.0);
+                }
+                (l, n.max(1))
+            }
+        }
+    }
+}
+
+impl Compuesta {
+    fn glifo(&self, p: &Programa, codigo: u32, cid: u32) -> Option<u32> {
+        if self.sustituida || self.unicode {
+            let u = match self.textos.as_ref().and_then(|t| t.texto(codigo)) {
+                Some(t) => t.chars().next()? as u32,
+                None if self.unicode => codigo,
+                None => return None,
+            };
+            return p.por_unicode(u);
+        }
+        if let Some(m) = &self.a_gid {
+            let i = cid as usize * 2;
+            return Some((*m.get(i)? as u32) << 8 | *m.get(i + 1)? as u32);
+        }
+        p.por_cid(cid)
+    }
+}
+
+fn simple(doc: &Documento, d: &Dic) -> Option<(Simple, Arc<Programa>)> {
+    let nombre = nombre_de(d.get(b"BaseFont"), doc).unwrap_or_default();
+    let fd = d.get(b"FontDescriptor").and_then(|o| doc.resolver(o).ok());
+    let fd = fd.as_ref().and_then(|v| v.como_dic());
+    let (base, dif) = codificacion(doc, d);
+    let propio = incrustado(doc, fd).map(Arc::new);
+    let sustituida = propio.is_none();
+    let (p, dingbats) = match propio {
+        Some(p) => (p, false),
+        None => estandar(&nombre, estilo(doc, fd))?,
+    };
+    let simbolica = fd.and_then(|d| entero(doc, d, b"Flags")).is_some_and(|b| b & 4 != 0 && b & 32 == 0);
+    // Sin `/Encoding`, vale la de dentro del programa; una sustituta usa la estándar.
+    let base = if sustituida && !dingbats { base.or(Some(Codificacion::Estandar)) } else { base };
+    let declarados = anchos_simples(doc, d);
+    let falta = fd.and_then(|d| doc.numero(d.get(b"MissingWidth")?)).unwrap_or(0.0);
+    let hay = declarados.iter().any(Option::is_some);
+    let mut s = Simple { glifos: vec![None; 256], anchos: vec![0.0; 256], estrecha: vec![1.0; 256] };
+    for c in 0..=255u8 {
+        let i = c as usize;
+        let n = dif.get(&c).map(String::as_str).or_else(|| base.and_then(|b| b.nombre(c)));
+        let por_nombre = |n: &str| {
+            p.por_nombre(n).or_else(|| p.por_unicode(unicode_de(n)?.chars().next()? as u32))
+        };
+        let g = if p.es_truetype() && !sustituida {
+            let n = n.or_else(|| if simbolica { None } else { Codificacion::Estandar.nombre(c) });
+            p.truetype_simple(c, n, simbolica)
+        } else {
+            match n {
+                Some(n) => por_nombre(n).or_else(|| if dif.contains_key(&c) { None } else { p.por_codigo(c) }),
+                None => p.por_codigo(c),
+            }
+        };
+        s.glifos[i] = g.or_else(|| if sustituida { None } else { p.por_nombre(".notdef").filter(|_| declarados[i].is_some()) });
+        let propio = s.glifos[i].and_then(|g| p.avance(g));
+        s.anchos[i] = match declarados[i] {
+            Some(w) => w / 1000.0,
+            None if hay => falta / 1000.0,
+            None => propio.unwrap_or(falta / 1000.0),
+        };
+        // Una sustituta más ancha que la original se estrecha para que las letras no se monten.
+        if sustituida && let (Some(a), Some(w)) = (propio, declarados[i]) && w > 0.0 && a > w / 1000.0 {
+            s.estrecha[i] = w / 1000.0 / a;
+        }
+    }
+    Some((s, p))
+}
+
+fn compuesta(doc: &Documento, d: &Dic) -> Option<(Compuesta, Option<Arc<Programa>>)> {
+    let hijos = doc.resolver(d.get(b"DescendantFonts")?).ok()?;
+    let hijo = match hijos.como_array() {
+        Some(a) => doc.resolver(a.first()?).ok()?,
+        None => doc.resolver(d.get(b"DescendantFonts")?).ok()?,
+    };
+    let h = hijo.como_dic()?;
+    let fd = h.get(b"FontDescriptor").and_then(|o| doc.resolver(o).ok());
+    let fd = fd.as_ref().and_then(|v| v.como_dic());
+    let (cmap, unicode) = leer_cmap(doc, d.get(b"Encoding"), 0).unwrap_or_else(|| (CMap::identidad(false), false));
+    let textos = d.get(b"ToUnicode").and_then(|o| bytes_de(doc, o, TOPE_CMAP)).map(|b| CMap::leer(&b, None));
+    let propio = incrustado(doc, fd).map(Arc::new);
+    let sustituida = propio.is_none();
+    let nombre = nombre_de(h.get(b"BaseFont"), doc).unwrap_or_default();
+    let p = propio.or_else(|| estandar(&nombre, estilo(doc, fd)).map(|e| e.0));
+    let dw2 = numeros(doc, h.get(b"DW2"));
+    let c = Compuesta {
+        cmap,
+        unicode,
+        a_gid: h.get(b"CIDToGIDMap").and_then(|o| bytes_de(doc, o, 1 << 17)),
+        sustituida,
+        textos,
+        anchos: rangos::<1>(doc, h.get(b"W")).into_iter().map(|(a, b, [w])| (a, b, w)).collect(),
+        dw: h.get(b"DW").and_then(|o| doc.numero(o)).unwrap_or(1000.0),
+        verticales: rangos::<3>(doc, h.get(b"W2")),
+        dw2: dw2.try_into().unwrap_or([880.0, -1000.0]),
+    };
+    Some((c, p))
+}
+
+/// El `/Encoding` de una Type 0: predefinido o incrustado.
+fn leer_cmap(doc: &Documento, o: Option<&Objeto>, nivel: usize) -> Option<(CMap, bool)> {
+    let v = doc.resolver(o?).ok()?;
+    if let Some(n) = v.como_nombre() {
+        return CMap::predefinido(&String::from_utf8_lossy(n.bytes()));
+    }
+    let Objeto::Flujo(f) = &*v else { return None };
+    let base = if nivel < 8 { leer_cmap(doc, f.dic.get(b"UseCMap"), nivel + 1) } else { None };
+    let (base, unicode) = base.map_or((None, false), |(m, u)| (Some(m), u));
+    let mut m = CMap::leer(&doc.decodificar_entero(f, TOPE_CMAP).ok()?, base);
+    if let Some(w) = entero(doc, &f.dic, b"WMode") {
+        m.vertical = w == 1;
+    }
+    Some((m, unicode))
+}
+
+fn tipo3(doc: &Documento, d: &Dic) -> Option<Tipo3> {
+    let procs = doc.resolver(d.get(b"CharProcs")?).ok()?;
+    let procs = procs.como_dic()?;
+    let (base, dif) = codificacion(doc, d);
+    let m = match numeros(doc, d.get(b"FontMatrix"))[..] {
+        [a, b, c, d, e, f] => Matriz::new(a, b, c, d, e, f),
+        _ => Matriz::escala(0.001),
+    };
+    let n = |c: u8| dif.get(&c).map(String::as_str).or_else(|| base.and_then(|b| b.nombre(c)));
+    Some(Tipo3 {
+        procs: (0..=255).map(|c| procs.get(n(c)?.as_bytes()).cloned()).collect(),
+        matriz: m,
+        recursos: match d.get(b"Resources") {
+            Some(o) => Some(doc.resolver(o).ok()?.compartido()),
+            None => None,
+        },
+        // Los anchos van en el espacio del glifo.
+        anchos: anchos_simples(doc, d).into_iter().map(|w| w.unwrap_or(0.0) * m.a).collect(),
+    })
+}
+
+/// Fuentes ya cargadas de la página.
+#[derive(Default)]
+pub struct CacheFuentes(HashMap<Ref, Option<Arc<Fuente>>>);
+
+impl CacheFuentes {
+    pub fn abrir(&mut self, doc: &Documento, o: &Objeto) -> Option<Arc<Fuente>> {
+        let Some(r) = o.como_ref() else { return Fuente::cargar(doc, o).map(Arc::new) };
+        self.0.entry(r).or_insert_with(|| Fuente::cargar(doc, o).map(Arc::new)).clone()
+    }
+}

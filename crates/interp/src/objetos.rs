@@ -456,11 +456,6 @@ impl<'a> Interprete<'a> {
     }
 
     pub fn formulario(&mut self, f: &Flujo, clave: Option<Ref>) -> Resultado<()> {
-        let repetido = clave.is_some_and(|r| self.activos.contains(&r));
-        if repetido || self.nivel >= TOPE_NIVEL || self.cache.forms >= TOPE_FORMS {
-            self.avisos.insert("formularios que se contienen a sí mismos o demasiado anidados");
-            return Ok(());
-        }
         let doc = self.doc;
         let ctm = self.estado.ctm.tras(&matriz(doc, &f.dic));
         let bbox = caja(doc, &f.dic).unwrap_or(Caja::TODO);
@@ -468,17 +463,15 @@ impl<'a> Interprete<'a> {
         if visible.es_vacia() || !ctm.es_finita() {
             return Ok(());
         }
-        self.cache.forms += 1;
-        let grupo = match f.dic.get(b"Group") {
-            Some(g) => doc.dic(g)?,
-            None => None,
-        };
+        if !self.entrar(clave) {
+            return Ok(());
+        }
+        let grupo = f.dic.get(b"Group").and_then(|g| doc.dic(g).ok().flatten());
         let grupo = grupo.as_ref().and_then(|g| g.como_dic()).filter(|g| {
             g.get(b"S").and_then(|s| doc.resolver(s).ok()).is_some_and(|s| s.es_nombre(b"Transparency"))
         });
         let e = &self.estado;
         let normal = e.alfa_relleno >= 1.0 && e.mezcla == Mezcla::Normal && e.mascara.is_none();
-        self.activos.extend(clave);
         let r = match grupo {
             None => self.directo(f, ctm, &bbox),
             Some(g) => {
@@ -492,13 +485,29 @@ impl<'a> Interprete<'a> {
                 }
             }
         };
-        if clave.is_some() {
-            self.activos.pop();
-        }
+        self.salir(clave);
         r
     }
 
-    fn directo(&mut self, f: &Flujo, ctm: Matriz, bbox: &Caja) -> Resultado<()> {
+    /// Apunta que se empieza a ejecutar un objeto. `false` si ya se está dentro de él o si son demasiados.
+    pub fn entrar(&mut self, clave: Option<Ref>) -> bool {
+        let repetido = clave.is_some_and(|r| self.activos.contains(&r));
+        if repetido || self.nivel >= TOPE_NIVEL || self.cache.forms >= TOPE_FORMS {
+            self.avisos.insert("contenidos que se contienen a sí mismos o demasiado anidados");
+            return false;
+        }
+        self.cache.forms += 1;
+        self.activos.extend(clave);
+        true
+    }
+
+    pub fn salir(&mut self, clave: Option<Ref>) {
+        if clave.is_some() {
+            self.activos.pop();
+        }
+    }
+
+    pub fn directo(&mut self, f: &Flujo, ctm: Matriz, bbox: &Caja) -> Resultado<()> {
         self.guardar();
         self.estado.ctm = ctm;
         if *bbox != Caja::TODO {

@@ -28,6 +28,7 @@ name = "interp"
 version = "0.1.0"
 dependencies = [
  "filtros",
+ "fuentes",
  "funciones",
  "raster",
  "sintaxis",

@@ -4,6 +4,7 @@ mod capas;
 mod color;
 mod contenido;
 mod estado;
+mod fuente;
 mod grabar;
 mod imagen;
 mod malla;
