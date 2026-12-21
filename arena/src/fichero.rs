@@ -1,9 +1,9 @@
-//! [`motor::Fuente`] sobre un fichero, con lecturas posicionales (`pread` / `ReadFile` con
+//! [`lince::Fuente`] sobre un fichero, con lecturas posicionales (`pread` / `ReadFile` con
 //! desplazamiento): sin cargarlo entero y sin estado compartido de posición.
 
 use std::fs::File;
 
-use motor::{Error, Fuente, Resultado};
+use lince::{Error, Fuente, Resultado};
 
 pub struct FuenteFichero {
     f: File,

@@ -1,7 +1,7 @@
 //! Adaptador para pdf-arena. Protocolo exacto de `medir/adaptadores/comun.h`:
 //!
 //! ```text
-//! motor-arena FICHERO.pdf LADO_PX PREFIJO PAGINA [PAGINA...]
+//! lince-arena FICHERO.pdf LADO_PX PREFIJO PAGINA [PAGINA...]
 //! ```
 //!
 //! Abre el PDF una vez y escribe cada página en `PREFIJO_pN.ppm` (P6). Por stdout, una línea
@@ -57,7 +57,7 @@ fn mensaje_panico(e: Box<dyn std::any::Any + Send>) -> String {
     format!("error interno: {m}")
 }
 
-fn escribir_ppm(ruta: &str, img: &motor::Imagen) -> std::io::Result<()> {
+fn escribir_ppm(ruta: &str, img: &lince::Imagen) -> std::io::Result<()> {
     let mut f = BufWriter::with_capacity(1 << 20, std::fs::File::create(ruta)?);
     write!(f, "P6\n{} {}\n255\n", img.ancho, img.alto)?;
     f.write_all(&img.rgb)?;
@@ -67,7 +67,7 @@ fn escribir_ppm(ruta: &str, img: &motor::Imagen) -> std::io::Result<()> {
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 5 {
-        eprintln!("uso: {} FICHERO.pdf LADO_PX PREFIJO PAGINA [PAGINA...]", args.first().map_or("motor-arena", |s| s));
+        eprintln!("uso: {} FICHERO.pdf LADO_PX PREFIJO PAGINA [PAGINA...]", args.first().map_or("lince-arena", |s| s));
         return ExitCode::from(2);
     }
     let (ruta, prefijo) = (&args[1], &args[3]);
@@ -77,14 +77,14 @@ fn main() -> ExitCode {
     };
     linea(&format!(
         "{{\"paso\":\"motor\",\"nombre\":{},\"version\":{}}}",
-        json_str(motor::NOMBRE),
-        json_str(motor::VERSION)
+        json_str(lince::NOMBRE),
+        json_str(lince::VERSION)
     ));
 
     let t = Instant::now();
-    let abierto = catch_unwind(|| -> motor::Resultado<(motor::Documento, usize)> {
-        let fuente: Arc<dyn motor::Fuente> = Arc::new(FuenteFichero::abrir(ruta)?);
-        let doc = motor::Documento::abrir(fuente)?;
+    let abierto = catch_unwind(|| -> lince::Resultado<(lince::Documento, usize)> {
+        let fuente: Arc<dyn lince::Fuente> = Arc::new(FuenteFichero::abrir(ruta)?);
+        let doc = lince::Documento::abrir(fuente)?;
         let n = doc.paginas()?;
         Ok((doc, n))
     });
@@ -114,7 +114,7 @@ fn main() -> ExitCode {
             }
         };
         let t = Instant::now();
-        let r = catch_unwind(AssertUnwindSafe(|| -> motor::Resultado<(motor::Imagen, (f64, f64))> {
+        let r = catch_unwind(AssertUnwindSafe(|| -> lince::Resultado<(lince::Imagen, (f64, f64))> {
             let pt = doc.tamano_pt(n)?;
             Ok((doc.dibujar(n, lado)?, pt))
         }));

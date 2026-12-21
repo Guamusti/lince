@@ -2,7 +2,7 @@
 
 > Contexto para la sesión de T3 Code. Léelo entero antes de escribir código.
 > Autor del proyecto: Marcos (GitHub `Guamusti`). Idioma del código, los comentarios y la documentación: **español**.
-> Nombre provisional del motor: **`<NOMBRE>`** (decidir antes del primer commit; crate y binario se llaman igual).
+> Nombre del motor: **Lince** (crate `lince`, binario `lince-arena`; repo `github.com/Guamusti/lince`).
 
 ## 1. Objetivo
 

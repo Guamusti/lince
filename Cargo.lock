@@ -33,16 +33,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "miniz_oxide"
-version = "0.8.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1fa76a2c86f704bdb222d66965fb3d63269ce38518b83cb0575fca855ebb6316"
-dependencies = [
- "adler2",
-]
-
-[[package]]
-name = "motor"
+name = "lince"
 version = "0.1.0"
 dependencies = [
  "interp",
@@ -52,10 +43,19 @@ dependencies = [
 ]
 
 [[package]]
-name = "motor-arena"
+name = "lince-arena"
 version = "0.1.0"
 dependencies = [
- "motor",
+ "lince",
+]
+
+[[package]]
+name = "miniz_oxide"
+version = "0.8.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1fa76a2c86f704bdb222d66965fb3d63269ce38518b83cb0575fca855ebb6316"
+dependencies = [
+ "adler2",
 ]
 
 [[package]]

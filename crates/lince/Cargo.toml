@@ -1,6 +1,6 @@
 [package]
-name = "motor"
-description = "Motor de PDF propio: API pública"
+name = "lince"
+description = "Lince: motor de PDF propio. API pública"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

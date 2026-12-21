@@ -7,7 +7,7 @@ members = [
     "crates/raster",
     "crates/interp",
     "crates/fuentes",
-    "crates/motor",
+    "crates/lince",
     "arena",
 ]
 
@@ -21,7 +21,7 @@ sintaxis = { path = "crates/sintaxis" }
 filtros = { path = "crates/filtros" }
 raster = { path = "crates/raster" }
 interp = { path = "crates/interp" }
-motor = { path = "crates/motor" }
+lince = { path = "crates/lince" }
 # Única dependencia externa por ahora: inflate de Flate (ver README, «Dependencias»).
 miniz_oxide = "0.8"
 
