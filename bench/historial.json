@@ -1,0 +1,276 @@
+[
+ {
+  "iteracion": "pdf.js 4.10.38 (Paper Reader)",
+  "motor": "pdf.js",
+  "commit": null,
+  "fecha": "2026-12-21T20:24",
+  "maquina": "Windows AMD64, 20 hilos",
+  "lado": 1000,
+  "sesiones": {
+   "guiones": {
+    "estado": "ok",
+    "abrir": 0.040897,
+    "pagina": 0.052291,
+    "total": 0.092671,
+    "pico_mb": 78,
+    "tinta": 0.0,
+    "n": 3,
+    "semilla": null
+   },
+   "helipuerto": {
+    "estado": "ok",
+    "abrir": 0.045672,
+    "pagina": 262.631595,
+    "total": 262.677267,
+    "pico_mb": 23498,
+    "tinta": 11.966,
+    "n": 1,
+    "semilla": null
+   },
+   "infinito p1": {
+    "estado": "tope",
+    "error": null,
+    "pico_mb": 3208,
+    "semilla": null
+   },
+   "infinito p517283": {
+    "estado": "tope",
+    "error": null,
+    "pico_mb": 3041,
+    "semilla": null
+   },
+   "infinito p999999": {
+    "estado": "tope",
+    "error": null,
+    "pico_mb": 3447,
+    "semilla": null
+   }
+  },
+  "version": "4.10.38",
+  "tope": 300
+ },
+ {
+  "iteracion": "F1 · esqueleto",
+  "motor": "Lince",
+  "commit": "025cfe1",
+  "fecha": "2026-12-21T20:48",
+  "maquina": "Windows AMD64, 20 hilos",
+  "lado": 1000,
+  "sesiones": {
+   "guiones": {
+    "estado": "ok",
+    "abrir": 0.000152,
+    "pagina": 0.006586,
+    "total": 0.006746,
+    "pico_mb": 2,
+    "tinta": 0.0,
+    "n": 3,
+    "semilla": null
+   },
+   "helipuerto": {
+    "estado": "ok",
+    "abrir": 0.000158,
+    "pagina": 4.2412,
+    "total": 4.241345,
+    "pico_mb": 23,
+    "tinta": 0.0,
+    "n": 3,
+    "semilla": null
+   },
+   "infinito p1": {
+    "estado": "error",
+    "error": "xref stream (PDF 1.5): llega en la fase 2",
+    "pico_mb": 0,
+    "semilla": null
+   },
+   "infinito p517283": {
+    "estado": "error",
+    "error": "xref stream (PDF 1.5): llega en la fase 2",
+    "pico_mb": 0,
+    "semilla": null
+   },
+   "infinito p999999": {
+    "estado": "error",
+    "error": "xref stream (PDF 1.5): llega en la fase 2",
+    "pico_mb": 0,
+    "semilla": null
+   }
+  },
+  "version": "0.1.0",
+  "tope": 120
+ },
+ {
+  "iteracion": "F2a · lexer rápido",
+  "motor": "Lince",
+  "commit": "0fa8039",
+  "fecha": "2026-12-21T20:48",
+  "maquina": "Windows AMD64, 20 hilos",
+  "lado": 1000,
+  "sesiones": {
+   "guiones": {
+    "estado": "ok",
+    "abrir": 0.000138,
+    "pagina": 0.006563,
+    "total": 0.006724,
+    "pico_mb": 3,
+    "tinta": 0.0,
+    "n": 3,
+    "semilla": null
+   },
+   "helipuerto": {
+    "estado": "ok",
+    "abrir": 0.00014,
+    "pagina": 3.464381,
+    "total": 3.464547,
+    "pico_mb": 23,
+    "tinta": 0.0,
+    "n": 3,
+    "semilla": null
+   },
+   "infinito p1": {
+    "estado": "error",
+    "error": "xref stream (PDF 1.5): llega en la fase 2",
+    "pico_mb": 0,
+    "semilla": null
+   },
+   "infinito p517283": {
+    "estado": "error",
+    "error": "xref stream (PDF 1.5): llega en la fase 2",
+    "pico_mb": 0,
+    "semilla": null
+   },
+   "infinito p999999": {
+    "estado": "error",
+    "error": "xref stream (PDF 1.5): llega en la fase 2",
+    "pico_mb": 0,
+    "semilla": null
+   }
+  },
+  "version": "0.1.0",
+  "tope": 120
+ },
+ {
+  "iteracion": "F2b · xref y object streams",
+  "motor": "Lince",
+  "commit": "bb6bc55",
+  "fecha": "2026-12-21T20:49",
+  "maquina": "Windows AMD64, 20 hilos",
+  "lado": 1000,
+  "sesiones": {
+   "guiones": {
+    "estado": "ok",
+    "abrir": 0.000133,
+    "pagina": 0.006461,
+    "total": 0.006605,
+    "pico_mb": 2,
+    "tinta": 0.0,
+    "n": 3,
+    "semilla": null
+   },
+   "helipuerto": {
+    "estado": "ok",
+    "abrir": 0.000144,
+    "pagina": 3.462867,
+    "total": 3.462998,
+    "pico_mb": 23,
+    "tinta": 0.0,
+    "n": 3,
+    "semilla": null
+   },
+   "infinito p1": {
+    "estado": "ok",
+    "abrir": 0.169303,
+    "pagina": 0.006018,
+    "total": 0.175481,
+    "pico_mb": 61,
+    "tinta": 0.0,
+    "n": 3,
+    "semilla": null
+   },
+   "infinito p517283": {
+    "estado": "ok",
+    "abrir": 0.162212,
+    "pagina": 2.312808,
+    "total": 2.479165,
+    "pico_mb": 437,
+    "tinta": 0.0,
+    "n": 3,
+    "semilla": null
+   },
+   "infinito p999999": {
+    "estado": "ok",
+    "abrir": 0.167995,
+    "pagina": 3.791305,
+    "total": 3.9593,
+    "pico_mb": 452,
+    "tinta": 0.0,
+    "n": 3,
+    "semilla": null
+   }
+  },
+  "version": "0.1.0",
+  "tope": 120
+ },
+ {
+  "iteracion": "F2c · árbol en paralelo",
+  "motor": "Lince",
+  "commit": "13b655e",
+  "fecha": "2026-12-21T20:49",
+  "maquina": "Windows AMD64, 20 hilos",
+  "lado": 1000,
+  "sesiones": {
+   "guiones": {
+    "estado": "ok",
+    "abrir": 0.000149,
+    "pagina": 0.006796,
+    "total": 0.006955,
+    "pico_mb": 2,
+    "tinta": 0.0,
+    "n": 3,
+    "semilla": null
+   },
+   "helipuerto": {
+    "estado": "ok",
+    "abrir": 0.00015,
+    "pagina": 3.44847,
+    "total": 3.44862,
+    "pico_mb": 23,
+    "tinta": 0.0,
+    "n": 3,
+    "semilla": null
+   },
+   "infinito p1": {
+    "estado": "ok",
+    "abrir": 0.128011,
+    "pagina": 0.006189,
+    "total": 0.133821,
+    "pico_mb": 101,
+    "tinta": 0.0,
+    "n": 3,
+    "semilla": null
+   },
+   "infinito p517283": {
+    "estado": "ok",
+    "abrir": 0.130378,
+    "pagina": 0.486396,
+    "total": 0.617494,
+    "pico_mb": 752,
+    "tinta": 0.0,
+    "n": 3,
+    "semilla": null
+   },
+   "infinito p999999": {
+    "estado": "ok",
+    "abrir": 0.128577,
+    "pagina": 0.550963,
+    "total": 0.67954,
+    "pico_mb": 759,
+    "tinta": 0.0,
+    "n": 3,
+    "semilla": null
+   }
+  },
+  "version": "0.1.0",
+  "tope": 120
+ }
+]

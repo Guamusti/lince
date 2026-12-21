@@ -1,0 +1,385 @@
+"""
+Genera bench/evolucion.html a partir de bench/historial.json: la evolución de Lince, iteración a
+iteración, frente a pdf.js 4.10.38 (el motor que usa hoy Paper Reader). Un único HTML que se
+regenera entero cada vez, así guarda toda la historia.
+
+    python bench/grafica.py
+"""
+import json, os, sys
+
+AQUI = os.path.dirname(os.path.abspath(__file__))
+
+
+def main():
+    with open(os.path.join(AQUI, "historial.json"), encoding="utf8") as f:
+        hist = json.load(f)
+    datos = json.dumps(hist, ensure_ascii=False).replace("</", "<\\/")
+    html = PLANTILLA.replace("__DATOS__", datos)
+    sal = os.path.join(AQUI, "evolucion.html")
+    with open(sal, "w", encoding="utf8") as f:
+        f.write(html)
+    print(f"escrito {sal}")
+
+
+PLANTILLA = r"""<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Evolución de Lince</title>
+<style>
+:root {
+  color-scheme: light;
+  --plano: #f9f9f9; --superficie: #ffffff;
+  --tinta-1: #191919; --tinta-2: #666666;
+  --rejilla: #e7e7e7; --eje: #c2c2c2; --borde: rgba(11,11,11,0.10);
+  --lince: #257de0; --ref: #8c8c8c;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --plano: #0b0b0b; --superficie: #191919;
+    --tinta-1: #efefef; --tinta-2: #9c9c9c;
+    --rejilla: #303030; --eje: #474747; --borde: rgba(255,255,255,0.10);
+    --lince: #338ced; --ref: #7d7d7d;
+  }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --plano: #0b0b0b; --superficie: #191919;
+  --tinta-1: #efefef; --tinta-2: #9c9c9c;
+  --rejilla: #303030; --eje: #474747; --borde: rgba(255,255,255,0.10);
+  --lince: #338ced; --ref: #7d7d7d;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--plano); color: var(--tinta-1);
+  font: 15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+main { max-width: 1120px; margin: 0 auto; padding: 24px 16px 48px; }
+h1 { font-size: 24px; margin: 0 0 6px; font-weight: 650; }
+h2 { font-size: 17px; margin: 32px 0 4px; font-weight: 620; }
+.sub { color: var(--tinta-2); margin: 0 0 4px; max-width: 70ch; }
+.rejilla { display: grid; grid-template-columns: 1fr; gap: 16px; margin-top: 12px; }
+@media (min-width: 760px) { .rejilla { grid-template-columns: 1fr 1fr; } }
+.tarjeta { background: var(--superficie); border: 1px solid var(--borde); border-radius: 12px;
+  padding: 14px 14px 10px; position: relative; min-width: 0; }
+.tarjeta h3 { font-size: 14.5px; margin: 0; font-weight: 620; }
+.tarjeta .eje-y { color: var(--tinta-2); font-size: 12.5px; margin: 2px 0 6px; }
+.nota { color: var(--tinta-2); font-size: 12.5px; margin: 6px 0 0; }
+svg { display: block; width: 100%; height: auto; overflow: visible; }
+svg text { font-family: inherit; fill: var(--tinta-2); font-size: 11.5px; font-variant-numeric: tabular-nums; }
+svg text.fuerte { fill: var(--tinta-1); font-weight: 600; stroke: var(--superficie); stroke-width: 4px;
+  stroke-linejoin: round; paint-order: stroke; }
+ol.iter { margin: 8px 0 0; padding-left: 20px; color: var(--tinta-2); font-size: 13.5px; }
+ol.iter b { color: var(--tinta-1); font-weight: 600; }
+code { font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; font-size: 12.5px; }
+.tooltip { position: absolute; pointer-events: none; background: var(--superficie); color: var(--tinta-1);
+  border: 1px solid var(--borde); border-radius: 8px; padding: 8px 10px; font-size: 12.5px;
+  box-shadow: 0 4px 16px rgba(0,0,0,0.12); min-width: 190px; display: none; z-index: 2; }
+.tooltip .t { color: var(--tinta-2); margin-bottom: 4px; }
+.tooltip .fila { display: flex; align-items: center; gap: 6px; margin: 2px 0; }
+.tooltip .fila b { font-variant-numeric: tabular-nums; }
+.tooltip .clave { width: 12px; height: 0; border-top: 2px solid; flex: none; }
+.tooltip .det { color: var(--tinta-2); font-size: 11.5px; margin-left: 18px; }
+details { margin-top: 28px; }
+summary { cursor: pointer; font-weight: 600; }
+table { border-collapse: collapse; width: 100%; font-size: 12.5px; margin-top: 10px;
+  font-variant-numeric: tabular-nums; }
+.tabla { overflow-x: auto; background: var(--superficie); border: 1px solid var(--borde); border-radius: 12px; margin-top: 10px; }
+th, td { text-align: left; padding: 6px 10px; border-bottom: 1px solid var(--rejilla); white-space: nowrap; }
+th { color: var(--tinta-2); font-weight: 600; }
+td.n { text-align: right; }
+.tema { position: absolute; top: 24px; right: 16px; background: var(--superficie); color: var(--tinta-1);
+  border: 1px solid var(--borde); border-radius: 8px; padding: 4px 10px; font: inherit; font-size: 13px; cursor: pointer; }
+header { position: relative; padding-right: 90px; }
+</style>
+</head>
+<body>
+<main>
+<header>
+  <h1>Lince frente a pdf.js, iteración a iteración</h1>
+  <p class="sub" id="sub"></p>
+  <button class="tema" id="tema" type="button">Tema</button>
+</header>
+
+<ol class="iter" id="iteraciones"></ol>
+
+<h2>Tiempo por sesión</h2>
+<p class="sub">Abrir el PDF y dibujar la página con el lado mayor a 1000 px, en un proceso nuevo (como en la arena). Mediana de hasta 3 vueltas. Escala logarítmica: cada línea de la rejilla es ×10.</p>
+<div class="rejilla" id="tiempos"></div>
+
+<h2>Memoria máxima por sesión</h2>
+<p class="sub">Pico de memoria residente del proceso durante la sesión. Escala logarítmica.</p>
+<div class="rejilla" id="memoria"></div>
+
+<details>
+  <summary>Ver los datos en tabla</summary>
+  <div class="tabla"><table id="tabla"></table></div>
+</details>
+</main>
+
+<script type="application/json" id="datos">__DATOS__</script>
+<script>
+"use strict";
+const hist = JSON.parse(document.getElementById("datos").textContent);
+const lince = hist.filter(e => e.motor === "Lince");
+const refs = hist.filter(e => e.motor !== "Lince");
+const ref = refs[refs.length - 1] || null; // la medida más reciente de pdf.js
+const sesiones = [];
+for (const e of hist) for (const s of Object.keys(e.sesiones)) if (!sesiones.includes(s)) sesiones.push(s);
+
+const NOMBRES = {
+  "guiones": "guiones",
+  "helipuerto": "helipuerto",
+  "infinito p1": "infinito, página 1",
+  "infinito p517283": "infinito, página 517 283",
+  "infinito p999999": "infinito, página 999 999",
+};
+const nf = (v, d) => v.toLocaleString("es-ES", { maximumFractionDigits: d, minimumFractionDigits: 0 });
+const seg = v => v == null ? "—" : v < 0.01 ? nf(v * 1000, 1) + " ms" : v < 10 ? nf(v, 2) + " s" : nf(v, 1) + " s";
+const mb = v => v == null ? "—" : v >= 1000 ? nf(v / 1000, 1) + " GB" : nf(v, 0) + " MB";
+const corto = it => it.split(" · ")[0];
+const estadoTxt = r => r.estado === "tope" ? "no termina a tiempo" : "error: " + (r.error || "?");
+
+{
+  const ult = lince[lince.length - 1];
+  const sem = ult && Object.values(ult.sesiones).find(s => s.semilla != null);
+  const partes = [];
+  partes.push(lince.length + (lince.length === 1 ? " iteración" : " iteraciones") + " de Lince medidas");
+  if (ref) partes.push("referencia: " + ref.motor + " " + (ref.version || ""));
+  if (ult) partes.push(ult.maquina);
+  if (sem) partes.push("PDFs de pdf-arena con la semilla " + sem.semilla);
+  document.getElementById("sub").textContent = partes.join(" · ") + ".";
+}
+
+{
+  const ol = document.getElementById("iteraciones");
+  for (const e of lince) {
+    const li = document.createElement("li");
+    const b = document.createElement("b"); b.textContent = corto(e.iteracion); li.appendChild(b);
+    const resto = e.iteracion.split(" · ").slice(1).join(" · ");
+    li.appendChild(document.createTextNode((resto ? " · " + resto : "") + " · "));
+    const c = document.createElement("code"); c.textContent = e.commit || "—"; li.appendChild(c);
+    li.appendChild(document.createTextNode(" · " + e.fecha.replace("T", " ")));
+    ol.appendChild(li);
+  }
+  ol.style.listStyle = "none"; ol.style.paddingLeft = "0";
+}
+
+const SVGNS = "http://www.w3.org/2000/svg";
+function el(tag, attrs, padre) {
+  const n = document.createElementNS(SVGNS, tag);
+  for (const k in attrs) n.setAttribute(k, attrs[k]);
+  if (padre) padre.appendChild(n);
+  return n;
+}
+function texto(padre, x, y, t, attrs) {
+  const n = el("text", Object.assign({ x, y }, attrs || {}), padre);
+  n.textContent = t;
+  return n;
+}
+
+function grafico(contenedor, sid, campo, fmt, titulo) {
+  const tarjeta = document.createElement("div");
+  tarjeta.className = "tarjeta";
+  contenedor.appendChild(tarjeta);
+  // Se dibuja al ancho real de la tarjeta: el texto mantiene su tamaño en el móvil.
+  const W = Math.max(280, tarjeta.clientWidth - 28), H = 250, m = { l: 52, r: 12, t: 26, b: 34 };
+  const pw = W - m.l - m.r, ph = H - m.t - m.b;
+  const h3 = document.createElement("h3"); h3.textContent = NOMBRES[sid] || sid; tarjeta.appendChild(h3);
+  const ey = document.createElement("div"); ey.className = "eje-y"; ey.textContent = titulo; tarjeta.appendChild(ey);
+  const svg = el("svg", { viewBox: `0 0 ${W} ${H}`, role: "img" });
+  tarjeta.appendChild(svg);
+  const tip = document.createElement("div"); tip.className = "tooltip"; tarjeta.appendChild(tip);
+
+  const pts = lince.map((e, i) => ({ i, e, r: e.sesiones[sid] }));
+  const rref = ref && ref.sesiones[sid];
+  const vals = pts.filter(p => p.r && p.r.estado === "ok").map(p => p.r[campo]).filter(v => v > 0);
+  if (rref && rref.estado === "ok" && rref[campo] > 0) vals.push(rref[campo]);
+  if (rref && rref.estado === "tope") vals.push(campo === "total" ? ref.tope : rref.pico_mb || 1);
+  if (!vals.length) vals.push(1);
+  let lo = Math.floor(Math.log10(Math.min(...vals)));
+  let hi = Math.ceil(Math.log10(Math.max(...vals)));
+  if (hi === lo) hi = lo + 1;
+  const y = v => m.t + ph - (Math.log10(v) - lo) / (hi - lo) * ph;
+  const n = Math.max(pts.length, 1);
+  const x = i => m.l + (n === 1 ? pw / 2 : i * pw / (n - 1));
+
+  svg.setAttribute("aria-label", `${NOMBRES[sid] || sid}: ${titulo} de Lince por iteración, con pdf.js de referencia`);
+  // Rejilla y eje Y: una línea por potencia de 10.
+  for (let k = lo; k <= hi; k++) {
+    const v = Math.pow(10, k), yy = y(v);
+    el("line", { x1: m.l, x2: m.l + pw, y1: yy, y2: yy, stroke: k === lo ? "var(--eje)" : "var(--rejilla)", "stroke-width": 1 }, svg);
+    texto(svg, m.l - 8, yy + 4, fmt(v), { "text-anchor": "end" });
+  }
+  // Eje X: iteraciones.
+  pts.forEach(p => texto(svg, x(p.i), m.t + ph + 18, corto(p.e.iteracion), { "text-anchor": "middle" }));
+
+  // Referencia de pdf.js: su valor, o el tope si no terminó (en memoria, lo que llevaba al cortarlo).
+  let notaRef = "";
+  const refValor = rref ? (rref.estado === "ok" ? rref[campo]
+    : rref.estado === "tope" ? (campo === "total" ? ref.tope : rref.pico_mb) : null) : null;
+  if (refValor > 0) {
+    const yy = y(refValor);
+    el("line", { x1: m.l, x2: m.l + pw, y1: yy, y2: yy, stroke: "var(--ref)", "stroke-width": 2, "stroke-linecap": "round" }, svg);
+    const et = rref.estado === "ok" ? "pdf.js · " + fmt(refValor)
+      : campo === "total" ? "pdf.js · no termina en " + fmt(refValor) : "pdf.js · " + fmt(refValor) + " al cortarlo";
+    texto(svg, m.l + pw, yy - 7, et, { "text-anchor": "end", class: "fuerte" });
+  } else if (rref) {
+    notaRef = "pdf.js: " + estadoTxt(rref) + ".";
+  }
+
+  // Lince: tramos entre iteraciones que terminan; las que fallan, abajo con una ×.
+  let tramo = [];
+  const tramos = [];
+  for (const p of pts) {
+    if (p.r && p.r.estado === "ok" && p.r[campo] > 0) tramo.push(p);
+    else { if (tramo.length) tramos.push(tramo); tramo = []; }
+  }
+  if (tramo.length) tramos.push(tramo);
+  for (const t of tramos) {
+    if (t.length > 1) el("polyline", { points: t.map(p => `${x(p.i)},${y(p.r[campo])}`).join(" "), fill: "none",
+      stroke: "var(--lince)", "stroke-width": 2, "stroke-linejoin": "round", "stroke-linecap": "round" }, svg);
+  }
+  for (const p of pts) {
+    if (p.r && p.r.estado === "ok" && p.r[campo] > 0) {
+      el("circle", { cx: x(p.i), cy: y(p.r[campo]), r: 4.5, fill: "var(--lince)", stroke: "var(--superficie)", "stroke-width": 2 }, svg);
+    } else if (p.r) {
+      const cx = x(p.i), cy = m.t + ph - 10;
+      el("path", { d: `M${cx - 4},${cy - 4}L${cx + 4},${cy + 4}M${cx + 4},${cy - 4}L${cx - 4},${cy + 4}`,
+        stroke: "var(--lince)", "stroke-width": 2, "stroke-linecap": "round" }, svg);
+      texto(svg, cx, cy - 9, p.r.estado === "tope" ? "tope" : "error", { "text-anchor": "middle" });
+    }
+  }
+  // Etiqueta directa en el último punto bueno.
+  const ultimo = [...pts].reverse().find(p => p.r && p.r.estado === "ok" && p.r[campo] > 0);
+  if (ultimo) {
+    const yy = y(ultimo.r[campo]);
+    // Del lado contrario al que llega la línea, para no tacharla; lejos de la referencia y
+    // dentro del área del gráfico.
+    const previo = [...pts].reverse().find(p => p.i < ultimo.i && p.r && p.r.estado === "ok" && p.r[campo] > 0);
+    const llegaDeArriba = previo && y(previo.r[campo]) < yy - 2;
+    let abajo = llegaDeArriba;
+    if (refValor > 0 && Math.abs(y(refValor) - (abajo ? yy + 16 : yy - 9)) < 14) abajo = !abajo;
+    if (abajo && yy + 16 > m.t + ph - 2) abajo = false;
+    const ancla = x(ultimo.i) > m.l + pw * 0.6 ? "end" : "start";
+    texto(svg, x(ultimo.i) + (ancla === "end" ? -9 : 9), yy + (abajo ? 17 : -9), "Lince · " + fmt(ultimo.r[campo]),
+      { "text-anchor": ancla, class: "fuerte" });
+  }
+
+  // Nota bajo el gráfico: tinta (para no confundir rápido con «no dibuja») y fallos de pdf.js.
+  const notas = [];
+  if (campo === "total" && ultimo && ultimo.r.tinta != null && rref && rref.tinta != null) {
+    const tl = ultimo.r.tinta, tr = rref.tinta;
+    if (tr > 0.5 && tl < tr * 0.2)
+      notas.push(`Ojo: Lince aún no dibuja esta página (tinta ${nf(tl, 1)} % frente a ${nf(tr, 1)} % de pdf.js). La comparación de tiempo no es justa todavía.`);
+    else notas.push(`Tinta en la página: Lince ${nf(tl, 1)} %, pdf.js ${nf(tr, 1)} %.`);
+  }
+  if (notaRef) notas.push(notaRef);
+  if (notas.length) { const p = document.createElement("p"); p.className = "nota"; p.textContent = notas.join(" "); tarjeta.appendChild(p); }
+
+  // Cruceta y tooltip.
+  const cruz = el("line", { y1: m.t, y2: m.t + ph, stroke: "var(--eje)", "stroke-width": 1, visibility: "hidden" }, svg);
+  const zona = el("rect", { x: m.l - 20, y: m.t - 10, width: pw + 40, height: ph + 20, fill: "transparent" }, svg);
+  const fila = (color, valor, nombre, det) => {
+    const f = document.createElement("div"); f.className = "fila";
+    const c = document.createElement("span"); c.className = "clave"; c.style.borderColor = color; f.appendChild(c);
+    const b = document.createElement("b"); b.textContent = valor; f.appendChild(b);
+    const s = document.createElement("span"); s.textContent = nombre; f.appendChild(s);
+    tip.appendChild(f);
+    if (det) { const d = document.createElement("div"); d.className = "det"; d.textContent = det; tip.appendChild(d); }
+  };
+  const mostrar = ev => {
+    const caja = svg.getBoundingClientRect();
+    const px = (ev.clientX - caja.left) * W / caja.width;
+    let mejor = 0;
+    pts.forEach(p => { if (Math.abs(x(p.i) - px) < Math.abs(x(mejor) - px)) mejor = p.i; });
+    const p = pts[mejor];
+    if (!p) return;
+    cruz.setAttribute("x1", x(p.i)); cruz.setAttribute("x2", x(p.i)); cruz.setAttribute("visibility", "visible");
+    tip.replaceChildren();
+    const t = document.createElement("div"); t.className = "t";
+    t.textContent = p.e.iteracion + (p.e.commit ? " · " + p.e.commit : ""); tip.appendChild(t);
+    if (p.r && p.r.estado === "ok") {
+      const det = campo === "total"
+        ? `abrir ${seg(p.r.abrir)} · página ${seg(p.r.pagina)} · tinta ${nf(p.r.tinta ?? 0, 1)} %`
+        : `tiempo ${seg(p.r.total)}`;
+      fila("var(--lince)", fmt(p.r[campo]), "Lince", det);
+    } else if (p.r) fila("var(--lince)", "—", "Lince", estadoTxt(p.r));
+    if (rref) {
+      if (rref.estado === "ok") {
+        const vs = p.r && p.r.estado === "ok" && p.r[campo] > 0 ? rref[campo] / p.r[campo] : null;
+        const comp = vs == null ? "" : vs >= 1 ? `Lince ×${nf(vs, vs < 10 ? 1 : 0)} menos` : `Lince ×${nf(1 / vs, 1)} más`;
+        fila("var(--ref)", fmt(rref[campo]), "pdf.js", comp);
+      } else if (rref.estado === "tope") {
+        fila("var(--ref)", campo === "total" ? "> " + fmt(ref.tope) : "≥ " + fmt(rref.pico_mb), "pdf.js", "no termina en " + seg(ref.tope));
+      } else fila("var(--ref)", "—", "pdf.js", estadoTxt(rref));
+    }
+    tip.style.display = "block";
+    const tx = (x(p.i) / W) * caja.width + (caja.left - tarjeta.getBoundingClientRect().left);
+    const ancho = tip.offsetWidth;
+    tip.style.left = Math.min(Math.max(tx + 12, 8), tarjeta.clientWidth - ancho - 8) + "px";
+    tip.style.top = "56px";
+  };
+  zona.addEventListener("pointermove", mostrar);
+  zona.addEventListener("pointerdown", mostrar);
+  zona.addEventListener("pointerleave", () => { tip.style.display = "none"; cruz.setAttribute("visibility", "hidden"); });
+}
+
+const fmtS = v => v < 1 ? (v < 0.001 ? nf(v * 1000, 2) + " ms" : nf(v * 1000, 0) + " ms") : nf(v, 0) + " s";
+const fmtMB = v => v >= 1000 ? nf(v / 1000, v < 10000 ? 1 : 0) + " GB" : nf(v, 0) + " MB";
+function dibujar() {
+  const t = document.getElementById("tiempos"), mem = document.getElementById("memoria");
+  t.replaceChildren(); mem.replaceChildren();
+  for (const s of sesiones) grafico(t, s, "total", fmtS, "Tiempo total (abrir + página)");
+  for (const s of sesiones) grafico(mem, s, "pico_mb", fmtMB, "Memoria máxima");
+}
+dibujar();
+{
+  let ancho = window.innerWidth, espera = 0;
+  window.addEventListener("resize", () => {
+    clearTimeout(espera);
+    espera = setTimeout(() => { if (window.innerWidth !== ancho) { ancho = window.innerWidth; dibujar(); } }, 150);
+  });
+}
+
+// Tabla con todo.
+{
+  const t = document.getElementById("tabla");
+  const cab = ["Iteración", "Motor", "Commit", "Fecha", "Sesión", "Estado", "Abrir", "Página", "Total", "Memoria", "Tinta"];
+  const tr = document.createElement("tr");
+  cab.forEach(c => { const th = document.createElement("th"); th.textContent = c; tr.appendChild(th); });
+  t.appendChild(tr);
+  for (const e of hist) for (const [s, r] of Object.entries(e.sesiones)) {
+    const f = document.createElement("tr");
+    const celdas = [e.iteracion, e.motor + (e.version ? " " + e.version : ""), e.commit || "—", e.fecha, NOMBRES[s] || s,
+      r.estado === "ok" ? "ok" : estadoTxt(r), seg(r.abrir), seg(r.pagina), seg(r.total), mb(r.pico_mb),
+      r.tinta == null ? "—" : nf(r.tinta, 2) + " %"];
+    celdas.forEach((c, i) => { const td = document.createElement("td"); td.textContent = c; if (i >= 6) td.className = "n"; f.appendChild(td); });
+    t.appendChild(f);
+  }
+}
+
+// Tema: claro / oscuro / el del sistema.
+{
+  const b = document.getElementById("tema");
+  const raiz = document.documentElement;
+  let guardado = null;
+  try { guardado = localStorage.getItem("tema"); } catch (_) {}
+  if (guardado) raiz.dataset.theme = guardado;
+  const pinta = () => { b.textContent = raiz.dataset.theme === "dark" ? "Oscuro" : raiz.dataset.theme === "light" ? "Claro" : "Sistema"; };
+  pinta();
+  b.addEventListener("click", () => {
+    const sig = raiz.dataset.theme === "light" ? "dark" : raiz.dataset.theme === "dark" ? "" : "light";
+    if (sig) raiz.dataset.theme = sig; else delete raiz.dataset.theme;
+    try { sig ? localStorage.setItem("tema", sig) : localStorage.removeItem("tema"); } catch (_) {}
+    pinta();
+  });
+}
+</script>
+</body>
+</html>
+"""
+
+if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
+    main()
