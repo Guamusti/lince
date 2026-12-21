@@ -129,6 +129,8 @@ pub struct Lista {
     pub fija: bool,
     /// Si algún modo de fusión no es Normal.
     pub funde: bool,
+    /// Bytes de lo que cuelga de las operaciones (listas y capas de los grupos).
+    pub anidado: usize,
 }
 
 /// Si los puntos forman un polígono convexo (o degenerado sin cruces).
@@ -252,7 +254,7 @@ impl Lista {
 
     /// Bytes que ocupa, más o menos.
     pub fn peso(&self) -> usize {
-        self.ops.len() * size_of::<Op>() + self.pts.len() * 16 + self.fines.len() * 4 + self.discos.len() * 8
+        self.ops.len() * size_of::<Op>() + self.pts.len() * 16 + self.fines.len() * 4 + self.discos.len() * 8 + self.anidado
     }
 
     pub fn vaciar(&mut self) {
@@ -260,6 +262,7 @@ impl Lista {
         self.pts.clear();
         self.fines.clear();
         self.discos.clear();
+        self.anidado = 0;
     }
 }
 

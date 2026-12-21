@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use filtros::{Flate, Origen, Parametros, Predictor};
+use filtros::{A85, Bytes, Dct, Fax, Flate, Hex, Lzw, Origen, Parametros, ParametrosFax, PorGolpes, Predictor, Tiradas};
 
 use crate::xref::leer_exacto;
 use crate::{Fuente, Objeto, Resultado, error};
@@ -35,11 +35,30 @@ pub fn aplicar_filtros(
             bits: ent(b"BitsPerComponent", 8).clamp(0, 64) as usize,
             columnas: ent(b"Columns", 1).clamp(1, 1 << 30) as usize,
         };
+        let si = |k: &[u8]| matches!(dp.and_then(|d| d.get(k)), Some(Objeto::Bool(true)));
+        let predecir = |z: Box<dyn Origen + Send>| -> Resultado<Box<dyn Origen + Send>> {
+            Ok(if p.predictor > 1 { Box::new(Predictor::new(z, p)?) } else { z })
+        };
         o = match nombre.bytes() {
-            b"FlateDecode" | b"Fl" => {
-                let z: Box<dyn Origen + Send> = Box::new(Flate::new(o));
-                if p.predictor > 1 { Box::new(Predictor::new(z, p)?) } else { z }
+            b"FlateDecode" | b"Fl" => predecir(Box::new(Flate::new(o)))?,
+            b"LZWDecode" | b"LZW" => predecir(Box::new(PorGolpes::new(Lzw::new(o, ent(b"EarlyChange", 1) != 0))))?,
+            b"ASCIIHexDecode" | b"AHx" => Box::new(PorGolpes::new(Hex(Bytes::new(o)))),
+            b"ASCII85Decode" | b"A85" => Box::new(PorGolpes::new(A85(Bytes::new(o)))),
+            b"RunLengthDecode" | b"RL" => Box::new(PorGolpes::new(Tiradas(Bytes::new(o)))),
+            b"DCTDecode" | b"DCT" => {
+                Box::new(Dct::new(o, dp.and_then(|d| d.get(b"ColorTransform")).and_then(Objeto::como_entero)))
             }
+            b"CCITTFaxDecode" | b"CCF" => Box::new(PorGolpes::new(Fax::new(
+                o,
+                ParametrosFax {
+                    k: ent(b"K", 0),
+                    columnas: ent(b"Columns", 1728).clamp(1, 1 << 20) as usize,
+                    filas: ent(b"Rows", 0).max(0) as usize,
+                    negro_es_uno: si(b"BlackIs1"),
+                    alinear: si(b"EncodedByteAlign"),
+                },
+            ))),
+            b"Crypt" => o,
             otro => return Err(error!("filtro /{} sin implementar todavía", String::from_utf8_lossy(otro))),
         };
     }

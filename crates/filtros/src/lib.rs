@@ -5,13 +5,19 @@
 //! ser una bomba. Este crate no sabe nada de objetos PDF: quien lo usa traduce `/DecodeParms` a
 //! los parámetros de cada filtro.
 //!
-//! Fase 2: FlateDecode con predictores PNG y TIFF. El resto llega en las fases 5 y 7.
+//! Están todos menos JBIG2 y JPX.
 
+mod ccitt;
+mod dct;
 mod flate;
 mod predictor;
+mod simples;
 
+pub use ccitt::{Fax, ParametrosFax};
+pub use dct::{Dct, componentes_jpeg};
 pub use flate::{Flate, inflar};
 pub use predictor::{Parametros, Predictor};
+pub use simples::{A85, Bytes, Hex, Lzw, PorGolpes, Tiradas};
 
 /// Error de un filtro: un mensaje corto para el usuario.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,6 +65,28 @@ impl Origen for EnMemoria<'_> {
         let n = buf.len().min(self.datos.len());
         buf[..n].copy_from_slice(&self.datos[..n]);
         self.datos = &self.datos[n..];
+        Ok(n)
+    }
+}
+
+/// Un [`Origen`] dueño de sus bytes.
+pub struct Propio {
+    datos: Vec<u8>,
+    pos: usize,
+}
+
+impl Propio {
+    pub fn new(datos: Vec<u8>) -> Self {
+        Self { datos, pos: 0 }
+    }
+}
+
+impl Origen for Propio {
+    fn leer(&mut self, buf: &mut [u8]) -> Result<usize, ErrorFiltro> {
+        let resto = &self.datos[self.pos..];
+        let n = buf.len().min(resto.len());
+        buf[..n].copy_from_slice(&resto[..n]);
+        self.pos += n;
         Ok(n)
     }
 }

@@ -1,0 +1,1066 @@
+//! Lo que se pinta con recursos: formularios, grupos, máscaras suaves, imágenes, sombreados y patrones.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+
+use filtros::{Origen, Propio};
+use funciones::Funcion;
+use raster::{
+    Caja, Capa, Celda, Extra, Grupo, Mascara, Matriz, Mezcla, Op, Pintor, Punto, Regla, RellenoPatron, Reparto, Tinta,
+    Trayecto, lum,
+};
+use sintaxis::{Dic, Documento, Flujo, Objeto, Ref, Resultado};
+
+use crate::color::{Espacio, booleano, cargar_funcion, entero, numeros};
+use crate::contenido::{Contenidos, Interprete};
+use crate::estado::Estado;
+use crate::grabar::Destino;
+use crate::imagen::{self, Eje, Imagen};
+use crate::sombreado::{Clase, Sombreado};
+use crate::textura::{Calada, Colocada, Texeles, Textura};
+
+/// Formularios, patrones y máscaras unos dentro de otros.
+const TOPE_NIVEL: usize = 64;
+/// Formularios que se ejecutan por página, como mucho.
+const TOPE_FORMS: usize = 4_000_000;
+/// Un grupo aislado que se ve a menos de estos píxeles se dibuja desde una textura…
+const LADO_TEXTURA: f64 = 24.0;
+/// …si ya se ha usado así de pequeño estas veces.
+const USOS_TEXTURA: u32 = 8;
+/// Imágenes con menos píxeles que esto se guardan decodificadas.
+const IMAGEN_CHICA: usize = 4 << 20;
+/// Bytes de imágenes decodificadas que se guardan.
+const TOPE_IMAGENES: usize = 256 << 20;
+/// Lado con el que se graba una celda que se ve muy pequeña: el del cálculo de su color medio.
+const LADO_CELDA: f64 = 240.0;
+
+type Marco = (usize, usize, usize, usize);
+
+/// Lo ya cargado de los recursos, por objeto.
+#[derive(Default)]
+pub struct Cache {
+    espacios: HashMap<Ref, Option<Arc<Espacio>>>,
+    sombreados: HashMap<Ref, Option<Arc<Sombreado>>>,
+    patrones: HashMap<Ref, Option<Arc<Patron>>>,
+    /// Última malla dibujada: con qué matriz y en qué marco.
+    mallas: Vec<(usize, Matriz, Marco, Arc<dyn Pintor>)>,
+    imagenes: HashMap<(Ref, bool, usize, usize), Arc<Textura>>,
+    peso_imagenes: usize,
+    /// Texturas de grupos pequeños: con qué estado se dibujaron y a qué escala.
+    texturas: HashMap<Ref, (Estado, u32, Arc<Textura>)>,
+    usos: HashMap<Ref, u32>,
+    /// Si dentro de un formulario hay modos de fusión que verían el fondo.
+    pub funden: HashMap<Ref, bool>,
+    celdas: HashMap<ClaveCelda, Option<Arc<Celda>>>,
+    forms: usize,
+}
+
+/// Patrón, escala (potencia de dos) y color si no lleva el suyo.
+type ClaveCelda = (Ref, i32, [u32; 3]);
+
+pub enum Patron {
+    Sombreado(Arc<Sombreado>, Matriz),
+    Mosaico(Mosaico),
+}
+
+pub struct Mosaico {
+    flujo: Flujo,
+    clave: Ref,
+    matriz: Matriz,
+    caja: Caja,
+    paso: (f64, f64),
+    /// Con su propio color (PaintType 1).
+    color: bool,
+}
+
+/// Un patrón puesto como color vigente.
+pub struct Uso {
+    pub patron: Arc<Patron>,
+    /// Del espacio del patrón a píxeles.
+    pub m: Matriz,
+    /// Color de los mosaicos sin color propio.
+    pub rgb: [f32; 3],
+    pintor: OnceLock<Option<Arc<dyn Pintor>>>,
+}
+
+/// Máscara suave de un ExtGState. Se dibuja cuando hace falta y solo lo que se ve.
+pub struct MascaraSuave {
+    grupo: Flujo,
+    clave: Option<Ref>,
+    luminosidad: bool,
+    /// Luminosidad del fondo (`/BC`).
+    fondo: f32,
+    fondo_rgb: [f32; 3],
+    tr: Option<Funcion>,
+    ctm: Matriz,
+    hecha: Mutex<Option<Arc<Mascara>>>,
+}
+
+fn matriz(doc: &Documento, d: &Dic) -> Matriz {
+    match numeros(doc, d.get(b"Matrix"))[..] {
+        [a, b, c, d, e, f] => Matriz::new(a, b, c, d, e, f),
+        _ => Matriz::IDENTIDAD,
+    }
+}
+
+fn caja(doc: &Documento, d: &Dic) -> Option<Caja> {
+    match numeros(doc, d.get(b"BBox"))[..] {
+        [a, b, c, d] => Some(Caja::new(a.min(c), b.min(d), a.max(c), b.max(d))),
+        _ => None,
+    }
+}
+
+/// Píxeles enteros que tocan una caja, dentro de un marco.
+fn enteros(c: &Caja, marco: Marco) -> Option<Marco> {
+    let (x, y, w, h) = marco;
+    let a = c.x0.floor().max(x as f64);
+    let b = c.y0.floor().max(y as f64);
+    let d = c.x1.ceil().min((x + w) as f64);
+    let e = c.y1.ceil().min((y + h) as f64);
+    (a < d && b < e).then(|| (a as usize, b as usize, (d - a) as usize, (e - b) as usize))
+}
+
+fn cuadro(c: &Caja, m: &Matriz) -> Trayecto {
+    let mut t = Trayecto::new();
+    t.poligono(c.esquinas().map(|p| m.aplicar(p)));
+    t
+}
+
+fn uno_a_uno(n: usize, f: &(dyn Fn(usize) + Sync)) {
+    (0..n).for_each(f);
+}
+
+impl<'a> Interprete<'a> {
+    /// Un recurso de la página o del formulario, por categoría y nombre, sin resolver.
+    pub fn recurso(&self, categoria: &[u8], nombre: &[u8]) -> Option<Objeto> {
+        let r = self.recursos.as_ref()?;
+        let c = self.doc.resolver(r.como_dic()?.get(categoria)?).ok()?;
+        c.como_dic()?.get(nombre).cloned()
+    }
+
+    /// Un espacio de color: de dispositivo, con nombre de recurso o escrito ahí mismo.
+    pub fn espacio_de(&mut self, o: &Objeto) -> Option<Arc<Espacio>> {
+        if let Some(n) = o.como_nombre() {
+            if let Some(e) = Espacio::de_nombre(n.bytes()) {
+                return Some(Arc::new(e));
+            }
+            let r = self.recurso(b"ColorSpace", n.bytes())?;
+            if let Some(n) = r.como_nombre() {
+                return Espacio::de_nombre(n.bytes()).map(Arc::new);
+            }
+            return self.espacio_de(&r);
+        }
+        let Some(r) = o.como_ref() else { return Espacio::cargar(self.doc, o, 0).map(Arc::new) };
+        if let Some(e) = self.cache.espacios.get(&r) {
+            return e.clone();
+        }
+        let e = Espacio::cargar(self.doc, o, 0).map(Arc::new);
+        self.cache.espacios.insert(r, e.clone());
+        e
+    }
+
+    fn sombreado(&mut self, o: &Objeto) -> Option<Arc<Sombreado>> {
+        if let Some(s) = o.como_ref().and_then(|r| self.cache.sombreados.get(&r)) {
+            return s.clone();
+        }
+        let (doc, reparto) = (self.doc, self.reparto);
+        let s = Sombreado::cargar(doc, o, |e| self.espacio_de(e), reparto).map(Arc::new);
+        if let Some(r) = o.como_ref() {
+            self.cache.sombreados.insert(r, s.clone());
+        }
+        s
+    }
+
+    /// El pintor de un sombreado. Las mallas ya dibujadas igual se reaprovechan.
+    fn pintor_de(&mut self, s: &Arc<Sombreado>, m: &Matriz, con_fondo: bool) -> Option<Arc<dyn Pintor>> {
+        let marco = self.destino.marco;
+        let es_malla = matches!(s.clase, Clase::Malla(_));
+        let id = Arc::as_ptr(s) as usize;
+        if es_malla && let Some(p) = self.cache.mallas.iter().find(|p| p.0 == id && p.1 == *m && p.2 == marco) {
+            return Some(p.3.clone());
+        }
+        let p = s.pintor(m, marco, con_fondo, self.reparto)?;
+        if es_malla {
+            if self.cache.mallas.len() >= 4 {
+                self.cache.mallas.remove(0);
+            }
+            self.cache.mallas.push((id, *m, marco, p.clone()));
+        }
+        Some(p)
+    }
+
+    /// En la celda de un mosaico no se pueden grabar cosas atadas a los píxeles: se apunta y se dibujará
+    /// de otra manera.
+    fn atado(&mut self) -> bool {
+        self.destino.lista.fija |= self.destino.celda;
+        self.destino.celda
+    }
+
+    /// Operador `sh`: pinta todo lo que deja ver el recorte.
+    pub fn sombrear(&mut self) -> Resultado<()> {
+        let Some(o) = self.nombre().and_then(|n| self.recurso(b"Shading", &n)) else { return Ok(()) };
+        if self.atado() {
+            return Ok(());
+        }
+        let Some(s) = self.sombreado(&o) else {
+            self.avisos.insert("sombreado que no se puede leer");
+            return Ok(());
+        };
+        let ctm = self.estado.ctm;
+        let mut visible = self.estado.visible;
+        if let Some(c) = &s.caja {
+            visible = visible.cortar(&c.por(&ctm));
+        }
+        let Some((x, y, w, h)) = enteros(&visible, self.destino.marco) else { return Ok(()) };
+        let Some(p) = self.pintor_de(&s, &ctm, false) else { return Ok(()) };
+        self.guardar();
+        if let Some(c) = &s.caja {
+            self.recortar(&cuadro(c, &ctm), Regla::NoNulo)?;
+        }
+        let mut t = Trayecto::new();
+        t.rectangulo(&Caja::new(x as f64, y as f64, (x + w) as f64, (y + h) as f64));
+        self.pintar_con(&t, Regla::NoNulo, p, self.estado.alfa_relleno)?;
+        self.restaurar()
+    }
+
+    /// Rellena un path (en píxeles) con un pintor.
+    pub fn pintar_con(&mut self, t: &Trayecto, regla: Regla, p: Arc<dyn Pintor>, alfa: f32) -> Resultado<()> {
+        if self.atado() {
+            return Ok(());
+        }
+        let mascara = self.mascara()?;
+        let mezcla = self.estado.mezcla;
+        let tinta = Tinta { rgb: [0.0; 3], alfa, extra: Some(Arc::new(Extra { pintor: Some(p), mezcla, mascara })) };
+        self.destino.lista.funde |= mezcla != Mezcla::Normal;
+        if let Some(g) = self.destino.lista.geo(t, regla) {
+            self.destino.op(Op::Pintar(g, tinta), self.reparto)?;
+        }
+        Ok(())
+    }
+
+    /// Pone un patrón como color de relleno o de trazo.
+    pub fn poner_patron(&mut self, nombre: &[u8], rgb: [f32; 3], trazo: bool) {
+        let uso = self.recurso(b"Pattern", nombre).and_then(|o| self.patron(&o)).map(|patron| {
+            let m = match &*patron {
+                Patron::Sombreado(_, m) => self.base.tras(m),
+                Patron::Mosaico(p) => self.base.tras(&p.matriz),
+            };
+            Arc::new(Uso { patron, m, rgb, pintor: OnceLock::new() })
+        });
+        if uso.is_none() {
+            self.avisos.insert("patrón que no se puede leer");
+        }
+        let c = if trazo { &mut self.estado.trazo } else { &mut self.estado.relleno };
+        c.patron = uso;
+    }
+
+    fn patron(&mut self, o: &Objeto) -> Option<Arc<Patron>> {
+        if let Some(p) = o.como_ref().and_then(|r| self.cache.patrones.get(&r)) {
+            return p.clone();
+        }
+        let p = self.leer_patron(o).map(Arc::new);
+        if let Some(r) = o.como_ref() {
+            self.cache.patrones.insert(r, p.clone());
+        }
+        p
+    }
+
+    fn leer_patron(&mut self, o: &Objeto) -> Option<Patron> {
+        let doc = self.doc;
+        let v = doc.resolver(o).ok()?;
+        let d = v.como_dic()?;
+        let m = matriz(doc, d);
+        if entero(doc, d, b"PatternType")? == 2 {
+            return Some(Patron::Sombreado(self.sombreado(d.get(b"Shading")?)?, m));
+        }
+        let Objeto::Flujo(f) = &*v else { return None };
+        let num = |k: &[u8]| d.get(k).and_then(|o| doc.numero(o)).filter(|v| v.is_finite() && *v != 0.0).map(f64::abs);
+        let caja = caja(doc, d)?;
+        if !(caja.ancho() > 0.0 && caja.alto() > 0.0) {
+            return None;
+        }
+        Some(Patron::Mosaico(Mosaico {
+            flujo: f.clone(),
+            clave: o.como_ref()?,
+            matriz: m,
+            paso: (num(b"XStep").unwrap_or(caja.ancho()), num(b"YStep").unwrap_or(caja.alto())),
+            caja,
+            color: entero(doc, d, b"PaintType") != Some(2),
+        }))
+    }
+
+    /// Rellena un path (en píxeles) con un patrón.
+    pub fn rellenar_patron(&mut self, t: &Trayecto, regla: Regla, u: &Arc<Uso>, alfa: f32) -> Resultado<()> {
+        match &*u.patron {
+            Patron::Sombreado(s, _) => {
+                if self.atado() {
+                    return Ok(());
+                }
+                let p = match u.pintor.get() {
+                    // Una malla depende del marco en el que se dibuja.
+                    Some(p) if !matches!(s.clase, Clase::Malla(_)) => p.clone(),
+                    _ => {
+                        let p = self.pintor_de(s, &u.m, true);
+                        let _ = u.pintor.set(p.clone());
+                        p
+                    }
+                };
+                let Some(p) = p else { return Ok(()) };
+                let Some(c) = &s.caja else { return self.pintar_con(t, regla, p, alfa) };
+                self.guardar();
+                self.recortar(&cuadro(c, &u.m), Regla::NoNulo)?;
+                self.pintar_con(t, regla, p, alfa)?;
+                self.restaurar()
+            }
+            Patron::Mosaico(p) => self.mosaico(t, regla, u, p, alfa),
+        }
+    }
+
+    fn mosaico(&mut self, t: &Trayecto, regla: Regla, u: &Uso, p: &Mosaico, alfa: f32) -> Resultado<()> {
+        let e = u.m.escala_max();
+        if !e.is_finite() || e == 0.0 || u.m.det() == 0.0 {
+            return Ok(());
+        }
+        let lado = p.caja.ancho().max(p.caja.alto());
+        // La celda se graba en su espacio, a una escala parecida a la que se verá, para que las curvas
+        // queden bien aplanadas.
+        let nivel = e.max(LADO_CELDA / lado).log2().ceil() as i32;
+        let s = 2f64.powi(nivel);
+        let rgb = if p.color { [0; 3] } else { u.rgb.map(f32::to_bits) };
+        let clave = (p.clave, nivel, rgb);
+        let celda = match self.cache.celdas.get(&clave) {
+            Some(c) => c.clone(),
+            None => {
+                let c = self.grabar_celda(p, s, u.rgb)?;
+                self.cache.celdas.insert(clave, c.clone());
+                c
+            }
+        };
+        let Some(celda) = celda else {
+            return self.mosaico_atado(t, regla, u, p, alfa);
+        };
+        let especial = self.estado.mezcla != Mezcla::Normal || self.estado.mascara.is_some();
+        let m = u.m.tras(&Matriz::escala(1.0 / s));
+        if !especial {
+            if let Some(geo) = self.destino.lista.geo(t, regla) {
+                self.destino.op(Op::Patron(Box::new(RellenoPatron { geo, celda, m, alfa })), self.reparto)?;
+            }
+            return Ok(());
+        }
+        self.en_grupo(&t.caja(), alfa, |s| {
+            if let Some(geo) = s.destino.lista.geo(t, regla) {
+                s.destino.op(Op::Patron(Box::new(RellenoPatron { geo, celda, m, alfa: 1.0 })), s.reparto)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Dibuja algo en un grupo con la fusión y la máscara vigentes.
+    fn en_grupo(&mut self, c: &Caja, alfa: f32, f: impl FnOnce(&mut Self) -> Resultado<()>) -> Resultado<()> {
+        if self.atado() {
+            return Ok(());
+        }
+        let Some(marco) = enteros(&c.cortar(&self.estado.visible), self.destino.marco) else { return Ok(()) };
+        let mascara = self.mascara()?;
+        let mut e = Estado::limpio(&self.estado);
+        e.visible = caja_de(marco);
+        let mezcla = self.estado.mezcla;
+        let (d, r) = self.aparte(marco, e, f)?;
+        r?;
+        self.poner_grupo(d, marco, alfa, mezcla, mascara, true)
+    }
+
+    fn poner_grupo(
+        &mut self,
+        d: Destino,
+        (x, y, w, h): Marco,
+        alfa: f32,
+        mezcla: Mezcla,
+        mascara: Option<Arc<Mascara>>,
+        aislado: bool,
+    ) -> Resultado<()> {
+        if d.lista.is_empty() && d.capa.is_none() {
+            return Ok(());
+        }
+        let l = &mut self.destino.lista;
+        l.funde |= mezcla != Mezcla::Normal || (!aislado && d.lista.funde);
+        l.anidado += d.lista.peso() + d.capa.as_ref().map_or(0, |c| c.px.len() * 16);
+        let g = Grupo { lista: d.lista, capa: d.capa, x0: x, y0: y, x1: x + w, y1: y + h, alfa, mezcla, mascara, aislado };
+        self.destino.op(Op::Grupo(Box::new(g)), self.reparto)
+    }
+
+    /// Ejecuta algo grabando en otro destino y con otro estado, y devuelve el destino.
+    fn aparte<R>(&mut self, marco: Marco, e: Estado, f: impl FnOnce(&mut Self) -> R) -> Resultado<(Destino, R)> {
+        let d = std::mem::replace(&mut self.destino, Destino::new(marco));
+        let e = std::mem::replace(&mut self.estado, e);
+        let pila = std::mem::take(&mut self.pila);
+        let grabado = std::mem::replace(&mut self.grabado, false);
+        let r = f(self);
+        let cerrada = self.cerrar_pila(0);
+        self.grabado = grabado;
+        self.pila = pila;
+        self.estado = e;
+        let d = std::mem::replace(&mut self.destino, d);
+        cerrada?;
+        Ok((d, r))
+    }
+
+    /// Ejecuta otro content stream con sus recursos; al volver, todo queda como estaba salvo el estado.
+    fn anidar(&mut self, f: &Flujo) -> Resultado<()> {
+        let recursos = match f.dic.get(b"Resources") {
+            Some(o) => Some(self.doc.resolver(o)?.compartido()),
+            None => self.recursos.clone(),
+        };
+        let recursos = std::mem::replace(&mut self.recursos, recursos);
+        let base = std::mem::replace(&mut self.base, self.estado.ctm);
+        let pila = std::mem::take(&mut self.pila);
+        let grabado = std::mem::replace(&mut self.grabado, false);
+        let perdidos = std::mem::take(&mut self.q_perdidos);
+        let trayecto = std::mem::take(&mut self.trayecto);
+        let recorte = self.recorte.take();
+        let ops = std::mem::take(&mut self.ops);
+        self.nivel += 1;
+        let r = self.ejecutar_origen(Contenidos::new(self.doc, vec![f.clone()])).map(|_| ());
+        let r = r.and_then(|()| self.cerrar_pila(0));
+        let r = match r {
+            Ok(()) if self.grabado => self.destino.op(Op::Restaurar, self.reparto),
+            r => r,
+        };
+        self.nivel -= 1;
+        self.recursos = recursos;
+        self.base = base;
+        self.pila = pila;
+        self.grabado = grabado;
+        self.q_perdidos = perdidos;
+        self.trayecto = trayecto;
+        self.recorte = recorte;
+        self.ops = ops;
+        r
+    }
+
+    /// Operador `Do`.
+    pub fn xobject(&mut self) -> Resultado<()> {
+        let Some(o) = self.nombre().and_then(|n| self.recurso(b"XObject", &n)) else { return Ok(()) };
+        let v = self.doc.resolver(&o)?;
+        let Objeto::Flujo(f) = &*v else { return Ok(()) };
+        if self.oculto(&f.dic) {
+            return Ok(());
+        }
+        match f.dic.get(b"Subtype").and_then(Objeto::como_nombre).map(|n| n.bytes()) {
+            Some(b"Image") => self.imagen(f, o.como_ref(), None),
+            Some(b"Form") => self.formulario(f, o.como_ref()),
+            _ if f.dic.contiene(b"BBox") => self.formulario(f, o.como_ref()),
+            _ if f.dic.contiene(b"Width") => self.imagen(f, o.como_ref(), None),
+            _ => Ok(()),
+        }
+    }
+
+    pub fn formulario(&mut self, f: &Flujo, clave: Option<Ref>) -> Resultado<()> {
+        let repetido = clave.is_some_and(|r| self.activos.contains(&r));
+        if repetido || self.nivel >= TOPE_NIVEL || self.cache.forms >= TOPE_FORMS {
+            self.avisos.insert("formularios que se contienen a sí mismos o demasiado anidados");
+            return Ok(());
+        }
+        let doc = self.doc;
+        let ctm = self.estado.ctm.tras(&matriz(doc, &f.dic));
+        let bbox = caja(doc, &f.dic).unwrap_or(Caja::TODO);
+        let visible = if bbox == Caja::TODO { self.estado.visible } else { self.estado.visible.cortar(&bbox.por(&ctm)) };
+        if visible.es_vacia() || !ctm.es_finita() {
+            return Ok(());
+        }
+        self.cache.forms += 1;
+        let grupo = match f.dic.get(b"Group") {
+            Some(g) => doc.dic(g)?,
+            None => None,
+        };
+        let grupo = grupo.as_ref().and_then(|g| g.como_dic()).filter(|g| {
+            g.get(b"S").and_then(|s| doc.resolver(s).ok()).is_some_and(|s| s.es_nombre(b"Transparency"))
+        });
+        let e = &self.estado;
+        let normal = e.alfa_relleno >= 1.0 && e.mezcla == Mezcla::Normal && e.mascara.is_none();
+        self.activos.extend(clave);
+        let r = match grupo {
+            None => self.directo(f, ctm, &bbox),
+            Some(g) => {
+                let aislado = booleano(doc, g, b"I");
+                // Un grupo opaco sin fusiones dentro es lo mismo que pintarlo sin agrupar.
+                let sin_fondo = clave.and_then(|r| self.cache.funden.get(&r)) == Some(&false);
+                if normal && (sin_fondo || !aislado) {
+                    self.directo(f, ctm, &bbox)
+                } else {
+                    self.agrupado(f, clave, ctm, &bbox, &visible, aislado)
+                }
+            }
+        };
+        if clave.is_some() {
+            self.activos.pop();
+        }
+        r
+    }
+
+    fn directo(&mut self, f: &Flujo, ctm: Matriz, bbox: &Caja) -> Resultado<()> {
+        self.guardar();
+        self.estado.ctm = ctm;
+        if *bbox != Caja::TODO {
+            self.recortar(&cuadro(bbox, &ctm), Regla::NoNulo)?;
+        }
+        let r = self.anidar(f);
+        self.restaurar()?;
+        r
+    }
+
+    fn agrupado(
+        &mut self,
+        f: &Flujo,
+        clave: Option<Ref>,
+        ctm: Matriz,
+        bbox: &Caja,
+        visible: &Caja,
+        aislado: bool,
+    ) -> Resultado<()> {
+        if self.atado() {
+            return Ok(());
+        }
+        if aislado && *bbox != Caja::TODO && let Some(r) = clave && self.desde_textura(f, r, ctm, bbox)? {
+            return Ok(());
+        }
+        let Some(marco) = enteros(visible, self.destino.marco) else { return Ok(()) };
+        let mascara = self.mascara()?;
+        let mut e = Estado::limpio(&self.estado);
+        e.visible = caja_de(marco);
+        let (alfa, mezcla) = (self.estado.alfa_relleno, self.estado.mezcla);
+        let (d, r) = self.aparte(marco, e, |s| s.directo(f, ctm, bbox))?;
+        r?;
+        if let Some(r) = clave {
+            let funde = d.lista.funde || self.cache.funden.get(&r) == Some(&true);
+            self.cache.funden.insert(r, funde);
+        }
+        self.poner_grupo(d, marco, alfa, mezcla, mascara, aislado)
+    }
+
+    /// Un grupo aislado que se ve muy pequeño y se repite: lo que se ve de él solo depende del estado con
+    /// el que empieza, así que se dibuja una vez más grande y se reduce por área.
+    fn desde_textura(&mut self, f: &Flujo, clave: Ref, ctm: Matriz, bbox: &Caja) -> Resultado<bool> {
+        let (w, h) = (ctm.a.hypot(ctm.b) * bbox.ancho(), ctm.c.hypot(ctm.d) * bbox.alto());
+        let lado = w.max(h);
+        if !(lado > 0.0 && lado < LADO_TEXTURA) {
+            return Ok(false);
+        }
+        let usos = self.cache.usos.entry(clave).or_insert(0);
+        *usos += 1;
+        if *usos <= USOS_TEXTURA {
+            return Ok(false);
+        }
+        let limpio = Estado::limpio(&self.estado);
+        // El detalle, al menos cuatro texeles por píxel.
+        let nivel = (lado * 4.0).log2().ceil().max(4.0) as u32;
+        let guardada = self.cache.texturas.get(&clave).filter(|(e, n, _)| *n >= nivel && e.mismo_dibujo(&limpio));
+        let t = match guardada {
+            Some((_, _, t)) => t.clone(),
+            None => {
+                let n = 1usize << nivel;
+                let marco = (0, 0, n, n);
+                let m = Matriz::new(1.0, 0.0, 0.0, -1.0, 0.0, 1.0);
+                let m = Matriz::escala(n as f64).tras(&m).tras(&Matriz::new(
+                    1.0 / bbox.ancho(),
+                    0.0,
+                    0.0,
+                    1.0 / bbox.alto(),
+                    -bbox.x0 / bbox.ancho(),
+                    -bbox.y0 / bbox.alto(),
+                ));
+                let mut e = limpio.clone();
+                e.visible = caja_de(marco);
+                let (d, r) = self.aparte(marco, e, |s| s.directo(f, m, bbox))?;
+                r?;
+                let t = Arc::new(Textura::piramide(d.capa_final(&uno_a_uno)?));
+                self.cache.texturas.insert(clave, (limpio, nivel, t.clone()));
+                t
+            }
+        };
+        let m = ctm.tras(&Matriz::new(bbox.ancho(), 0.0, 0.0, bbox.alto(), bbox.x0, bbox.y0));
+        let Some(p) = Colocada::new(t, &m) else { return Ok(true) };
+        self.pintar_con(&cuadro(bbox, &ctm), Regla::NoNulo, Arc::new(p), self.estado.alfa_relleno)?;
+        Ok(true)
+    }
+
+    /// Operador `gs`.
+    pub fn estado_grafico(&mut self) -> Resultado<()> {
+        let Some(o) = self.nombre().and_then(|n| self.recurso(b"ExtGState", &n)) else { return Ok(()) };
+        let doc = self.doc;
+        let v = doc.resolver(&o)?;
+        let Some(d) = v.como_dic() else { return Ok(()) };
+        for (k, o) in &d.0 {
+            let num = || doc.numero(o).filter(|v| v.is_finite());
+            match k.bytes() {
+                b"ca" => self.estado.alfa_relleno = num().map_or(1.0, |v| v.clamp(0.0, 1.0) as f32),
+                b"CA" => self.estado.alfa_trazo = num().map_or(1.0, |v| v.clamp(0.0, 1.0) as f32),
+                b"BM" => {
+                    let v = doc.resolver(o)?;
+                    let uno = |o: &Objeto| o.como_nombre().and_then(|n| Mezcla::de_nombre(n.bytes()));
+                    // De un array vale el primero que se conozca.
+                    let m = match &*v {
+                        Objeto::Array(a) => a.iter().find_map(uno),
+                        o => uno(o),
+                    };
+                    self.estado.mezcla = m.unwrap_or_default();
+                }
+                b"SMask" => {
+                    let v = doc.resolver(o)?;
+                    self.estado.mascara = v.como_dic().and_then(|d| self.leer_mascara(d)).map(Arc::new);
+                }
+                b"LW" | b"LC" | b"LJ" | b"ML" => {
+                    if let Some(v) = num() {
+                        self.linea(k.bytes(), v);
+                    }
+                }
+                b"D" => {
+                    if let Some([g, f]) = doc.resolver(o)?.como_array() {
+                        let g = numeros(doc, Some(g));
+                        if let Some(f) = doc.numero(f) {
+                            self.guiones(g, f);
+                        }
+                    }
+                }
+                b"Font" => {
+                    if let Some([f, t]) = doc.resolver(o)?.como_array() {
+                        self.poner_fuente(f, doc.numero(t).unwrap_or(0.0));
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn leer_mascara(&mut self, d: &Dic) -> Option<MascaraSuave> {
+        let doc = self.doc;
+        let o = d.get(b"G")?;
+        let v = doc.resolver(o).ok()?;
+        let Objeto::Flujo(f) = &*v else { return None };
+        let luminosidad = doc.resolver(d.get(b"S")?).ok()?.es_nombre(b"Luminosity");
+        let bc = numeros(doc, d.get(b"BC"));
+        let mut fondo_rgb = [0.0; 3];
+        if !bc.is_empty() {
+            let g = f.dic.get(b"Group").and_then(|g| doc.resolver(g).ok());
+            let cs = g.as_ref().and_then(|g| g.como_dic()).and_then(|g| g.get(b"CS"));
+            let e = cs.and_then(|o| self.espacio_de(o)).unwrap_or_else(|| {
+                Arc::new(match bc.len() {
+                    1 => Espacio::Gris,
+                    4 => Espacio::Cmyk,
+                    _ => Espacio::Rgb,
+                })
+            });
+            fondo_rgb = e.rgb(&bc);
+        }
+        let tr = d.get(b"TR").and_then(|o| {
+            let v = doc.resolver(o).ok()?;
+            if v.es_nombre(b"Identity") { None } else { cargar_funcion(doc, o, 0) }
+        });
+        Some(MascaraSuave {
+            grupo: f.clone(),
+            clave: o.como_ref(),
+            luminosidad,
+            fondo: lum(fondo_rgb),
+            fondo_rgb,
+            tr: tr.filter(|f| f.dominio.len() == 1 && f.salidas() >= 1),
+            ctm: self.estado.ctm,
+            hecha: Mutex::new(None),
+        })
+    }
+
+    /// La máscara suave vigente, dibujada en lo que se ve.
+    pub fn mascara(&mut self) -> Resultado<Option<Arc<Mascara>>> {
+        let Some(s) = self.estado.mascara.clone() else { return Ok(None) };
+        let Some(marco) = enteros(&self.estado.visible, self.destino.marco) else { return Ok(None) };
+        let (x, y, w, h) = marco;
+        if let Ok(g) = s.hecha.lock()
+            && let Some(m) = &*g
+            && m.x0 <= x
+            && m.y0 <= y
+            && x + w <= m.x0 + m.ancho
+            && y + h <= m.y0 + m.alto
+        {
+            return Ok(Some(m.clone()));
+        }
+        let repetida = s.clave.is_some_and(|r| self.activos.contains(&r));
+        let mut e = Estado::new(s.ctm, caja_de(marco));
+        e.alfa_relleno = 1.0;
+        let capa = if repetida || self.nivel >= TOPE_NIVEL {
+            Destino::new(marco)
+        } else {
+            let f = &s.grupo;
+            let ctm = s.ctm.tras(&matriz(self.doc, &f.dic));
+            let bbox = caja(self.doc, &f.dic).unwrap_or(Caja::TODO);
+            self.activos.extend(s.clave);
+            let r = self.aparte(marco, e, |i| i.directo(f, ctm, &bbox));
+            if s.clave.is_some() {
+                self.activos.pop();
+            }
+            let (d, r) = r?;
+            r?;
+            d
+        };
+        let chica = w * h < 1 << 14;
+        let capa: Capa = capa.capa_final(if chica { &uno_a_uno } else { self.reparto })?;
+        let fuera = if s.luminosidad { s.fondo } else { 0.0 };
+        let mut v: Vec<f32> = if s.luminosidad {
+            let b = s.fondo_rgb;
+            capa.px.iter().map(|p| lum(std::array::from_fn(|k| p[k] + b[k] * (1.0 - p[3])))).collect()
+        } else {
+            capa.px.iter().map(|p| p[3]).collect()
+        };
+        let mut fuera = fuera;
+        if let Some(f) = &s.tr {
+            let mut sal = Vec::new();
+            f.evaluar(v.len(), &[v.iter().map(|&v| v as f64).collect()], &mut sal);
+            v.iter_mut().zip(&sal[0]).for_each(|(v, s)| *v = s.clamp(0.0, 1.0) as f32);
+            fuera = f.en(&[fuera as f64])[0].clamp(0.0, 1.0) as f32;
+        }
+        let m = Arc::new(Mascara { x0: x, y0: y, ancho: w, alto: h, v, fuera });
+        if let Ok(mut g) = s.hecha.lock() {
+            *g = Some(m.clone());
+        }
+        Ok(Some(m))
+    }
+
+    // --- Imágenes ---
+
+    /// Pinta una imagen en el cuadrado unidad. `datos`: los de una imagen en línea.
+    pub fn imagen(&mut self, f: &Flujo, clave: Option<Ref>, datos: Option<Vec<u8>>) -> Resultado<()> {
+        let ctm = self.estado.ctm;
+        let t = cuadro(&Caja::new(0.0, 0.0, 1.0, 1.0), &ctm);
+        if !t.caja().toca(&self.estado.visible) || self.atado() || !ctm.es_finita() {
+            return Ok(());
+        }
+        let d = &f.dic;
+        let es_mascara = imagen::es_mascara(self.doc, d);
+        let Some(mut p) = self.pintor_imagen(f, clave, &ctm, es_mascara.then_some(true), datos)? else {
+            self.avisos.insert("imagen que no se puede leer");
+            return Ok(());
+        };
+        if es_mascara {
+            let color = match self.estado.relleno.patron.clone() {
+                None => Ok(self.estado.relleno.rgb),
+                Some(u) => match &*u.patron {
+                    Patron::Sombreado(s, _) => match self.pintor_de(s, &u.m, true) {
+                        Some(p) => Err(p),
+                        None => return Ok(()),
+                    },
+                    Patron::Mosaico(_) => match self.mosaico_en_capa(&t, &u)? {
+                        Some(p) => Err(p),
+                        None => return Ok(()),
+                    },
+                },
+            };
+            p = Arc::new(Calada { alfa: p, color });
+        } else {
+            for (k, mascara) in [(&b"SMask"[..], false), (b"Mask", true)] {
+                let Some(o) = d.get(k) else { continue };
+                let v = self.doc.resolver(o)?;
+                let Objeto::Flujo(m) = &*v else { continue };
+                if let Some(alfa) = self.pintor_imagen(m, o.como_ref(), &ctm, Some(mascara), None)? {
+                    p = Arc::new(Calada { alfa, color: Err(p) });
+                    break;
+                }
+            }
+        }
+        self.pintar_con(&t, Regla::NoNulo, p, self.estado.alfa_relleno)
+    }
+
+    /// El pintor de una imagen. `alfa`: si es una máscara y si está al revés (0 pinta).
+    fn pintor_imagen(
+        &mut self,
+        f: &Flujo,
+        clave: Option<Ref>,
+        m: &Matriz,
+        alfa: Option<bool>,
+        datos: Option<Vec<u8>>,
+    ) -> Resultado<Option<Arc<dyn Pintor>>> {
+        let doc = self.doc;
+        let cs = f.dic.get(b"ColorSpace").or_else(|| f.dic.get(b"CS"));
+        let espacio = match cs {
+            Some(o) if alfa.is_none() => self.espacio_de(o),
+            _ => None,
+        };
+        let abrir = |s: &mut Self| -> Resultado<Option<Box<dyn Origen + Send>>> {
+            match datos.clone() {
+                Some(d) => Ok(Some(Box::new(Propio::new(d)))),
+                None => match imagen::abrir(doc, f) {
+                    Ok(o) => Ok(Some(o)),
+                    Err(_) => {
+                        s.avisos.insert("imagen con un filtro que aún no se lee");
+                        Ok(None)
+                    }
+                },
+            }
+        };
+        // Sin espacio, el de los componentes que traiga el JPEG.
+        let espacio = match espacio {
+            Some(e) => Some(e),
+            None if alfa.is_none() && cs.is_none() => doc.componentes_jpeg(f).map(|n| {
+                Arc::new(match n {
+                    1 => Espacio::Gris,
+                    4 => Espacio::Cmyk,
+                    _ => Espacio::Rgb,
+                })
+            }),
+            None => None,
+        };
+        let Some(info) = Imagen::new(doc, &f.dic, espacio) else { return Ok(None) };
+        let (w, h) = (info.ancho, info.alto);
+        let (pu, pv) = (m.a.hypot(m.b).max(1e-3), m.c.hypot(m.d).max(1e-3));
+        let recto = m.b == 0.0 && m.c == 0.0;
+        let girado = m.a == 0.0 && m.d == 0.0;
+        let en_alfa = |t: Textura| -> Textura {
+            let Some(reves) = alfa else { return t };
+            let n = t.niveles.into_iter().map(|mut n| {
+                if let Texeles::Bytes(v) = &mut n.t {
+                    // El alfa propio solo dice si la celda cae dentro de la imagen.
+                    v.iter_mut().for_each(|p| *p = [0, 0, 0, if p[3] == 0 { 0 } else if reves { 255 - p[0] } else { p[0] }]);
+                }
+                n
+            });
+            Textura { niveles: n.collect() }
+        };
+        if w * h > IMAGEN_CHICA && (recto || girado) && w as f64 >= pu && h as f64 >= pv {
+            // Derecha a la rejilla de la página.
+            let c = Caja::new(0.0, 0.0, 1.0, 1.0).por(m);
+            let Some((x, y, nx, ny)) = enteros(&c, self.destino.marco) else { return Ok(None) };
+            let (x, y) = (x as f64, y as f64);
+            let (wf, hf) = (w as f64, h as f64);
+            let (ex, ey, inv) = if recto {
+                (
+                    Eje { n: nx, a: m.a / wf, b: m.e - x },
+                    Eje { n: ny, a: -m.d / hf, b: m.d + m.f - y },
+                    Matriz::mover(-x, -y),
+                )
+            } else {
+                (
+                    Eje { n: ny, a: m.b / wf, b: m.f - y },
+                    Eje { n: nx, a: -m.c / hf, b: m.c + m.e - x },
+                    Matriz::new(0.0, 1.0, 1.0, 0.0, -y, -x),
+                )
+            };
+            let Some(o) = abrir(self)? else { return Ok(None) };
+            let t = en_alfa(info.reducir(o, &ex, &ey, self.reparto)?);
+            return Ok(Some(Arc::new(Colocada::directa(Arc::new(t), inv))));
+        }
+        // Entera si es pequeña; si no, a unos dos texeles por píxel.
+        let entre = |n: usize, p: f64| if w * h > IMAGEN_CHICA { ((n as f64 / (2.0 * p)) as usize).max(1) } else { 1 };
+        let entre = (entre(w, pu), entre(h, pv));
+        let clave = clave.map(|r| (r, alfa.is_some(), entre.0, entre.1));
+        let t = match clave.and_then(|k| self.cache.imagenes.get(&k)) {
+            Some(t) => t.clone(),
+            None => {
+                let Some(o) = abrir(self)? else { return Ok(None) };
+                let chica = w * h < 1 << 16;
+                let reparto: Reparto = if chica { &uno_a_uno } else { self.reparto };
+                let t = Arc::new(en_alfa(info.cargar(o, entre, reparto)?));
+                if let Some(k) = clave {
+                    self.cache.peso_imagenes += t.bytes();
+                    if self.cache.peso_imagenes > TOPE_IMAGENES {
+                        self.cache.imagenes.clear();
+                        self.cache.peso_imagenes = t.bytes();
+                    }
+                    self.cache.imagenes.insert(k, t.clone());
+                }
+                t
+            }
+        };
+        Ok(Colocada::new(t, m).map(|c| Arc::new(c) as Arc<dyn Pintor>))
+    }
+
+    // --- Mosaicos ---
+
+    /// Graba la celda de un mosaico en su espacio, a escala `s`. `None` si lleva algo atado a los píxeles.
+    fn grabar_celda(&mut self, p: &Mosaico, s: f64, rgb: [f32; 3]) -> Resultado<Option<Arc<Celda>>> {
+        if self.activos.contains(&p.clave) || self.nivel >= TOPE_NIVEL {
+            self.avisos.insert("patrones que se contienen a sí mismos o demasiado anidados");
+            return Ok(Some(Arc::new(Celda {
+                lista: Default::default(),
+                caja: Caja::new(0.0, 0.0, 1.0, 1.0),
+                paso: (1.0, 1.0),
+                recortar: false,
+                media: OnceLock::new(),
+            })));
+        }
+        let m = Matriz::escala(s);
+        let caja = p.caja.por(&m);
+        let mut e = Estado::new(m, caja);
+        let sin_color = std::mem::replace(&mut self.sin_color, !p.color);
+        if !p.color {
+            e.relleno.rgb = rgb;
+            e.trazo.rgb = rgb;
+        }
+        self.activos.push(p.clave);
+        let r = self.aparte((0, 0, 0, 0), e, |i| {
+            i.destino.celda = true;
+            i.anidar(&p.flujo)
+        });
+        self.activos.pop();
+        self.sin_color = sin_color;
+        let (d, r) = r?;
+        // Una celda que pesa demasiado se dibuja también de la otra manera.
+        if r.is_err() || d.lista.fija {
+            return Ok(None);
+        }
+        let mut toca = Caja::VACIA;
+        for op in &d.lista.ops {
+            match op {
+                Op::Pintar(g, _) => toca = toca.unir(&g.caja),
+                Op::Patron(p) => toca = toca.unir(&p.geo.caja),
+                _ => {}
+            }
+        }
+        let recortar = !toca.es_vacia() && !caja.crecer(1e-9 * caja.ancho().max(caja.alto())).contiene(&toca);
+        Ok(Some(Arc::new(Celda {
+            lista: d.lista,
+            caja,
+            paso: (p.paso.0 * s, p.paso.1 * s),
+            recortar,
+            media: OnceLock::new(),
+        })))
+    }
+
+    /// Un mosaico cuya celda lleva grupos, imágenes o sombreados: copia a copia si son pocas, y si no,
+    /// dibujada una vez y repetida.
+    fn mosaico_atado(&mut self, t: &Trayecto, regla: Regla, u: &Uso, p: &Mosaico, alfa: f32) -> Resultado<()> {
+        if self.atado() || self.activos.contains(&p.clave) || self.nivel >= TOPE_NIVEL {
+            return Ok(());
+        }
+        let visible = t.caja().cortar(&self.estado.visible);
+        let Some(inv) = u.m.inversa() else { return Ok(()) };
+        if visible.es_vacia() {
+            return Ok(());
+        }
+        let c = visible.por(&inv);
+        let eje = |a0: f64, a1: f64, b0: f64, b1: f64, s: f64| (((a0 - b1) / s).ceil(), ((a1 - b0) / s).floor());
+        let (i0, i1) = eje(c.x0, c.x1, p.caja.x0, p.caja.x1, p.paso.0);
+        let (j0, j1) = eje(c.y0, c.y1, p.caja.y0, p.caja.y1, p.paso.1);
+        let copias = (i1 - i0 + 1.0).max(0.0) * (j1 - j0 + 1.0).max(0.0);
+        let lado = (u.m.det() * p.caja.ancho() * p.caja.alto()).abs().sqrt();
+        if copias > 64.0 && lado < 2048.0 {
+            let Some(pintor) = self.celda_en_textura(u, p)? else { return Ok(()) };
+            return self.pintar_con(t, regla, pintor, alfa);
+        }
+        if copias > 1e6 {
+            return Ok(());
+        }
+        let (t, u_m, rgb) = (t.clone(), u.m, u.rgb);
+        self.en_grupo(&t.caja(), alfa, |s| {
+            s.recortar(&t, regla)?;
+            if !p.color {
+                s.estado.relleno.rgb = rgb;
+                s.estado.trazo.rgb = rgb;
+            }
+            let sin_color = std::mem::replace(&mut s.sin_color, !p.color);
+            s.activos.push(p.clave);
+            let mut r = Ok(());
+            for j in j0 as i64..=j1 as i64 {
+                for i in i0 as i64..=i1 as i64 {
+                    let m = u_m.tras(&Matriz::mover(i as f64 * p.paso.0, j as f64 * p.paso.1));
+                    if r.is_ok() && p.caja.por(&m).toca(&s.estado.visible) {
+                        r = s.directo(&p.flujo, m, &p.caja);
+                    }
+                }
+            }
+            s.activos.pop();
+            s.sin_color = sin_color;
+            r
+        })
+    }
+
+    /// La celda dibujada a la escala a la que se ve, para repetirla.
+    fn celda_en_textura(&mut self, u: &Uso, p: &Mosaico) -> Resultado<Option<Arc<dyn Pintor>>> {
+        let (w, h) = (u.m.a.hypot(u.m.b) * p.caja.ancho(), u.m.c.hypot(u.m.d) * p.caja.alto());
+        let n = |v: f64| (v * 2.0).ceil().clamp(1.0, 4096.0) as usize;
+        let marco = (0, 0, n(w), n(h));
+        let m = Matriz::new(
+            marco.2 as f64 / p.caja.ancho(),
+            0.0,
+            0.0,
+            -(marco.3 as f64) / p.caja.alto(),
+            -p.caja.x0 * marco.2 as f64 / p.caja.ancho(),
+            p.caja.y1 * marco.3 as f64 / p.caja.alto(),
+        );
+        let mut e = Estado::new(m, caja_de(marco));
+        let sin_color = std::mem::replace(&mut self.sin_color, !p.color);
+        if !p.color {
+            e.relleno.rgb = u.rgb;
+            e.trazo.rgb = u.rgb;
+        }
+        self.activos.push(p.clave);
+        let r = self.aparte(marco, e, |s| s.directo(&p.flujo, m, &p.caja));
+        self.activos.pop();
+        self.sin_color = sin_color;
+        let (d, r) = r?;
+        r?;
+        let c = d.capa_final(self.reparto)?;
+        let Some(inv) = u.m.inversa() else { return Ok(None) };
+        Ok(Some(Arc::new(Repetida { c, inv, m, caja: p.caja, paso: p.paso })))
+    }
+
+    /// Un relleno de mosaico ya dibujado, para usarlo como color de una máscara de imagen.
+    fn mosaico_en_capa(&mut self, t: &Trayecto, u: &Arc<Uso>) -> Resultado<Option<Arc<dyn Pintor>>> {
+        let Some(marco) = enteros(&t.caja().cortar(&self.estado.visible), self.destino.marco) else { return Ok(None) };
+        let mut e = Estado::limpio(&self.estado);
+        e.visible = caja_de(marco);
+        let mut r = Trayecto::new();
+        r.rectangulo(&e.visible);
+        let (d, q) = self.aparte(marco, e, |s| s.rellenar_patron(&r, Regla::NoNulo, u, 1.0))?;
+        q?;
+        Ok(Some(Arc::new(EnCapa(d.capa_final(self.reparto)?))))
+    }
+}
+
+fn caja_de((x, y, w, h): Marco) -> Caja {
+    Caja::new(x as f64, y as f64, (x + w) as f64, (y + h) as f64)
+}
+
+struct EnCapa(Capa);
+
+impl Pintor for EnCapa {
+    fn fila(&self, x0: usize, y: usize, sal: &mut [raster::Px]) {
+        crate::sombreado::de_capa(&self.0, x0, y, sal);
+    }
+}
+
+/// Una celda en textura que se repite.
+struct Repetida {
+    c: Capa,
+    /// De píxeles al espacio del patrón.
+    inv: Matriz,
+    /// Del espacio del patrón a texeles.
+    m: Matriz,
+    caja: Caja,
+    paso: (f64, f64),
+}
+
+impl Pintor for Repetida {
+    fn fila(&self, x0: usize, y: usize, sal: &mut [raster::Px]) {
+        for (i, s) in sal.iter_mut().enumerate() {
+            let mut c = [0.0f32; 4];
+            for k in 0..16 {
+                let p = Punto::new(
+                    (x0 + i) as f64 + (k % 4) as f64 * 0.25 + 0.125,
+                    y as f64 + (k / 4) as f64 * 0.25 + 0.125,
+                );
+                let q = self.inv.aplicar(p);
+                let u = (q.x - self.caja.x0).rem_euclid(self.paso.0) + self.caja.x0;
+                let v = (q.y - self.caja.y0).rem_euclid(self.paso.1) + self.caja.y0;
+                let q = self.m.aplicar(Punto::new(u, v));
+                if q.x >= 0.0 && q.y >= 0.0 && q.x < self.c.ancho as f64 && q.y < self.c.alto as f64 {
+                    let t = self.c.px[q.y as usize * self.c.ancho + q.x as usize];
+                    (0..4).for_each(|k| c[k] += t[k]);
+                }
+            }
+            *s = if c[3] > 0.0 {
+                let k = 1.0 / c[3];
+                [c[0] * k, c[1] * k, c[2] * k, c[3] / 16.0]
+            } else {
+                [0.0; 4]
+            };
+        }
+    }
+}

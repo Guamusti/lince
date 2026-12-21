@@ -3,14 +3,19 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use filtros::{ErrorFiltro, Origen};
+use filtros::{ErrorFiltro, Origen, Propio, leer_todo};
 use raster::{
     Caja, Capa, Extra, Matriz, Mezcla, Op, Pluma, Punto, Regla, Remate, Reparto, Tinta, Trayecto, Union, trazar,
 };
-use sintaxis::{Documento, Flujo, Lector, Lexer, Objeto, Pagina, Parser, Resultado, Token};
+use sintaxis::{Dic, Documento, Flujo, Lector, Lexer, Nombre, Objeto, Pagina, Parser, Ref, Resultado, Token};
 
-use crate::estado::{Color, Espacio, Estado};
+use crate::capas::Ocultos;
+use crate::color::Espacio;
+use crate::estado::Estado;
 use crate::grabar::{Destino, grabar_recorte};
+use crate::imagen;
+use crate::objetos::Cache;
+use crate::texto::Fuentes;
 
 /// Profundidad máxima de `q` anidados; los que pasen se cuentan pero no guardan estado.
 const TOPE_Q: usize = 1 << 16;
@@ -19,16 +24,25 @@ const TOPE_OPERANDOS: usize = 1 << 16;
 /// Subpaths que se trazan de una vez: un path con más se traza por trozos (si es opaco).
 const SUBS_TRAZO: usize = 4096;
 
+/// Bytes de una imagen en línea ya decodificada.
+const TOPE_EN_LINEA: usize = 256 << 20;
+
 /// Lo que la página usa y el motor aún no dibuja. Ordenado, sin repetir.
 pub type Avisos = BTreeSet<&'static str>;
 
 /// Los content streams de la página, uno tras otro, separados por un blanco.
-struct Contenidos<'a> {
+pub struct Contenidos<'a> {
     doc: &'a Documento,
     flujos: Vec<Flujo>,
     siguiente: usize,
     actual: Option<Box<dyn Origen + Send>>,
     roto: bool,
+}
+
+impl<'a> Contenidos<'a> {
+    pub fn new(doc: &'a Documento, flujos: Vec<Flujo>) -> Self {
+        Contenidos { doc, flujos, siguiente: 0, actual: None, roto: false }
+    }
 }
 
 impl Origen for Contenidos<'_> {
@@ -112,19 +126,31 @@ impl Operandos {
 }
 
 pub struct Interprete<'a> {
-    #[allow(dead_code)] // lo usan los recursos (fase 4)
     pub doc: &'a Documento,
     pub reparto: Reparto<'a>,
     pub destino: Destino,
     pub estado: Estado,
     /// Estados guardados, y si su `q` se ha grabado en la lista (solo hace falta si hay recortes).
-    pila: Vec<(Estado, bool)>,
-    grabado: bool,
-    q_perdidos: usize,
-    trayecto: Trayecto,
+    pub pila: Vec<(Estado, bool)>,
+    pub grabado: bool,
+    pub q_perdidos: usize,
+    pub trayecto: Trayecto,
     /// Recorte pendiente de `W`: se aplica tras el siguiente operador de pintado.
-    recorte: Option<Regla>,
+    pub recorte: Option<Regla>,
     pub ops: Operandos,
+    pub recursos: Option<Arc<Objeto>>,
+    /// Matriz con la que empieza el content stream en curso: los patrones van respecto a ella.
+    pub base: Matriz,
+    /// Streams abiertos unos dentro de otros, y los objetos de los que salen.
+    pub nivel: usize,
+    pub activos: Vec<Ref>,
+    /// En un mosaico sin color propio, los operadores de color no hacen nada.
+    pub sin_color: bool,
+    pub cache: Cache,
+    pub fuentes: Fuentes,
+    pub ocultos: Arc<Ocultos>,
+    /// Contenido marcado abierto: si cada uno esconde lo que lleva dentro.
+    marcas: Vec<bool>,
     pub avisos: Avisos,
 }
 
@@ -142,6 +168,15 @@ impl<'a> Interprete<'a> {
             trayecto: Trayecto::new(),
             recorte: None,
             ops: Operandos::default(),
+            recursos: None,
+            base,
+            nivel: 0,
+            activos: Vec::new(),
+            sin_color: false,
+            cache: Cache::default(),
+            fuentes: Fuentes::default(),
+            ocultos: Arc::new(Ocultos::cargar(doc)),
+            marcas: Vec::new(),
             avisos: Avisos::new(),
         }
     }
@@ -192,23 +227,38 @@ impl<'a> Interprete<'a> {
         Ok(())
     }
 
-    fn tinta(&self, trazo: bool) -> Tinta {
+    /// Pinta un path (en píxeles) con el color vigente. `k` es un alfa de más.
+    fn pintar_color(&mut self, t: &Trayecto, regla: Regla, trazo: bool, k: f32) -> Resultado<()> {
         let e = &self.estado;
-        let (Color(rgb), alfa) = if trazo { (e.trazo, e.alfa_trazo) } else { (e.relleno, e.alfa_relleno) };
-        let extra = (e.mezcla != Mezcla::Normal || e.mascara.is_some())
-            .then(|| Arc::new(Extra { pintor: None, mezcla: e.mezcla, mascara: e.mascara.clone() }));
-        Tinta { rgb, alfa, extra }
+        let (c, alfa) = if trazo { (&e.trazo, e.alfa_trazo * k) } else { (&e.relleno, e.alfa_relleno * k) };
+        if let Some(u) = c.patron.clone() {
+            return self.rellenar_patron(t, regla, &u, alfa);
+        }
+        if c.espacio.es_nada() {
+            return Ok(());
+        }
+        let rgb = c.rgb;
+        let extra = if e.mezcla != Mezcla::Normal || e.mascara.is_some() {
+            let mezcla = e.mezcla;
+            if e.mascara.is_some() {
+                self.destino.lista.fija |= self.destino.celda;
+            }
+            self.destino.lista.funde |= mezcla != Mezcla::Normal;
+            Some(Arc::new(Extra { pintor: None, mezcla, mascara: self.mascara()? }))
+        } else {
+            None
+        };
+        if let Some(g) = self.destino.lista.geo(t, regla) {
+            self.destino.op(Op::Pintar(g, Tinta { rgb, alfa, extra }), self.reparto)?;
+        }
+        Ok(())
     }
 
     pub fn rellenar_path(&mut self, t: &Trayecto, regla: Regla) -> Resultado<()> {
         if !t.caja().toca(&self.estado.visible) {
             return Ok(());
         }
-        let tinta = self.tinta(false);
-        if let Some(g) = self.destino.lista.geo(t, regla) {
-            self.destino.op(Op::Pintar(g, tinta), self.reparto)?;
-        }
-        Ok(())
+        self.pintar_color(t, regla, false, 1.0)
     }
 
     /// Un trazo de longitud cero: con remate redondo es un disco, y si no, nada. Los de menos de un
@@ -219,7 +269,7 @@ impl<'a> Interprete<'a> {
         if e.pluma.remate != Remate::Redondo || !e.visible.crecer(r).toca(&Caja::new(c.x, c.y, c.x, c.y)) {
             return Ok(true);
         }
-        let normal = e.mascara.is_none() && e.mezcla == Mezcla::Normal;
+        let normal = e.mascara.is_none() && e.mezcla == Mezcla::Normal && e.trazo.patron.is_none();
         if !(r > 0.0 && r < 0.499 && e.ctm.es_semejanza() && normal && !self.destino.celda) {
             return Ok(false);
         }
@@ -230,7 +280,7 @@ impl<'a> Interprete<'a> {
         if let Some(Op::Discos(_, f, r2, ti)) = l.ops.last_mut()
             && *f == n
             && *r2 == r as f32
-            && ti.rgb == e.trazo.0
+            && ti.rgb == e.trazo.rgb
             && ti.alfa == e.alfa_trazo
         {
             *f += 1;
@@ -239,7 +289,7 @@ impl<'a> Interprete<'a> {
             }
             return Ok(true);
         }
-        let tinta = self.tinta(true);
+        let tinta = Tinta::lisa(e.trazo.rgb, e.alfa_trazo);
         self.destino.op(Op::Discos(n, n + 1, r as f32, tinta), self.reparto)?;
         Ok(true)
     }
@@ -256,20 +306,17 @@ impl<'a> Interprete<'a> {
         if !t.caja().crecer(margen).toca(&e.visible) {
             return Ok(());
         }
-        let tinta = self.tinta(true);
+        let simple = e.alfa_trazo >= 1.0 && e.mascara.is_none() && e.mezcla == Mezcla::Normal && e.trazo.patron.is_none();
         // Un path opaco con muchísimos subpaths se puede trazar por trozos: la unión es la misma.
-        let paso = if tinta.alfa >= 1.0 && tinta.extra.is_none() { SUBS_TRAZO } else { usize::MAX };
+        let paso = if simple { SUBS_TRAZO } else { usize::MAX };
         let mut i = 0;
         let mut poli = Trayecto::new();
         while i < t.subs.len() {
             let f = i.saturating_add(paso).min(t.subs.len());
             poli.vaciar();
             let k = trazar(t, i..f, &self.estado.ctm, &self.estado.pluma, &self.estado.visible, &mut poli);
-            if k > 0.0
-                && let Some(g) = self.destino.lista.geo(&poli, Regla::NoNulo)
-            {
-                let ti = Tinta { alfa: tinta.alfa * k as f32, ..tinta.clone() };
-                self.destino.op(Op::Pintar(g, ti), self.reparto)?;
+            if k > 0.0 {
+                self.pintar_color(&poli, Regla::NoNulo, true, k as f32)?;
             }
             i = f;
         }
@@ -296,52 +343,117 @@ impl<'a> Interprete<'a> {
         Ok(())
     }
 
+    /// Pone un color de un espacio de dispositivo.
     fn color(&mut self, espacio: Espacio, trazo: bool) {
+        if self.sin_color {
+            return;
+        }
+        let c = if trazo { &mut self.estado.trazo } else { &mut self.estado.relleno };
         let k = espacio.componentes();
-        let mut c = [0.0f64; 4];
         let n = &self.ops.nums;
-        let n = &n[n.len().saturating_sub(k)..];
-        c[..n.len()].copy_from_slice(n);
-        let col = Color::desde(espacio, &c[..k]);
-        if trazo {
-            self.estado.espacio_trazo = espacio;
-            self.estado.trazo = col;
-        } else {
-            self.estado.espacio_relleno = espacio;
-            self.estado.relleno = col;
+        c.rgb = espacio.rgb(&n[n.len().saturating_sub(k)..]);
+        c.patron = None;
+        // Casi siempre se repite el espacio: no hace falta reservar otro.
+        if std::mem::discriminant(&*c.espacio) != std::mem::discriminant(&espacio) {
+            c.espacio = Arc::new(espacio);
         }
     }
 
-    fn espacio(&mut self, trazo: bool) {
-        let e = match self.ops.objs.last().and_then(Objeto::como_nombre).map(|n| n.bytes()) {
-            Some(b"DeviceGray" | b"G") => Espacio::Gris,
-            Some(b"DeviceRGB" | b"RGB") => Espacio::Rgb,
-            Some(b"DeviceCMYK" | b"CMYK") => Espacio::Cmyk,
-            Some(b"Pattern") => {
-                self.avisos.insert("patrones (fase 6)");
-                Espacio::Gris
-            }
-            _ => {
-                self.avisos.insert("espacios de color con nombre (fase 7)");
-                Espacio::Gris
-            }
-        };
-        // Cambiar de espacio pone su color inicial: negro en los de dispositivo.
-        let inicial = if e == Espacio::Cmyk { Color::desde(e, &[0.0, 0.0, 0.0, 1.0]) } else { Color::NEGRO };
-        if trazo {
-            self.estado.espacio_trazo = e;
-            self.estado.trazo = inicial;
-        } else {
-            self.estado.espacio_relleno = e;
-            self.estado.relleno = inicial;
+    /// `sc`, `scn` y los de trazo: un color del espacio vigente, o un patrón.
+    fn color_vigente(&mut self, trazo: bool) {
+        if self.sin_color {
+            return;
         }
+        let c = if trazo { &mut self.estado.trazo } else { &mut self.estado.relleno };
+        let n = &self.ops.nums;
+        if let Some(Objeto::Nombre(p)) = self.ops.objs.last() {
+            let rgb = c.espacio.rgb(n);
+            let p = p.clone();
+            self.poner_patron(p.bytes(), rgb, trazo);
+            return;
+        }
+        let k = c.espacio.componentes();
+        c.rgb = c.espacio.rgb(&n[n.len().saturating_sub(k)..]);
+        c.patron = None;
+    }
+
+    fn espacio(&mut self, trazo: bool) {
+        if self.sin_color {
+            return;
+        }
+        let Some(o) = self.ops.objs.last().cloned() else { return };
+        let e = self.espacio_de(&o).unwrap_or_else(|| {
+            self.avisos.insert("espacio de color que no se puede leer");
+            Arc::new(Espacio::Gris)
+        });
+        let c = if trazo { &mut self.estado.trazo } else { &mut self.estado.relleno };
+        c.rgb = e.inicial();
+        c.espacio = e;
+        c.patron = None;
     }
 
     fn pluma(&mut self, f: impl FnOnce(&mut Pluma)) {
         f(Arc::make_mut(&mut self.estado.pluma));
     }
 
-    fn ejecutar(&mut self, op: &[u8]) -> Resultado<()> {
+    /// Un parámetro de línea, con el nombre que tiene en un ExtGState.
+    pub fn linea(&mut self, clave: &[u8], v: f64) {
+        self.pluma(|p| match clave {
+            b"LW" => p.grosor = v,
+            b"LC" => {
+                p.remate = match v as i64 {
+                    1 => Remate::Redondo,
+                    2 => Remate::Cuadrado,
+                    _ => Remate::Plano,
+                }
+            }
+            b"LJ" => {
+                p.union = match v as i64 {
+                    1 => Union::Redonda,
+                    2 => Union::Bisel,
+                    _ => Union::Inglete,
+                }
+            }
+            _ => p.limite_inglete = v.max(1.0),
+        });
+    }
+
+    pub fn guiones(&mut self, g: Vec<f64>, fase: f64) {
+        self.pluma(|p| (p.guiones, p.fase) = (g, fase));
+    }
+
+    /// El último operando, si es un nombre.
+    pub fn nombre(&self) -> Option<Vec<u8>> {
+        self.ops.objs.last().and_then(Objeto::como_nombre).map(|n| n.bytes().to_vec())
+    }
+
+    /// Si un objeto con `/OC` está en una capa apagada.
+    pub fn oculto(&self, d: &Dic) -> bool {
+        d.get(b"OC").is_some_and(|o| self.ocultos.oculta(self.doc, o))
+    }
+
+    fn marcar(&mut self) {
+        let oculta = match &self.ops.objs[..] {
+            [Objeto::Nombre(t), o] if t.es(b"OC") => match o {
+                Objeto::Nombre(n) => {
+                    self.recurso(b"Properties", n.bytes()).is_some_and(|o| self.ocultos.oculta(self.doc, &o))
+                }
+                o => self.ocultos.oculta(self.doc, o),
+            },
+            _ => false,
+        };
+        self.marcas.push(oculta);
+    }
+
+    fn ejecutar(&mut self, mut op: &[u8]) -> Resultado<()> {
+        if !self.marcas.is_empty() && self.marcas.contains(&true) {
+            // En una capa apagada nada se pinta, pero el estado sigue su curso.
+            match op {
+                b"S" | b"s" | b"f" | b"F" | b"f*" | b"B" | b"B*" | b"b" | b"b*" => op = b"n",
+                b"Do" | b"sh" => return Ok(()),
+                _ => {}
+            }
+        }
         match op {
             // Construcción de paths
             b"m" => {
@@ -412,47 +524,24 @@ impl<'a> Interprete<'a> {
                     self.estado.ctm = self.estado.ctm.tras(&Matriz::new(a, b, c, d, e, f));
                 }
             }
-            b"w" => {
-                if let Some(w) = self.num() {
-                    self.pluma(|p| p.grosor = w);
-                }
-            }
-            b"J" => {
+            b"w" | b"J" | b"j" | b"M" => {
                 if let Some(v) = self.num() {
-                    self.pluma(|p| {
-                        p.remate = match v as i64 {
-                            1 => Remate::Redondo,
-                            2 => Remate::Cuadrado,
-                            _ => Remate::Plano,
-                        }
-                    });
-                }
-            }
-            b"j" => {
-                if let Some(v) = self.num() {
-                    self.pluma(|p| {
-                        p.union = match v as i64 {
-                            1 => Union::Redonda,
-                            2 => Union::Bisel,
-                            _ => Union::Inglete,
-                        }
-                    });
-                }
-            }
-            b"M" => {
-                if let Some(v) = self.num() {
-                    self.pluma(|p| p.limite_inglete = v.max(1.0));
+                    let k: &[u8] = match op {
+                        b"w" => b"LW",
+                        b"J" => b"LC",
+                        b"j" => b"LJ",
+                        _ => b"ML",
+                    };
+                    self.linea(k, v);
                 }
             }
             b"d" => {
                 if let (Some(Objeto::Array(a)), Some(f)) = (self.ops.objs.first(), self.num()) {
                     let g: Vec<f64> = a.iter().filter_map(Objeto::como_numero).filter(|v| v.is_finite()).collect();
-                    self.pluma(|p| (p.guiones, p.fase) = (g, f));
+                    self.guiones(g, f);
                 }
             }
-            b"gs" => {
-                self.avisos.insert("ExtGState (fase 5)");
-            }
+            b"gs" => self.estado_grafico()?,
             // Color
             b"g" => self.color(Espacio::Gris, false),
             b"G" => self.color(Espacio::Gris, true),
@@ -462,32 +551,22 @@ impl<'a> Interprete<'a> {
             b"K" => self.color(Espacio::Cmyk, true),
             b"cs" => self.espacio(false),
             b"CS" => self.espacio(true),
-            b"sc" | b"scn" => {
-                if matches!(self.ops.objs.last(), Some(Objeto::Nombre(_))) {
-                    self.avisos.insert("patrones (fase 6)");
-                } else {
-                    self.color(self.estado.espacio_relleno, false);
-                }
+            b"sc" | b"scn" => self.color_vigente(false),
+            b"SC" | b"SCN" => self.color_vigente(true),
+            b"Do" => self.xobject()?,
+            b"sh" => self.sombrear()?,
+            b"BMC" => self.marcas.push(false),
+            b"BDC" => self.marcar(),
+            b"EMC" => {
+                self.marcas.pop();
             }
-            b"SC" | b"SCN" => {
-                if matches!(self.ops.objs.last(), Some(Objeto::Nombre(_))) {
-                    self.avisos.insert("patrones (fase 6)");
-                } else {
-                    self.color(self.estado.espacio_trazo, true);
-                }
-            }
-            // Lo que aún no se dibuja
+            b"d1" => self.sin_color = true,
             b"BT" | b"ET" | b"Tc" | b"Tw" | b"Tz" | b"TL" | b"Tf" | b"Tr" | b"Ts" | b"Td" | b"TD" | b"Tm" | b"T*"
-            | b"Tj" | b"TJ" | b"'" | b"\"" | b"d0" | b"d1" => {
-                self.avisos.insert("texto (fase 7)");
+            | b"Tj" | b"TJ" | b"'" | b"\"" => {
+                let ver = !self.marcas.contains(&true);
+                self.texto(op, ver)?;
             }
-            b"Do" => {
-                self.avisos.insert("XObjects (fase 5)");
-            }
-            b"sh" => {
-                self.avisos.insert("sombreados (fase 4)");
-            }
-            _ => {} // BX/EX, contenido marcado y operadores desconocidos: se ignoran
+            _ => {} // BX/EX y operadores desconocidos: se ignoran
         }
         Ok(())
     }
@@ -514,10 +593,18 @@ impl<'a> Interprete<'a> {
                     b"false" => self.ops.poner(Objeto::Bool(false)),
                     b"null" => self.ops.poner(Objeto::Nulo),
                     b"BI" => {
-                        if saltar_imagen_en_linea(&mut p).is_err() {
-                            break;
+                        let Ok(Some((f, datos))) = self.leer_en_linea(&mut p) else { break };
+                        if !self.marcas.contains(&true) {
+                            match self.doc.filtrar(Box::new(Propio::new(datos)), &f.dic) {
+                                Ok(mut o) => {
+                                    let v = leer_todo(&mut o, TOPE_EN_LINEA).unwrap_or_default();
+                                    self.imagen(&f, None, Some(v))?;
+                                }
+                                Err(_) => {
+                                    self.avisos.insert("imagen en línea que no se puede leer");
+                                }
+                            }
                         }
-                        self.avisos.insert("imágenes en línea (fase 5)");
                         self.ops.limpiar();
                     }
                     op => {
@@ -540,6 +627,59 @@ impl<'a> Interprete<'a> {
         }
         self.ops.limpiar();
         Ok(p.lexer.lector.soltar_origen())
+    }
+
+    /// Una imagen en línea: su diccionario y sus datos crudos.
+    fn leer_en_linea<O: Origen>(&mut self, p: &mut Parser<O>) -> Resultado<Option<(Flujo, Vec<u8>)>> {
+        let mut dic = Dic::default();
+        let mut clave: Option<Nombre> = None;
+        loop {
+            let t = p.token()?;
+            let o = match t {
+                Token::Fin => return Ok(None),
+                Token::Palabra(w) => match w.bytes() {
+                    b"ID" => break,
+                    b"true" => Objeto::Bool(true),
+                    b"false" => Objeto::Bool(false),
+                    _ => Objeto::Nulo,
+                },
+                t => p.objeto_desde(t)?,
+            };
+            match (clave.take(), o) {
+                (None, Objeto::Nombre(n)) => clave = Some(n),
+                (None, _) => {}
+                (Some(k), o) => dic.insertar(k, o),
+            }
+        }
+        // Sin filtros se sabe cuánto ocupa; si no, se busca `EI` entre blancos.
+        let sin_filtro = !dic.contiene(b"F") && !dic.contiene(b"Filter");
+        let mut exacto = 0;
+        if sin_filtro {
+            let cs = if imagen::es_mascara(self.doc, &dic) { None } else { dic.get(b"CS").or_else(|| dic.get(b"ColorSpace")) };
+            let e = cs.cloned().and_then(|o| self.espacio_de(&o));
+            exacto = imagen::Imagen::new(self.doc, &dic, e).map_or(0, |i| i.por_fila() * i.alto).min(TOPE_EN_LINEA);
+        }
+        let lx = &mut p.lexer.lector;
+        lx.siguiente()?;
+        let mut v = Vec::new();
+        while v.len() < exacto {
+            let Some(c) = lx.siguiente()? else { return Ok(None) };
+            v.push(c);
+        }
+        loop {
+            let Some(c) = lx.siguiente()? else { return Ok(None) };
+            let previo = v.last().copied().unwrap_or(b' ');
+            if c == b'E' && (es_blanco(previo) || v.len() == exacto) && lx.mirar()? == Some(b'I') {
+                lx.avanzar();
+                if lx.mirar()?.is_none_or(es_blanco) {
+                    break;
+                }
+                v.extend(b"EI");
+                continue;
+            }
+            v.push(c);
+        }
+        Ok(Some((Flujo { dic, inicio: 0 }, v)))
     }
 
     /// Ruta rápida: ejecuta directamente de la ventana del lector los operadores cuyos operandos son
@@ -627,33 +767,6 @@ fn numero(v: &[u8]) -> Option<(f64, usize)> {
     Some((if neg { -x } else { x }, i))
 }
 
-/// Salta una imagen en línea: el diccionario hasta `ID` y los datos hasta `EI`.
-fn saltar_imagen_en_linea<O: Origen>(p: &mut Parser<O>) -> Resultado<()> {
-    loop {
-        match p.token()? {
-            Token::Fin => return Ok(()),
-            Token::Palabra(w) if w.es(b"ID") => break,
-            _ => {}
-        }
-    }
-    // Tras `ID` va un blanco y luego datos binarios: se busca `EI` entre blancos.
-    let lx = &mut p.lexer.lector;
-    lx.siguiente()?;
-    let mut previo = b' ';
-    loop {
-        let Some(c) = lx.siguiente()? else { return Ok(()) };
-        if c == b'E' && es_blanco(previo) && lx.mirar()? == Some(b'I') {
-            lx.avanzar();
-            match lx.mirar()? {
-                None => return Ok(()),
-                Some(d) if es_blanco(d) => return Ok(()),
-                _ => {}
-            }
-        }
-        previo = c;
-    }
-}
-
 /// Dibuja el contenido de una página en una capa de `ancho` × `alto`, con `base` como matriz de usuario
 /// a píxel. Devuelve también los avisos de lo que la página usa y aún no se dibuja.
 pub fn dibujar_pagina(
@@ -666,8 +779,9 @@ pub fn dibujar_pagina(
 ) -> Resultado<(Capa, Avisos)> {
     let dic = doc.dic_pagina(pagina)?;
     let flujos = flujos_de(doc, dic.como_dic().and_then(|d| d.get(b"Contents")))?;
-    let origen = Contenidos { doc, flujos, siguiente: 0, actual: None, roto: false };
+    let origen = Contenidos::new(doc, flujos);
     let mut it = Interprete::new(doc, reparto, base, ancho, alto);
+    it.recursos = pagina.recursos.clone();
     let origen = it.ejecutar_origen(origen)?;
     it.cerrar_pila(0)?;
     if origen.roto {

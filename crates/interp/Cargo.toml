@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 filtros.workspace = true
+funciones.workspace = true
 sintaxis.workspace = true
 raster.workspace = true
 

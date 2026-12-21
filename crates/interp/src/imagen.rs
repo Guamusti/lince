@@ -1,0 +1,350 @@
+//! Imágenes (ISO 32000-1, 8.9). Las grandes se reducen según se descomprimen, por área exacta, sin tener
+//! nunca la imagen entera en memoria; las pequeñas se decodifican una vez y se guardan.
+
+use std::sync::{Arc, Mutex};
+
+use filtros::Origen;
+use raster::Reparto;
+use sintaxis::{Dic, Documento, Error, Flujo, Objeto, Resultado};
+
+use crate::color::{Espacio, booleano, entero, numeros};
+use crate::textura::{Texeles, Textura};
+
+/// Lado de una imagen: el producto de dos cabe de sobra en u64.
+const TOPE_LADO: i64 = 1 << 24;
+/// Píxeles que se admiten sin reducir.
+const TOPE_ENTERA: usize = 64 << 20;
+/// Bytes que se descomprimen por adelantado mientras se reduce el bloque anterior.
+const BLOQUE: usize = 8 << 20;
+
+/// Qué parte del destino pisa cada columna (o fila) del origen, para una reducción por área.
+pub struct Eje {
+    /// Celdas del destino.
+    pub n: usize,
+    /// De la coordenada del origen (0..largo) a la del destino.
+    pub a: f64,
+    pub b: f64,
+}
+
+impl Eje {
+    /// (celda, peso en ella, peso en la siguiente) de la columna i.
+    fn de(&self, i: usize) -> (usize, f32, f32) {
+        let (x, y) = (self.a * i as f64 + self.b, self.a * (i + 1) as f64 + self.b);
+        let (x, y) = (x.min(y).clamp(0.0, self.n as f64), x.max(y).clamp(0.0, self.n as f64));
+        let c = (x.floor() as usize).min(self.n - 1);
+        let corte = (c + 1) as f64;
+        ((c), (y.min(corte) - x).max(0.0) as f32, (y - corte).max(0.0) as f32)
+    }
+
+    fn entero(n: usize, largo: usize) -> Eje {
+        Eje { n, a: n as f64 / largo as f64, b: 0.0 }
+    }
+}
+
+/// Cómo pasar una fila de muestras a RGB de 8 bits.
+enum Conversion {
+    /// Las muestras ya son RGB.
+    Directa,
+    /// Un componente de hasta 8 bits: una tabla.
+    Tabla(Vec<[u8; 3]>),
+    /// Alfa de una máscara: una tabla de un solo canal.
+    General(Vec<(f64, f64)>),
+}
+
+/// Una imagen lista para leer.
+pub struct Imagen {
+    pub ancho: usize,
+    pub alto: usize,
+    bits: u32,
+    nc: usize,
+    espacio: Arc<Espacio>,
+    conv: Conversion,
+    /// Máscara de color: los valores de cada componente que no se pintan.
+    clave: Option<Vec<(u32, u32)>>,
+}
+
+pub fn dimensiones(doc: &Documento, d: &Dic) -> Option<(usize, usize)> {
+    let lado = |k: &[u8], c: &[u8]| {
+        entero(doc, d, k).or_else(|| entero(doc, d, c)).filter(|v| (1..=TOPE_LADO).contains(v)).map(|v| v as usize)
+    };
+    Some((lado(b"Width", b"W")?, lado(b"Height", b"H")?))
+}
+
+/// Si es una máscara de 1 bit que se pinta con el color vigente.
+pub fn es_mascara(doc: &Documento, d: &Dic) -> bool {
+    booleano(doc, d, b"ImageMask") || booleano(doc, d, b"IM")
+}
+
+fn a8(v: f32) -> u8 {
+    (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+}
+
+impl Imagen {
+    pub fn new(doc: &Documento, d: &Dic, espacio: Option<Arc<Espacio>>) -> Option<Imagen> {
+        let (ancho, alto) = dimensiones(doc, d)?;
+        let mascara = es_mascara(doc, d);
+        let bits = if mascara {
+            1
+        } else {
+            entero(doc, d, b"BitsPerComponent").or_else(|| entero(doc, d, b"BPC")).unwrap_or(8) as u32
+        };
+        if !matches!(bits, 1 | 2 | 4 | 8 | 16) {
+            return None;
+        }
+        let espacio = espacio.unwrap_or(Arc::new(Espacio::Gris));
+        let nc = espacio.componentes();
+        if nc == 0 {
+            return None;
+        }
+        let defecto = espacio.decodifica(bits);
+        let dec = numeros(doc, d.get(b"Decode").or_else(|| d.get(b"D")));
+        let dec: Vec<(f64, f64)> =
+            if dec.len() >= 2 * nc { dec.as_chunks::<2>().0[..nc].iter().map(|p| (p[0], p[1])).collect() } else { defecto.clone() };
+        let conv = if bits == 8 && matches!(*espacio, Espacio::Rgb) && dec == defecto {
+            Conversion::Directa
+        } else if nc == 1 && bits <= 8 {
+            let max = ((1u32 << bits) - 1) as f64;
+            let (a, b) = dec[0];
+            Conversion::Tabla((0..1usize << bits).map(|i| espacio.rgb(&[a + i as f64 * (b - a) / max]).map(a8)).collect())
+        } else {
+            Conversion::General(dec)
+        };
+        let clave = d.get(b"Mask").and_then(|m| doc.resolver(m).ok()).and_then(|m| {
+            let v: Vec<u32> = m.as_array_numeros(doc)?;
+            (v.len() >= 2 * nc).then(|| v.as_chunks::<2>().0[..nc].iter().map(|p| (p[0], p[1])).collect())
+        });
+        Some(Imagen { ancho, alto, bits, nc, espacio, conv, clave })
+    }
+
+    pub fn por_fila(&self) -> usize {
+        (self.ancho * self.nc * self.bits as usize).div_ceil(8)
+    }
+
+    /// Convierte una fila a RGB y, si hay máscara de color, alfa.
+    fn convertir(&self, fila: &[u8], sal: &mut Vec<u8>, alfa: &mut Vec<u8>) {
+        sal.clear();
+        let bits = self.bits;
+        let muestra = |i: usize| -> u32 {
+            match bits {
+                8 => fila[i] as u32,
+                16 => u16::from_be_bytes([fila[2 * i], fila[2 * i + 1]]) as u32,
+                _ => {
+                    let b = i * bits as usize;
+                    (fila[b / 8] as u32 >> (8 - bits as usize - b % 8)) & ((1 << bits) - 1)
+                }
+            }
+        };
+        match &self.conv {
+            Conversion::Directa => sal.extend_from_slice(&fila[..self.ancho * 3]),
+            Conversion::Tabla(t) => sal.extend((0..self.ancho).flat_map(|i| t[muestra(i) as usize])),
+            Conversion::General(dec) => {
+                let max = ((1u64 << bits) - 1) as f64;
+                const LOTE: usize = 1024;
+                let mut c = vec![Vec::with_capacity(LOTE); self.nc];
+                let mut px = Vec::with_capacity(LOTE);
+                for ini in (0..self.ancho).step_by(LOTE) {
+                    let n = LOTE.min(self.ancho - ini);
+                    for (j, c) in c.iter_mut().enumerate() {
+                        let (a, b) = dec[j];
+                        c.clear();
+                        c.extend((ini..ini + n).map(|i| a + muestra(i * self.nc + j) as f64 * (b - a) / max));
+                    }
+                    px.clear();
+                    px.resize(n, [0.0; 4]);
+                    self.espacio.rgb_lote(&c, &mut px);
+                    sal.extend(px.iter().flat_map(|p| [a8(p[0]), a8(p[1]), a8(p[2])]));
+                }
+            }
+        }
+        if let Some(clave) = &self.clave {
+            alfa.clear();
+            alfa.extend((0..self.ancho).map(|i| {
+                let tapa = clave.iter().enumerate().all(|(j, &(a, b))| (a..=b).contains(&muestra(i * self.nc + j)));
+                if tapa { 0 } else { 255 }
+            }));
+        }
+    }
+
+    /// Lee la imagen reduciéndola a la rejilla `ex` × `ey`: color (sin premultiplicar) y alfa de cada celda.
+    pub fn reducir(&self, mut o: Box<dyn Origen + Send>, ex: &Eje, ey: &Eje, reparto: Reparto) -> Resultado<Textura> {
+        let por = self.por_fila();
+        let filas = (BLOQUE / por).clamp(1, self.alto);
+        let sin = || Error::new("sin memoria para la imagen");
+        let reservar = |n: usize| -> Resultado<Vec<u8>> {
+            let mut v = Vec::new();
+            v.try_reserve_exact(n).map_err(|_| sin())?;
+            v.resize(n, 0);
+            Ok(v)
+        };
+        let celdas = ex.n.checked_mul(ey.n).filter(|&n| n <= TOPE_ENTERA).ok_or_else(sin)?;
+        // Suma de color por alfa, de alfa y de pesos.
+        let suma: Mutex<Vec<[f32; 5]>> = Mutex::new(vec![[0.0; 5]; celdas]);
+        let cols: Vec<(usize, f32, f32)> = (0..self.ancho).map(|i| ex.de(i)).collect();
+        // Tramos de columnas que caen enteras en una celda: se suman en enteros.
+        let mut tramos: Vec<(usize, usize, usize)> = Vec::new(); // celda, desde, hasta
+        for (i, c) in cols.iter().enumerate() {
+            match tramos.last_mut() {
+                Some(t) if c.2 == 0.0 && t.0 == c.0 && t.2 == i && cols[t.1].1 == c.1 => t.2 = i + 1,
+                _ if c.2 == 0.0 => tramos.push((c.0, i, i + 1)),
+                _ => {}
+            }
+        }
+        let lee = |o: &mut Box<dyn Origen + Send>, b: &mut [u8]| -> usize {
+            let mut n = 0;
+            while n < b.len() {
+                match o.leer(&mut b[n..]) {
+                    Ok(0) | Err(_) => break,
+                    Ok(k) => n += k,
+                }
+            }
+            n
+        };
+        let mut actual = reservar(filas * por)?;
+        let mut otro = if self.alto > filas { reservar(filas * por)? } else { vec![] };
+        let mut hay = lee(&mut o, &mut actual);
+        let mut y0 = 0;
+        while y0 < self.alto && hay > 0 {
+            let n = hay.div_ceil(por).min(self.alto - y0);
+            // Lo que falte de una fila cortada queda a cero.
+            actual[hay..n * por].fill(0);
+            let sigue = y0 + n < self.alto && hay == actual.len();
+            let leido = Mutex::new((&mut o, &mut otro, 0usize));
+            const PARTE: usize = 4;
+            let partes = n.div_ceil(PARTE);
+            reparto(partes + sigue as usize, &|k| {
+                let k = if sigue {
+                    if k == 0 {
+                        if let Ok(mut l) = leido.lock() {
+                            let (o, b, hay) = &mut *l;
+                            *hay = lee(o, b);
+                        }
+                        return;
+                    }
+                    k - 1
+                } else {
+                    k
+                };
+                let r = k * PARTE..((k + 1) * PARTE).min(n);
+                self.sumar(&actual, r, y0, &cols, &tramos, ex, ey, &suma);
+            });
+            let l = leido.into_inner().map_or(0, |l| l.2);
+            if !sigue {
+                break;
+            }
+            hay = l;
+            std::mem::swap(&mut actual, &mut otro);
+            y0 += n;
+        }
+        let suma = suma.into_inner().map_err(|_| Error::new("error al reducir la imagen"))?;
+        let v = suma
+            .iter()
+            .map(|s| {
+                if s[3] <= 0.0 || s[4] <= 0.0 {
+                    return [0; 4];
+                }
+                let k = 1.0 / (s[3] * 255.0);
+                [a8(s[0] * k), a8(s[1] * k), a8(s[2] * k), a8(s[3] / s[4])]
+            })
+            .collect();
+        Ok(Textura::sola(ex.n, ey.n, Texeles::Bytes(v)))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sumar(
+        &self,
+        datos: &[u8],
+        filas: std::ops::Range<usize>,
+        y0: usize,
+        cols: &[(usize, f32, f32)],
+        tramos: &[(usize, usize, usize)],
+        ex: &Eje,
+        ey: &Eje,
+        suma: &Mutex<Vec<[f32; 5]>>,
+    ) {
+        let por = self.por_fila();
+        let (mut rgb, mut alfa) = (Vec::new(), Vec::new());
+        let mut fila = vec![[0.0f32; 5]; ex.n];
+        // Lo sumado hasta ahora para una fila del destino y para la siguiente.
+        let mut pend: Vec<(usize, Vec<[f32; 5]>)> = Vec::new();
+        for y in filas {
+            let datos = &datos[y * por..][..por];
+            let rgb: &[u8] = if matches!(self.conv, Conversion::Directa) && self.clave.is_none() {
+                datos
+            } else {
+                self.convertir(datos, &mut rgb, &mut alfa);
+                &rgb
+            };
+            fila.fill([0.0; 5]);
+            if self.clave.is_none() {
+                for &(c, a, b) in tramos {
+                    let mut s = [0u32; 3];
+                    for p in rgb[3 * a..3 * b].as_chunks::<3>().0 {
+                        s[0] += p[0] as u32;
+                        s[1] += p[1] as u32;
+                        s[2] += p[2] as u32;
+                    }
+                    let w = cols[a].1;
+                    let f = &mut fila[c];
+                    let n = (b - a) as f32;
+                    for (f, v) in f.iter_mut().zip([s[0] as f32, s[1] as f32, s[2] as f32, n, n]) {
+                        *f += v * w;
+                    }
+                }
+            }
+            for (i, &(c, w, z)) in cols.iter().enumerate() {
+                if self.clave.is_none() && z == 0.0 {
+                    continue; // ya va en los tramos
+                }
+                let a = if self.clave.is_some() { alfa[i] as f32 / 255.0 } else { 1.0 };
+                let p = &rgb[3 * i..3 * i + 3];
+                let v = [p[0] as f32 * a, p[1] as f32 * a, p[2] as f32 * a, a, 1.0];
+                for (c, w) in [(c, w), (c + 1, z)] {
+                    if w > 0.0 && c < ex.n {
+                        fila[c].iter_mut().zip(v).for_each(|(f, v)| *f += v * w);
+                    }
+                }
+            }
+            let (f, w, z) = ey.de(y0 + y);
+            for (f, w) in [(f, w), (f + 1, z)] {
+                if w <= 0.0 || f >= ey.n {
+                    continue;
+                }
+                let k = pend.iter().position(|p| p.0 == f).unwrap_or_else(|| {
+                    pend.push((f, vec![[0.0; 5]; ex.n]));
+                    pend.len() - 1
+                });
+                for (s, v) in pend[k].1.iter_mut().zip(&fila) {
+                    s.iter_mut().zip(v).for_each(|(s, v)| *s += v * w);
+                }
+            }
+        }
+        if let Ok(mut s) = suma.lock() {
+            for (f, v) in pend {
+                for (s, v) in s[f * ex.n..].iter_mut().zip(v) {
+                    s.iter_mut().zip(v).for_each(|(s, v)| *s += v);
+                }
+            }
+        }
+    }
+
+    /// Entera, o reducida un número entero de veces por lado.
+    pub fn cargar(&self, o: Box<dyn Origen + Send>, entre: (usize, usize), reparto: Reparto) -> Resultado<Textura> {
+        let (w, h) = (self.ancho.div_ceil(entre.0), self.alto.div_ceil(entre.1));
+        self.reducir(o, &Eje::entero(w, self.ancho), &Eje::entero(h, self.alto), reparto)
+    }
+}
+
+/// Abre los datos de una imagen.
+pub fn abrir(doc: &Documento, f: &Flujo) -> Resultado<Box<dyn Origen + Send>> {
+    doc.abrir_flujo(f)
+}
+
+trait ComoNumeros {
+    fn as_array_numeros(&self, doc: &Documento) -> Option<Vec<u32>>;
+}
+
+impl ComoNumeros for Objeto {
+    fn as_array_numeros(&self, doc: &Documento) -> Option<Vec<u32>> {
+        Some(self.como_array()?.iter().filter_map(|o| doc.numero(o)).map(|v| v.max(0.0) as u32).collect())
+    }
+}

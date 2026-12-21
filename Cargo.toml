@@ -19,6 +19,7 @@ license = "MIT"
 [workspace.dependencies]
 sintaxis = { path = "crates/sintaxis" }
 filtros = { path = "crates/filtros" }
+funciones = { path = "crates/funciones" }
 raster = { path = "crates/raster" }
 interp = { path = "crates/interp" }
 lince = { path = "crates/lince" }

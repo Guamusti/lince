@@ -21,7 +21,7 @@ pub enum Union {
 }
 
 /// Cómo se traza, en unidades de usuario.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Pluma {
     pub grosor: f64,
     pub remate: Remate,

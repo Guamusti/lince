@@ -1,0 +1,342 @@
+//! Espacios de color (ISO 32000-1, 8.6) y carga de funciones (7.10).
+
+use std::sync::Arc;
+
+use funciones::{Clase, Funcion, Muestras, Programa, TOPE_DIM};
+use raster::Px;
+use sintaxis::{Dic, Documento, Objeto};
+
+/// Bytes de datos de una función o de una paleta.
+const TOPE_DATOS: usize = 256 << 20;
+/// Funciones o espacios unos dentro de otros.
+const TOPE_NIVEL: usize = 8;
+
+/// Los números de un array, o vacío.
+pub fn numeros(doc: &Documento, o: Option<&Objeto>) -> Vec<f64> {
+    let Some(v) = o.and_then(|o| doc.resolver(o).ok()) else { return vec![] };
+    v.como_array().map_or(vec![], |a| a.iter().filter_map(|x| doc.numero(x)).collect())
+}
+
+fn parejas(v: &[f64]) -> Vec<(f64, f64)> {
+    v.as_chunks::<2>().0.iter().map(|p| (p[0], p[1])).collect()
+}
+
+pub fn entero(doc: &Documento, d: &Dic, k: &[u8]) -> Option<i64> {
+    d.get(k).and_then(|o| doc.resolver(o).ok()).and_then(|v| v.como_entero())
+}
+
+pub fn booleano(doc: &Documento, d: &Dic, k: &[u8]) -> bool {
+    d.get(k).and_then(|o| doc.resolver(o).ok()).is_some_and(|v| matches!(*v, Objeto::Bool(true)))
+}
+
+/// Carga una función, o un array de ellas con las mismas entradas.
+pub fn cargar_funcion(doc: &Documento, o: &Objeto, nivel: usize) -> Option<Funcion> {
+    if nivel > TOPE_NIVEL {
+        return None;
+    }
+    let v = doc.resolver(o).ok()?;
+    if let Some(a) = v.como_array() {
+        if a.len() > TOPE_DIM {
+            return None;
+        }
+        let mut fs: Vec<Funcion> = a.iter().map(|x| cargar_funcion(doc, x, nivel + 1)).collect::<Option<_>>()?;
+        if fs.len() == 1 {
+            return fs.pop();
+        }
+        let dominio = fs.first()?.dominio.clone();
+        return Some(Funcion { dominio, rango: vec![], clase: Clase::Varias(fs) });
+    }
+    if v.es_nombre(b"Identity") {
+        return Some(Funcion { dominio: vec![(0.0, 1.0)], rango: vec![], clase: Clase::Identidad });
+    }
+    let d = v.como_dic()?;
+    let dominio = parejas(&numeros(doc, d.get(b"Domain")));
+    let rango = parejas(&numeros(doc, d.get(b"Range")));
+    if dominio.is_empty() || dominio.len() > TOPE_DIM || rango.len() > TOPE_DIM {
+        return None;
+    }
+    let datos = || match &*v {
+        Objeto::Flujo(f) => doc.decodificar_entero(f, TOPE_DATOS).ok(),
+        _ => None,
+    };
+    let clase = match entero(doc, d, b"FunctionType")? {
+        0 => {
+            let tam: Vec<usize> = numeros(doc, d.get(b"Size")).iter().map(|&v| v.max(0.0) as usize).collect();
+            if tam.len() != dominio.len() || rango.is_empty() {
+                return None;
+            }
+            let mut cod = parejas(&numeros(doc, d.get(b"Encode")));
+            if cod.len() < tam.len() {
+                cod = tam.iter().map(|&t| (0.0, t as f64 - 1.0)).collect();
+            }
+            let mut dec = parejas(&numeros(doc, d.get(b"Decode")));
+            if dec.len() < rango.len() {
+                dec = rango.clone();
+            }
+            dec.truncate(rango.len());
+            let bits = entero(doc, d, b"BitsPerSample")? as usize;
+            Clase::Muestras(Muestras::new(tam, bits, cod, &dec, &datos()?)?)
+        }
+        2 => {
+            let o = |v: Vec<f64>, def| if v.is_empty() { vec![def] } else { v };
+            let c0 = o(numeros(doc, d.get(b"C0")), 0.0);
+            let mut c1 = o(numeros(doc, d.get(b"C1")), 1.0);
+            c1.resize(c0.len(), 1.0);
+            if c0.len() > TOPE_DIM {
+                return None;
+            }
+            Clase::Exponencial { c0, c1, n: d.get(b"N").and_then(|n| doc.numero(n)).unwrap_or(1.0) }
+        }
+        3 => {
+            let fs = doc.resolver(d.get(b"Functions")?).ok()?;
+            let funciones: Vec<Funcion> =
+                fs.como_array()?.iter().map(|x| cargar_funcion(doc, x, nivel + 1)).collect::<Option<_>>()?;
+            let limites = numeros(doc, d.get(b"Bounds"));
+            let salidas = funciones.first()?.salidas();
+            if limites.len() + 1 < funciones.len() || funciones.iter().any(|f| f.salidas() != salidas) {
+                return None;
+            }
+            Clase::Tramos { funciones, limites, codifica: parejas(&numeros(doc, d.get(b"Encode"))) }
+        }
+        4 => {
+            if rango.is_empty() {
+                return None;
+            }
+            Clase::PostScript(Programa::new(&datos()?, &dominio, rango.len())?)
+        }
+        _ => return None,
+    };
+    Some(Funcion { dominio, rango, clase })
+}
+
+pub enum Espacio {
+    Gris,
+    Rgb,
+    Cmyk,
+    Lab {
+        blanco: [f64; 3],
+        rango: [f64; 4],
+    },
+    /// Paleta ya convertida a RGB.
+    Indexado(Vec<[f32; 3]>),
+    /// Separation y DeviceN: unas tintas que una función traduce a otro espacio.
+    Tintas {
+        n: usize,
+        alterno: Arc<Espacio>,
+        f: Arc<Funcion>,
+        /// Todas las tintas son `/None`: no se ve.
+        nada: bool,
+    },
+    /// Con el espacio de los mosaicos sin color, si lo hay.
+    Patron(Option<Arc<Espacio>>),
+}
+
+/// Conversión de CMYK sin perfil (10.3.5).
+fn de_cmyk(c: f32, m: f32, y: f32, k: f32) -> [f32; 3] {
+    [(1.0 - c) * (1.0 - k), (1.0 - m) * (1.0 - k), (1.0 - y) * (1.0 - k)]
+}
+
+fn de_lab(c: [f64; 3], blanco: &[f64; 3], r: &[f64; 4]) -> [f32; 3] {
+    let m = (c[0].clamp(0.0, 100.0) + 16.0) / 116.0;
+    let l = m + c[1].clamp(r[0], r[1].max(r[0])) / 500.0;
+    let n = m - c[2].clamp(r[2], r[3].max(r[2])) / 200.0;
+    let g = |x: f64| if x >= 6.0 / 29.0 { x * x * x } else { 108.0 / 841.0 * (x - 4.0 / 29.0) };
+    // Se adapta al blanco de sRGB (D65) escalando XYZ.
+    let (x, y, z) = (g(l) * 0.950_47, g(m), g(n) * 1.088_83);
+    let _ = blanco;
+    let s = |v: f64| {
+        let v = v.clamp(0.0, 1.0);
+        (if v <= 0.003_130_8 { 12.92 * v } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 }) as f32
+    };
+    [
+        s(3.240_454_2 * x - 1.537_138_5 * y - 0.498_531_4 * z),
+        s(-0.969_266 * x + 1.876_010_8 * y + 0.041_556 * z),
+        s(0.055_643_4 * x - 0.204_025_9 * y + 1.057_225_2 * z),
+    ]
+}
+
+impl Espacio {
+    /// Lee un espacio: un nombre de dispositivo o un array. Los nombres de recursos los resuelve quien llama.
+    pub fn cargar(doc: &Documento, o: &Objeto, nivel: usize) -> Option<Espacio> {
+        if nivel > TOPE_NIVEL {
+            return None;
+        }
+        let v = doc.resolver(o).ok()?;
+        if let Some(n) = v.como_nombre() {
+            return Espacio::de_nombre(n.bytes());
+        }
+        let a = v.como_array()?;
+        let tipo = doc.resolver(a.first()?).ok()?;
+        let tipo = tipo.como_nombre()?.bytes();
+        let dic = |i: usize| a.get(i).and_then(|o| doc.dic(o).ok().flatten());
+        Some(match tipo {
+            b"ICCBased" => {
+                let v = dic(1)?;
+                let d = v.como_dic()?;
+                let alt = d.get(b"Alternate").and_then(|o| Espacio::cargar(doc, o, nivel + 1));
+                match (entero(doc, d, b"N"), alt) {
+                    (_, Some(e @ Espacio::Lab { .. })) => e,
+                    (Some(1), _) => Espacio::Gris,
+                    (Some(3), _) => Espacio::Rgb,
+                    (Some(4), _) => Espacio::Cmyk,
+                    (_, Some(e)) => e,
+                    _ => return None,
+                }
+            }
+            b"CalGray" => Espacio::Gris,
+            b"CalRGB" => Espacio::Rgb,
+            b"Lab" => {
+                let v = dic(1)?;
+                let d = v.como_dic()?;
+                Espacio::Lab {
+                    blanco: numeros(doc, d.get(b"WhitePoint")).try_into().unwrap_or([0.9505, 1.0, 1.089]),
+                    rango: numeros(doc, d.get(b"Range")).try_into().unwrap_or([-100.0, 100.0, -100.0, 100.0]),
+                }
+            }
+            b"Indexed" | b"I" => {
+                let base = Espacio::cargar(doc, a.get(1)?, nivel + 1)?;
+                let tope = doc.numero(a.get(2)?)?.clamp(0.0, 255.0) as usize;
+                let t = doc.resolver(a.get(3)?).ok()?;
+                let bytes = match &*t {
+                    Objeto::Cadena(s) => s.clone(),
+                    Objeto::Flujo(f) => doc.decodificar_entero(f, 1 << 20).ok()?,
+                    _ => return None,
+                };
+                let k = base.componentes();
+                let dec = base.decodifica(8);
+                let paleta = (0..=tope)
+                    .map(|i| {
+                        let c: Vec<f64> = (0..k)
+                            .map(|j| {
+                                let b = bytes.get(i * k + j).copied().unwrap_or(0) as f64 / 255.0;
+                                dec[j].0 + b * (dec[j].1 - dec[j].0)
+                            })
+                            .collect();
+                        base.rgb(&c)
+                    })
+                    .collect();
+                Espacio::Indexado(paleta)
+            }
+            b"Separation" | b"DeviceN" => {
+                let nombres = doc.resolver(a.get(1)?).ok()?;
+                let (n, nada) = match &*nombres {
+                    Objeto::Array(v) => (v.len(), v.iter().all(|o| o.es_nombre(b"None"))),
+                    o => (1, o.es_nombre(b"None")),
+                };
+                let f = cargar_funcion(doc, a.get(3)?, 0)?;
+                let alterno = Arc::new(Espacio::cargar(doc, a.get(2)?, nivel + 1)?);
+                if n == 0 || n > TOPE_DIM || f.dominio.len() < n || f.salidas() < alterno.componentes() {
+                    return None;
+                }
+                Espacio::Tintas { n, alterno, f: Arc::new(f), nada }
+            }
+            b"Pattern" => {
+                Espacio::Patron(a.get(1).and_then(|o| Espacio::cargar(doc, o, nivel + 1)).map(Arc::new))
+            }
+            otro => return Espacio::de_nombre(otro),
+        })
+    }
+
+    pub fn de_nombre(n: &[u8]) -> Option<Espacio> {
+        Some(match n {
+            b"DeviceGray" | b"G" | b"CalGray" => Espacio::Gris,
+            b"DeviceRGB" | b"RGB" | b"CalRGB" => Espacio::Rgb,
+            b"DeviceCMYK" | b"CMYK" | b"CalCMYK" => Espacio::Cmyk,
+            b"Pattern" => Espacio::Patron(None),
+            _ => return None,
+        })
+    }
+
+    /// Si es una tinta `/None`: lo que se pinta con ella no se ve.
+    pub fn es_nada(&self) -> bool {
+        matches!(self, Espacio::Tintas { nada: true, .. })
+    }
+
+    pub fn componentes(&self) -> usize {
+        match self {
+            Espacio::Gris | Espacio::Indexado(_) => 1,
+            Espacio::Rgb | Espacio::Lab { .. } => 3,
+            Espacio::Cmyk => 4,
+            Espacio::Tintas { n, .. } => *n,
+            Espacio::Patron(b) => b.as_ref().map_or(0, |b| b.componentes()),
+        }
+    }
+
+    pub fn inicial(&self) -> [f32; 3] {
+        match self {
+            Espacio::Tintas { n, .. } => self.rgb(&vec![1.0; *n]),
+            Espacio::Cmyk => [0.0; 3],
+            Espacio::Lab { rango, .. } => self.rgb(&[0.0, rango[0].max(0.0), rango[2].max(0.0)]),
+            _ => self.rgb(&[0.0; 3]),
+        }
+    }
+
+    /// `/Decode` por defecto de una imagen de `bits` bits.
+    pub fn decodifica(&self, bits: u32) -> Vec<(f64, f64)> {
+        match self {
+            Espacio::Indexado(_) => vec![(0.0, ((1u64 << bits) - 1) as f64)],
+            Espacio::Lab { rango: r, .. } => vec![(0.0, 100.0), (r[0], r[1]), (r[2], r[3])],
+            _ => vec![(0.0, 1.0); self.componentes()],
+        }
+    }
+
+    pub fn rgb(&self, c: &[f64]) -> [f32; 3] {
+        let v = |i: usize| c.get(i).copied().unwrap_or(0.0).clamp(0.0, 1.0) as f32;
+        match self {
+            Espacio::Gris => [v(0); 3],
+            Espacio::Rgb => [v(0), v(1), v(2)],
+            Espacio::Cmyk => de_cmyk(v(0), v(1), v(2), v(3)),
+            Espacio::Lab { blanco, rango } => {
+                let v = |i: usize| c.get(i).copied().unwrap_or(0.0);
+                de_lab([v(0), v(1), v(2)], blanco, rango)
+            }
+            Espacio::Indexado(p) => {
+                let i = c.first().map_or(0.0, |v| v.max(0.0)) as usize;
+                p.get(i.min(p.len().saturating_sub(1))).copied().unwrap_or([0.0; 3])
+            }
+            Espacio::Tintas { n, alterno, f, .. } => {
+                let mut c = c.to_vec();
+                c.resize(*n, 0.0);
+                alterno.rgb(&f.en(&c))
+            }
+            Espacio::Patron(b) => b.as_ref().map_or([0.0; 3], |b| b.rgb(c)),
+        }
+    }
+
+    /// Convierte `sal.len()` colores, dados por componentes.
+    pub fn rgb_lote(&self, c: &[Vec<f64>], sal: &mut [Px]) {
+        let u = |v: f64| v.clamp(0.0, 1.0) as f32;
+        match (self, c) {
+            (Espacio::Gris, [g, ..]) => {
+                for (s, &g) in sal.iter_mut().zip(g) {
+                    *s = [u(g), u(g), u(g), 1.0];
+                }
+            }
+            (Espacio::Rgb, [r, g, b, ..]) => {
+                for (((s, &r), &g), &b) in sal.iter_mut().zip(r).zip(g).zip(b) {
+                    *s = [u(r), u(g), u(b), 1.0];
+                }
+            }
+            (Espacio::Tintas { n, alterno, f, .. }, _) if c.len() >= *n => {
+                let mut t = Vec::new();
+                f.evaluar(sal.len(), &c[..*n], &mut t);
+                alterno.rgb_lote(&t, sal);
+            }
+            _ => {
+                let mut v = vec![0.0; c.len()];
+                for (i, s) in sal.iter_mut().enumerate() {
+                    for (v, c) in v.iter_mut().zip(c) {
+                        *v = c[i];
+                    }
+                    let [r, g, b] = self.rgb(&v);
+                    *s = [r, g, b, 1.0];
+                }
+            }
+        }
+    }
+
+    /// Si promediar componentes y convertir es lo mismo que convertir y promediar.
+    pub fn es_lineal(&self) -> bool {
+        matches!(self, Espacio::Gris | Espacio::Rgb)
+    }
+}

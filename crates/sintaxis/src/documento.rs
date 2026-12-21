@@ -446,9 +446,33 @@ impl Documento {
         Ok(Tramo::new(self.fuente.clone(), f.inicio, fin))
     }
 
+    /// Componentes de color de un stream cuyo último filtro es DCT.
+    pub fn componentes_jpeg(&self, f: &Flujo) -> Option<usize> {
+        let filtro = self.resolver(f.dic.get(b"Filter")?).ok()?;
+        let ultimo = match &*filtro {
+            Objeto::Array(a) => self.resolver(a.last()?).ok()?.compartido(),
+            o => Arc::new(o.clone()),
+        };
+        (ultimo.es_nombre(b"DCTDecode") || ultimo.es_nombre(b"DCT")).then_some(())?;
+        let mut o = self.flujo_crudo(f).ok()?;
+        let mut b = vec![0u8; 1 << 16];
+        let mut n = 0;
+        while let Ok(k) = o.leer(&mut b[n..]) {
+            n += k;
+            if k == 0 {
+                break;
+            }
+        }
+        filtros::componentes_jpeg(&b[..n])
+    }
+
     /// Un stream decodificado, en streaming.
     pub fn abrir_flujo(&self, f: &Flujo) -> Resultado<Box<dyn Origen + Send>> {
-        let crudo: Box<dyn Origen + Send> = Box::new(self.flujo_crudo(f)?);
+        self.filtrar(Box::new(self.flujo_crudo(f)?), &f.dic)
+    }
+
+    /// Aplica los filtros de un diccionario (con sus nombres o abreviados, como en las imágenes en línea).
+    pub fn filtrar(&self, crudo: Box<dyn Origen + Send>, dic: &Dic) -> Resultado<Box<dyn Origen + Send>> {
         let resolver_todo = |o: Option<&Objeto>| -> Resultado<Option<Objeto>> {
             let Some(o) = o else { return Ok(None) };
             let v = self.resolver(o)?;
@@ -457,8 +481,8 @@ impl Documento {
                 otro => otro.clone(),
             }))
         };
-        let filtro = resolver_todo(f.dic.get(b"Filter"))?;
-        let parms = resolver_todo(f.dic.get(b"DecodeParms"))?;
+        let filtro = resolver_todo(dic.get(b"Filter").or_else(|| dic.get(b"F")))?;
+        let parms = resolver_todo(dic.get(b"DecodeParms").or_else(|| dic.get(b"DP")))?;
         aplicar_filtros(crudo, filtro.as_ref(), parms.as_ref())
     }
 
