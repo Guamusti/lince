@@ -1,0 +1,15 @@
+[package]
+name = "sintaxis"
+description = "Sintaxis de PDF: lexer, objetos, xref y árbol de páginas (ISO 32000-1, 7)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+filtros.workspace = true
+
+[dev-dependencies]
+miniz_oxide.workspace = true
+
+[lints]
+workspace = true
