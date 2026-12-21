@@ -31,6 +31,9 @@ struct Huffman {
     valores: Vec<u8>,
 }
 
+/// Componentes de un barrido y sus parámetros (Ss, Se, Ah, Al).
+type Barrido = (Vec<usize>, [usize; 4]);
+
 impl Huffman {
     fn new(cuentas: &[u8; 16], valores: Vec<u8>) -> Huffman {
         let mut h =
@@ -212,7 +215,7 @@ impl Jpeg {
     }
 
     /// Lee segmentos hasta el siguiente barrido, y da sus componentes y parámetros.
-    fn hasta_barrido(&mut self) -> Result<Option<(Vec<usize>, [usize; 4])>, ErrorFiltro> {
+    fn hasta_barrido(&mut self) -> Result<Option<Barrido>, ErrorFiltro> {
         while let Some(m) = self.marcador() {
             if matches!(m, 0xd8 | 0x01 | 0xd0..=0xd7) {
                 continue;

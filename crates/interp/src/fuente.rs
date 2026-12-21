@@ -150,7 +150,7 @@ fn rangos<const K: usize>(doc: &Documento, o: Option<&Objeto>) -> Vec<(u32, u32,
         let Some(c) = cid(&a[i]) else { break };
         let Ok(s) = doc.resolver(&a[i + 1]) else { break };
         if s.como_array().is_some() {
-            for (k, w) in numeros(doc, Some(&a[i + 1])).chunks_exact(K).enumerate() {
+            for (k, w) in numeros(doc, Some(&a[i + 1])).as_chunks::<K>().0.iter().enumerate() {
                 let c = c.saturating_add(k as u32);
                 sal.push((c, c, std::array::from_fn(|j| w[j])));
             }

@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use filtros::{EnMemoria, Origen, inflar, leer_todo};
 
+use crate::cifrado::Cifrado;
 use crate::flujos::{aplicar_filtros, fin_con_largo};
 use crate::ejecutor::{Ejecutor, Secuencial};
 use crate::paginas::{self, Arbol, Busqueda, Ficha, Pagina, Resumido};
@@ -42,6 +43,9 @@ struct ObjStm {
 pub struct Documento {
     fuente: Arc<dyn Fuente>,
     xref: Xref,
+    /// La xref sacada del propio fichero, si la de la tabla resulta mentir.
+    reparada: OnceLock<Option<Xref>>,
+    cifrado: Option<Cifrado>,
     cache: Mutex<HashMap<u32, Arc<Objeto>>>,
     objstms: Mutex<HashMap<u32, Arc<ObjStm>>>,
     paginas: OnceLock<Result<Vec<Pagina>, crate::Error>>,
@@ -52,6 +56,9 @@ pub struct Documento {
     ejecutor: Arc<dyn Ejecutor>,
     pub topes: Topes,
 }
+
+/// Ficheros más grandes que esto no se recorren enteros para reparar su xref.
+const TOPE_REPARAR: u64 = 1 << 30;
 
 /// En el escaneo, bytes que se leen tras el último objeto de un tramo.
 const MARGEN_TRAMO: u64 = 64 << 10;
@@ -111,11 +118,13 @@ fn trozo_de(s: &ObjStm, idx: u32, num: u32) -> Resultado<&[u8]> {
 /// origen (con un origen recortado, el objeto podría estar incompleto).
 fn objeto_suelto<O: Origen>(lector: Lector<O>, num: u32) -> Resultado<(Objeto, bool)> {
     let mut p = Parser::new(Lexer::new(lector), true);
+    let mut quien = Ref { num, generacion: 0 };
     match (p.token()?, p.token()?, p.token()?) {
-        (Token::Entero(n), Token::Entero(_), Token::Palabra(w)) if w.es(b"obj") => {
+        (Token::Entero(n), Token::Entero(g), Token::Palabra(w)) if w.es(b"obj") => {
             if n != num as i64 {
                 return Err(error!("la xref del objeto {num} apunta al objeto {n}"));
             }
+            quien.generacion = g as u16;
         }
         _ => return Err(error!("no hay «{num} 0 obj» donde dice la xref")),
     }
@@ -124,7 +133,7 @@ fn objeto_suelto<O: Origen>(lector: Lector<O>, num: u32) -> Resultado<(Objeto, b
         let t = p.token()?;
         if matches!(&t, Token::Palabra(w) if w.es(b"stream")) && !p.hay_vista() {
             let inicio = saltar_eol(&mut p.lexer.lector)?;
-            Objeto::Flujo(Flujo { dic: d, inicio })
+            Objeto::Flujo(Flujo { dic: d, inicio, objeto: Some(quien) })
         } else {
             Objeto::Dic(d)
         }
@@ -157,15 +166,85 @@ pub(crate) enum Cache {
 
 impl Documento {
     pub fn abrir(fuente: Arc<dyn Fuente>) -> Resultado<Self> {
-        let mut cab = [0u8; 1024];
-        let n = leer_exacto(fuente.as_ref(), 0, &mut cab)?;
-        if crate::xref::buscar_ultimo(&cab[..n], b"%PDF-").is_none() {
-            return Err(error!("no es un PDF: falta la cabecera %PDF-"));
+        Self::abrir_con_clave(fuente, b"")
+    }
+
+    /// Abre un documento con contraseña (la de usuario o la de propietario).
+    pub fn abrir_con_clave(fuente: Arc<dyn Fuente>, clave: &[u8]) -> Resultado<Self> {
+        let sano = match Xref::leer(&fuente) {
+            Ok(x) => {
+                let doc = Self::con_xref(fuente.clone(), x, clave)?;
+                if doc.tiene_paginas() {
+                    return Ok(doc);
+                }
+                Ok(doc)
+            }
+            Err(e) => Err(e),
+        };
+        // La tabla no lleva a ninguna página: se buscan los objetos por el fichero.
+        if fuente.longitud() <= TOPE_REPARAR
+            && let Some(x) = Self::reconstruir(&fuente, clave)
+            && let Ok(doc) = Self::con_xref(fuente, x, clave)
+            && doc.tiene_paginas()
+        {
+            return Ok(doc);
         }
-        let xref = Xref::leer(&fuente)?;
-        Ok(Self {
+        sano
+    }
+
+    /// Si se llega a la raíz del árbol de páginas.
+    fn tiene_paginas(&self) -> bool {
+        let raiz = || {
+            let c = self.catalogo().ok()?;
+            let p = self.resolver(c.como_dic()?.get(b"Pages")?).ok()?;
+            let k = self.resolver(p.como_dic()?.get(b"Kids")?).ok()?;
+            let primero = self.resolver(k.como_array()?.first()?).ok()?;
+            primero.como_dic().map(|_| ())
+        };
+        raiz().is_some()
+    }
+
+    fn reconstruir(fuente: &Arc<dyn Fuente>, clave: &[u8]) -> Option<Xref> {
+        let mut h = crate::reparar::recorrer(fuente).ok()?;
+        if h.objstms.is_empty() {
+            return Some(h.xref);
+        }
+        // Con lo encontrado ya se pueden abrir los object streams.
+        let doc = Self::con_xref(fuente.clone(), h.xref, clave).ok()?;
+        let mut dentro = Vec::new();
+        for &stm in &h.objstms {
+            if let Ok(s) = doc.decodificar_objstm(stm) {
+                dentro.extend(s.objetos.iter().enumerate().map(|(i, o)| (o.0, Entrada::Comprimido { stm, idx: i as u32 })));
+            }
+        }
+        h.xref = doc.xref;
+        for (num, e) in dentro.into_iter().filter(|e| (e.0 as u64) < crate::xref::TOPE_OBJETOS) {
+            let v = &mut h.xref.entradas;
+            if v.len() <= num as usize {
+                v.resize(num as usize + 1, None);
+            }
+            if !matches!(v[num as usize], Some(Entrada::EnUso { .. })) {
+                v[num as usize] = Some(e);
+            }
+        }
+        if !h.xref.trailer.contiene(b"Root") {
+            let doc = Self::con_xref(fuente.clone(), h.xref, clave).ok()?;
+            let num = (0..doc.xref.len() as u32).find(|&num| {
+                let o = Objeto::Ref(Ref { num, generacion: 0 });
+                doc.resolver(&o).is_ok_and(|v| v.como_dic().and_then(Dic::tipo).is_some_and(|t| t.es(b"Catalog")))
+            });
+            h.xref = doc.xref;
+            h.xref.trailer.insertar(crate::Nombre::new(b"Root"), Objeto::Ref(Ref { num: num?, generacion: 0 }));
+        }
+        Some(h.xref)
+    }
+
+    fn con_xref(fuente: Arc<dyn Fuente>, xref: Xref, clave: &[u8]) -> Resultado<Self> {
+        let mut doc = Self {
             fuente,
             xref,
+            reparada: OnceLock::new(),
+            cifrado: None,
             cache: Mutex::new(HashMap::new()),
             objstms: Mutex::new(HashMap::new()),
             paginas: OnceLock::new(),
@@ -173,7 +252,49 @@ impl Documento {
             ultima: Mutex::new(None),
             ejecutor: Arc::new(Secuencial),
             topes: Topes::default(),
-        })
+        };
+        if let Some(e) = doc.xref.trailer.get(b"Encrypt") {
+            // Sus cadenas no van cifradas: se leen antes de tener la clave.
+            let e = doc.a_fondo(e, 0);
+            if let Some(d) = e.como_dic() {
+                let id = match doc.xref.trailer.get(b"ID").map(|o| doc.a_fondo(o, 0)) {
+                    Some(Objeto::Array(a)) => match a.first() {
+                        Some(Objeto::Cadena(s)) => s.clone(),
+                        _ => vec![],
+                    },
+                    _ => vec![],
+                };
+                doc.cifrado = Some(Cifrado::new(d, &id, clave)?);
+                // Lo ya leído sin descifrar no vale.
+                doc.cache = Mutex::default();
+            }
+        }
+        Ok(doc)
+    }
+
+    /// Un objeto con todas las referencias de dentro resueltas, hasta unos pocos niveles.
+    fn a_fondo(&self, o: &Objeto, nivel: usize) -> Objeto {
+        let Ok(v) = self.resolver(o) else { return Objeto::Nulo };
+        if nivel > 4 {
+            return Objeto::Nulo;
+        }
+        match &*v {
+            Objeto::Array(a) => Objeto::Array(a.iter().map(|x| self.a_fondo(x, nivel + 1)).collect()),
+            Objeto::Dic(d) => Objeto::Dic(Dic(d.0.iter().map(|(k, x)| (k.clone(), self.a_fondo(x, nivel + 1))).collect())),
+            o => o.clone(),
+        }
+    }
+
+    /// Un objeto que no está donde dice la xref: se busca por el fichero.
+    fn leer_reparado(&self, num: u32) -> Resultado<Objeto> {
+        let x = self.reparada.get_or_init(|| {
+            let cabe = self.fuente.longitud() <= TOPE_REPARAR;
+            cabe.then(|| crate::reparar::recorrer(&self.fuente).ok().map(|h| h.xref)).flatten()
+        });
+        match x.as_ref().and_then(|x| x.get(num)) {
+            Some(Entrada::EnUso { off }) => self.leer_objeto_en(off, num),
+            _ => Err(error!("el objeto {num} no aparece")),
+        }
     }
 
     /// Con estos topes.
@@ -246,7 +367,9 @@ impl Documento {
         }
         let o = match self.xref.get(r.num) {
             None | Some(Entrada::Libre) => Objeto::Nulo,
-            Some(Entrada::EnUso { off }) => self.leer_objeto_en(off, r.num).unwrap_or(Objeto::Nulo),
+            Some(Entrada::EnUso { off }) => {
+                self.leer_objeto_en(off, r.num).or_else(|_| self.leer_reparado(r.num)).unwrap_or(Objeto::Nulo)
+            }
             Some(Entrada::Comprimido { stm, idx }) => self.leer_comprimido(stm, idx, r.num).unwrap_or(Objeto::Nulo),
         };
         let o = Arc::new(o);
@@ -259,7 +382,25 @@ impl Documento {
     fn leer_objeto_en(&self, off: u64, num: u32) -> Resultado<Objeto> {
         let largo = self.fuente.longitud();
         let lector = Lector::con_capacidad(Tramo::new(self.fuente.clone(), off, largo), off, 4096);
-        Ok(objeto_suelto(lector, num)?.0)
+        let mut o = objeto_suelto(lector, num)?.0;
+        if let Some(c) = &self.cifrado {
+            let quien = match &o {
+                Objeto::Flujo(Flujo { objeto: Some(r), .. }) => *r,
+                _ => Ref { num, generacion: self.generacion_en(off) },
+            };
+            c.cadenas(&mut o, quien);
+        }
+        Ok(o)
+    }
+
+    /// La generación de `n g obj`.
+    fn generacion_en(&self, off: u64) -> u16 {
+        let l = Lector::con_capacidad(Tramo::new(self.fuente.clone(), off, self.fuente.longitud()), off, 64);
+        let mut p = Parser::new(Lexer::new(l), false);
+        match (p.token(), p.token()) {
+            (Ok(_), Ok(Token::Entero(g))) => g as u16,
+            _ => 0,
+        }
     }
 
     fn objstm(&self, stm: u32) -> Resultado<Arc<ObjStm>> {
@@ -425,7 +566,7 @@ impl Documento {
             Some(Objeto::Array(a)) => a.len() == 1 && a[0].como_nombre().is_some_and(|n| n.es(b"FlateDecode") || n.es(b"Fl")),
             _ => false,
         };
-        if solo_flate && matches!(f.dic.get(b"DecodeParms"), None | Some(Objeto::Nulo)) {
+        if solo_flate && self.cifrado.is_none() && matches!(f.dic.get(b"DecodeParms"), None | Some(Objeto::Nulo)) {
             let largo = f.dic.get(b"Length").and_then(|o| self.resolver(o).ok()).and_then(|v| v.como_entero());
             let fin = fin_con_largo(&self.fuente, f.inicio, largo)?;
             if fin - f.inicio <= TOPE_CRUDO {
@@ -439,11 +580,21 @@ impl Documento {
         Ok(leer_todo(&mut o, tope)?)
     }
 
-    /// Los bytes crudos de un stream, sin decodificar.
-    pub fn flujo_crudo(&self, f: &Flujo) -> Resultado<Tramo> {
+    /// Los bytes de un stream sin decodificar (pero ya descifrados).
+    pub fn flujo_crudo(&self, f: &Flujo) -> Resultado<Box<dyn Origen + Send>> {
         let largo = f.dic.get(b"Length").and_then(|o| self.resolver(o).ok()).and_then(|v| v.como_entero());
         let fin = fin_con_largo(&self.fuente, f.inicio, largo)?;
-        Ok(Tramo::new(self.fuente.clone(), f.inicio, fin))
+        let t = Box::new(Tramo::new(self.fuente.clone(), f.inicio, fin));
+        // Las xref streams no se cifran, y /Crypt dice si un stream tampoco.
+        let claro = f.dic.tipo().is_some_and(|t| t.es(b"XRef")) || {
+            let v = f.dic.get(b"Filter").and_then(|o| self.resolver(o).ok());
+            let crypt = |o: &Objeto| o.es_nombre(b"Crypt");
+            v.as_ref().is_some_and(|v| crypt(v) || v.como_array().and_then(|a| a.first()).is_some_and(crypt))
+        };
+        Ok(match (&self.cifrado, f.objeto) {
+            (Some(c), Some(r)) if !claro => c.stream(t, r),
+            _ => t,
+        })
     }
 
     /// Componentes de color de un stream cuyo último filtro es DCT.
@@ -468,7 +619,7 @@ impl Documento {
 
     /// Un stream decodificado, en streaming.
     pub fn abrir_flujo(&self, f: &Flujo) -> Resultado<Box<dyn Origen + Send>> {
-        self.filtrar(Box::new(self.flujo_crudo(f)?), &f.dic)
+        self.filtrar(self.flujo_crudo(f)?, &f.dic)
     }
 
     /// Aplica los filtros de un diccionario (con sus nombres o abreviados, como en las imágenes en línea).

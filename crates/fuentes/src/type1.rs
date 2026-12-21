@@ -110,7 +110,7 @@ impl Type1 {
                 // En hexadecimal si los cuatro primeros lo son.
                 if c.len() > 4 && c[..4].iter().all(u8::is_ascii_hexdigit) {
                     let h: Vec<u8> = c.iter().filter_map(|c| (*c as char).to_digit(16)).map(|v| v as u8).collect();
-                    descifrar(h.chunks_exact(2).map(|p| p[0] << 4 | p[1]), 55665, 4)
+                    descifrar(h.as_chunks::<2>().0.iter().map(|p| p[0] << 4 | p[1]), 55665, 4)
                 } else {
                     descifrar(c.iter().copied(), 55665, 4)
                 }

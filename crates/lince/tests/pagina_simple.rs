@@ -95,7 +95,7 @@ fn pagina_que_no_existe() {
 }
 
 #[test]
-fn lo_que_no_se_dibuja_se_avisa_y_no_rompe() {
+fn texto_sin_fuente_e_imagen_en_linea_no_rompen() {
     let pdf = comun::una_pagina(
         "[0 0 10 10]",
         "",
@@ -104,8 +104,6 @@ fn lo_que_no_se_dibuja_se_avisa_y_no_rompe() {
     );
     let img = abrir(pdf).dibujar(1, 10).expect("dibujar");
     assert_eq!(px(&img, 1, 8), [255, 0, 0]);
-    assert!(img.avisos.contains("texto (fase 7)"));
-
 }
 
 #[test]

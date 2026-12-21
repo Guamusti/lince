@@ -88,6 +88,8 @@ pub struct Flujo {
     pub dic: Dic,
     /// Desplazamiento del primer byte de datos (tras `stream` y su fin de línea).
     pub inicio: u64,
+    /// El objeto al que pertenece: hace falta para descifrarlo. `None` en las imágenes en línea.
+    pub objeto: Option<Ref>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]

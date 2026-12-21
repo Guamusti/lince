@@ -111,7 +111,7 @@ fn valor(v: &[u8]) -> u32 {
 fn utf16(v: &[u8]) -> Vec<u16> {
     match v {
         [a] => vec![*a as u16],
-        v => v.chunks_exact(2).take(64).map(|p| u16::from_be_bytes([p[0], p[1]])).collect(),
+        v => v.as_chunks::<2>().0.iter().take(64).map(|p| u16::from_be_bytes([p[0], p[1]])).collect(),
     }
 }
 

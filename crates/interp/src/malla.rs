@@ -376,7 +376,7 @@ impl Malla {
             Tris::Reticula(ancho) => {
                 let c = i / 2;
                 let v = c / (ancho - 1) * ancho + c % (ancho - 1);
-                if i % 2 == 0 { [v, v + 1, v + ancho] } else { [v + 1, v + ancho + 1, v + ancho] }
+                if i.is_multiple_of(2) { [v, v + 1, v + ancho] } else { [v + 1, v + ancho + 1, v + ancho] }
             }
         }
     }
@@ -452,6 +452,7 @@ impl Malla {
     }
 
     /// Promedia el color de las muestras de cada píxel.
+    #[allow(clippy::too_many_arguments)]
     fn colorear(
         &self,
         pos: &[[i32; 2]],

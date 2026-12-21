@@ -167,21 +167,21 @@ impl Dos<'_> {
                 let v = *self.pila.last()?;
                 if b == 22 { self.l.mover(v, 0.0) } else { self.l.mover(0.0, v) }
             }
-            5 => self.pila.chunks_exact(2).for_each(|p| self.l.linea(p[0], p[1])),
+            5 => self.pila.as_chunks::<2>().0.iter().for_each(|p| self.l.linea(p[0], p[1])),
             6 | 7 => {
                 for (k, &v) in self.pila.iter().enumerate() {
                     if (k % 2 == 0) == (b == 6) { self.l.linea(v, 0.0) } else { self.l.linea(0.0, v) }
                 }
             }
-            8 => self.pila.chunks_exact(6).for_each(|p| self.l.curva([p[0], p[1], p[2], p[3], p[4], p[5]])),
+            8 => self.pila.as_chunks::<6>().0.iter().for_each(|p| self.l.curva([p[0], p[1], p[2], p[3], p[4], p[5]])),
             24 => {
                 let n = self.pila.len().checked_sub(2)?;
-                self.pila[..n].chunks_exact(6).for_each(|p| self.l.curva([p[0], p[1], p[2], p[3], p[4], p[5]]));
+                self.pila[..n].as_chunks::<6>().0.iter().for_each(|p| self.l.curva([p[0], p[1], p[2], p[3], p[4], p[5]]));
                 self.l.linea(self.pila[n], self.pila[n + 1]);
             }
             25 => {
                 let n = self.pila.len().checked_sub(6)?;
-                self.pila[..n].chunks_exact(2).for_each(|p| self.l.linea(p[0], p[1]));
+                self.pila[..n].as_chunks::<2>().0.iter().for_each(|p| self.l.linea(p[0], p[1]));
                 let p: [f64; 6] = *self.pila.last_chunk::<6>()?;
                 self.l.curva(p);
             }
@@ -192,7 +192,7 @@ impl Dos<'_> {
                     suelto = r[0];
                     r = &r[1..];
                 }
-                for p in r.chunks_exact(4) {
+                for p in r.as_chunks::<4>().0 {
                     let s = std::mem::take(&mut suelto);
                     self.l.curva(if b == 26 { [s, p[0], p[1], p[2], 0.0, p[3]] } else { [p[0], s, p[1], p[2], p[3], 0.0] });
                 }

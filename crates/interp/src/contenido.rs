@@ -679,7 +679,7 @@ impl<'a> Interprete<'a> {
             }
             v.push(c);
         }
-        Ok(Some((Flujo { dic, inicio: 0 }, v)))
+        Ok(Some((Flujo { dic, inicio: 0, objeto: None }, v)))
     }
 
     /// Ruta rápida: ejecuta directamente de la ventana del lector los operadores cuyos operandos son
@@ -784,6 +784,17 @@ pub fn dibujar_pagina(
     it.recursos = pagina.recursos.clone();
     let origen = it.ejecutar_origen(origen)?;
     it.cerrar_pila(0)?;
+    if let Some(d) = dic.como_dic().filter(|d| d.contiene(b"Annots")) {
+        // El contenido puede haber dejado cualquier estado: se empieza de cero, sin sus recortes.
+        if it.grabado {
+            it.destino.op(Op::Restaurar, reparto)?;
+            it.grabado = false;
+        }
+        it.estado = Estado::new(base, Caja::new(0.0, 0.0, ancho as f64, alto as f64));
+        it.recursos = None;
+        it.anotaciones(d)?;
+        it.cerrar_pila(0)?;
+    }
     if origen.roto {
         it.avisos.insert("algún content stream no se pudo leer entero");
     }

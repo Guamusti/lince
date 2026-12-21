@@ -6,6 +6,7 @@
 //! Nada aquí recurre sin tope: los objetos anidados, el árbol de páginas y las cadenas `/Prev`
 //! se recorren con pilas explícitas y topes.
 
+mod cifrado;
 mod documento;
 mod ejecutor;
 mod error;
@@ -16,6 +17,8 @@ mod lexer;
 mod objeto;
 mod paginas;
 mod parser;
+mod reparar;
+mod resumen;
 mod xref;
 
 pub use documento::{Documento, Topes, Valor};

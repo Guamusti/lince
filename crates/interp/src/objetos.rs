@@ -96,14 +96,14 @@ pub struct MascaraSuave {
     hecha: Mutex<Option<Arc<Mascara>>>,
 }
 
-fn matriz(doc: &Documento, d: &Dic) -> Matriz {
+pub fn matriz(doc: &Documento, d: &Dic) -> Matriz {
     match numeros(doc, d.get(b"Matrix"))[..] {
         [a, b, c, d, e, f] => Matriz::new(a, b, c, d, e, f),
         _ => Matriz::IDENTIDAD,
     }
 }
 
-fn caja(doc: &Documento, d: &Dic) -> Option<Caja> {
+pub fn caja(doc: &Documento, d: &Dic) -> Option<Caja> {
     match numeros(doc, d.get(b"BBox"))[..] {
         [a, b, c, d] => Some(Caja::new(a.min(c), b.min(d), a.max(c), b.max(d))),
         _ => None,
@@ -117,7 +117,7 @@ fn enteros(c: &Caja, marco: Marco) -> Option<Marco> {
     let b = c.y0.floor().max(y as f64);
     let d = c.x1.ceil().min((x + w) as f64);
     let e = c.y1.ceil().min((y + h) as f64);
-    (a < d && b < e).then(|| (a as usize, b as usize, (d - a) as usize, (e - b) as usize))
+    (a < d && b < e).then_some((a as usize, b as usize, (d - a) as usize, (e - b) as usize))
 }
 
 fn cuadro(c: &Caja, m: &Matriz) -> Trayecto {

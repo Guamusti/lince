@@ -36,7 +36,7 @@ impl Contorno {
     pub fn caja(&self) -> Option<[f64; 4]> {
         let mut c = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
         let mut meter = |p: &[f64]| {
-            for q in p.chunks_exact(2) {
+            for q in p.as_chunks::<2>().0 {
                 c = [c[0].min(q[0]), c[1].min(q[1]), c[2].max(q[0]), c[3].max(q[1])];
             }
         };
@@ -52,7 +52,7 @@ impl Contorno {
     /// Transforma todos los puntos con [a b c d e f].
     fn por(mut self, m: &[f64; 6]) -> Contorno {
         let f = |p: &mut [f64]| {
-            for q in p.chunks_exact_mut(2) {
+            for q in p.as_chunks_mut::<2>().0 {
                 let (x, y) = (q[0], q[1]);
                 q[0] = m[0] * x + m[2] * y + m[4];
                 q[1] = m[1] * x + m[3] * y + m[5];
@@ -69,6 +69,7 @@ impl Contorno {
 }
 
 /// Un programa de fuente abierto.
+#[allow(clippy::large_enum_variant)] // hay uno por fuente
 pub enum Programa {
     TrueType(truetype::TrueType),
     Cff(cff::Cff),

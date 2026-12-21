@@ -117,6 +117,12 @@ impl Documento {
         Ok(Self { doc: sintaxis::Documento::abrir(fuente)?.con_ejecutor(ejecutor.clone()), ejecutor })
     }
 
+    /// Abre un PDF cifrado con su contraseña, la de usuario o la de propietario.
+    pub fn abrir_con_clave(fuente: Arc<dyn Fuente>, clave: &[u8]) -> Resultado<Self> {
+        let ejecutor = ejecutor_por_defecto();
+        Ok(Self { doc: sintaxis::Documento::abrir_con_clave(fuente, clave)?.con_ejecutor(ejecutor.clone()), ejecutor })
+    }
+
     /// Número de páginas.
     pub fn paginas(&self) -> Resultado<usize> {
         self.doc.num_paginas()
