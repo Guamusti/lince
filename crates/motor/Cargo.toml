@@ -1,8 +1,17 @@
 [package]
 name = "motor"
+description = "Motor de PDF propio: API pública"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+
+[dependencies]
+sintaxis.workspace = true
+raster.workspace = true
+interp.workspace = true
+
+[dev-dependencies]
+miniz_oxide.workspace = true
 
 [lints]
 workspace = true
