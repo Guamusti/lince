@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use filtros::{A85, Bytes, Dct, Fax, Flate, Hex, Lzw, Origen, Parametros, ParametrosFax, PorGolpes, Predictor, Tiradas};
+use filtros::{A85, Bytes, Dct, Fax, Flate, Hex, Jbig2, Lzw, Origen, Parametros, ParametrosFax, PorGolpes, Predictor, Tiradas};
 
 use crate::xref::leer_exacto;
 use crate::{Fuente, Objeto, Resultado, error};
@@ -58,6 +58,13 @@ pub fn aplicar_filtros(
                     alinear: si(b"EncodedByteAlign"),
                 },
             ))),
+            b"JBIG2Decode" => {
+                let globales = match dp.and_then(|d| d.get(b"JBIG2Globals")) {
+                    Some(Objeto::Cadena(s)) => s.clone(),
+                    _ => vec![],
+                };
+                Box::new(Jbig2::new(o, globales))
+            }
             b"Crypt" => o,
             otro => return Err(error!("filtro /{} sin implementar todavía", String::from_utf8_lossy(otro))),
         };

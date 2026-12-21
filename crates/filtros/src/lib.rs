@@ -5,17 +5,20 @@
 //! ser una bomba. Este crate no sabe nada de objetos PDF: quien lo usa traduce `/DecodeParms` a
 //! los parámetros de cada filtro.
 //!
-//! Están todos menos JBIG2 y JPX.
+//! Están todos menos JPX.
 
 mod ccitt;
 mod dct;
 mod flate;
+mod jbig2;
+mod mq;
 mod predictor;
 mod simples;
 
 pub use ccitt::{Fax, ParametrosFax};
 pub use dct::{Dct, cabecera_jpeg};
 pub use flate::{Flate, inflar};
+pub use jbig2::Jbig2;
 pub use predictor::{Parametros, Predictor};
 pub use simples::{A85, Bytes, Hex, Lzw, PorGolpes, Tiradas};
 

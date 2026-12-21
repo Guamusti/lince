@@ -57,6 +57,8 @@ pub struct Documento {
     pub topes: Topes,
 }
 
+/// Bytes de los segmentos comunes de una imagen JBIG2.
+const TOPE_GLOBALES: usize = 1 << 26;
 /// Ficheros más grandes que esto no se recorren enteros para reparar su xref.
 const TOPE_REPARAR: u64 = 1 << 30;
 
@@ -641,7 +643,31 @@ impl Documento {
             }))
         };
         let filtro = resolver_todo(dic.get(b"Filter").or_else(|| dic.get(b"F")))?;
-        let parms = resolver_todo(dic.get(b"DecodeParms").or_else(|| dic.get(b"DP")))?;
+        let mut parms = resolver_todo(dic.get(b"DecodeParms").or_else(|| dic.get(b"DP")))?;
+        // Los segmentos comunes de JBIG2 están en otro stream: el filtro los recibe ya leídos.
+        let dics = match &mut parms {
+            Some(Objeto::Array(a)) => a.as_mut_slice(),
+            Some(o) => std::slice::from_mut(o),
+            None => &mut [],
+        };
+        for d in dics {
+            let Objeto::Dic(d) = d else { continue };
+            let Some(g) = d.get(b"JBIG2Globals") else { continue };
+            let datos = match &*self.resolver(g)? {
+                Objeto::Flujo(f) => {
+                    // Unos globales que a su vez fueran JBIG2 podrían dar vueltas.
+                    let filtro = resolver_todo(f.dic.get(b"Filter"))?;
+                    let otra_vez = |o: &Objeto| o.es_nombre(b"JBIG2Decode");
+                    if filtro.is_some_and(|v| otra_vez(&v) || v.como_array().is_some_and(|a| a.iter().any(otra_vez))) {
+                        vec![]
+                    } else {
+                        self.decodificar_entero(f, TOPE_GLOBALES)?
+                    }
+                }
+                _ => vec![],
+            };
+            d.poner(crate::Nombre::new(b"JBIG2Globals"), Objeto::Cadena(datos));
+        }
         aplicar_filtros(crudo, filtro.as_ref(), parms.as_ref())
     }
 

@@ -119,6 +119,14 @@ impl<O: Origen> Fax<O> {
         self.falsos > 0 && self.hay <= self.falsos
     }
 
+    /// Tras la última fila: se come el fin de bloque (EOFB) si está, y dice cuántos bytes leídos sobran.
+    pub(crate) fn terminar(&mut self) -> Result<usize, ErrorFiltro> {
+        if self.ver(24)? == 0x00_1001 {
+            self.quitar(24);
+        }
+        Ok((self.hay.saturating_sub(self.falsos) / 8) as usize)
+    }
+
     /// Una tirada entera: composiciones y terminación. `None` si el código no existe.
     fn tirada(&mut self, negro: bool) -> Result<Option<usize>, ErrorFiltro> {
         let mut n = 0;
