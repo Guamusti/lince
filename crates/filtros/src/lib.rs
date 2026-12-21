@@ -37,6 +37,12 @@ impl<O: Origen + ?Sized> Origen for Box<O> {
     }
 }
 
+impl<O: Origen + ?Sized> Origen for &mut O {
+    fn leer(&mut self, buf: &mut [u8]) -> Result<usize, ErrorFiltro> {
+        (**self).leer(buf)
+    }
+}
+
 /// Un [`Origen`] sobre bytes en memoria.
 pub struct EnMemoria<'a> {
     datos: &'a [u8],

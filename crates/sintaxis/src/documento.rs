@@ -1,11 +1,13 @@
-//! Documento: resolución de objetos indirectos, streams y páginas.
+//! Documento: resolución de objetos indirectos (también dentro de object streams), streams y
+//! páginas.
 
 use std::collections::HashMap;
 use std::ops::Deref;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use filtros::{Flate, Origen};
+use filtros::{EnMemoria, Origen, leer_todo};
 
+use crate::flujos::{aplicar_filtros, fin_con_largo};
 use crate::paginas::{self, Pagina};
 use crate::xref::{Entrada, Xref, leer_exacto};
 use crate::{Dic, Flujo, Fuente, Lector, Lexer, Objeto, Parser, Ref, Resultado, Token, Tramo, error};
@@ -17,18 +19,28 @@ pub struct Topes {
     pub paginas: usize,
     /// Saltos `n 0 R` → `m 0 R` → … antes de rendirse.
     pub cadena_refs: usize,
+    /// Bytes decodificados de un object stream.
+    pub objstm: usize,
 }
 
 impl Default for Topes {
     fn default() -> Self {
-        Self { paginas: 50_000_000, cadena_refs: 64 }
+        Self { paginas: 50_000_000, cadena_refs: 64, objstm: 256 << 20 }
     }
+}
+
+/// Un object stream ya decodificado (7.5.7).
+struct ObjStm {
+    datos: Vec<u8>,
+    /// (número de objeto, desplazamiento desde el inicio de `datos`), en orden.
+    objetos: Vec<(u32, usize)>,
 }
 
 pub struct Documento {
     fuente: Arc<dyn Fuente>,
     xref: Xref,
     cache: Mutex<HashMap<u32, Arc<Objeto>>>,
+    objstms: Mutex<HashMap<u32, Arc<ObjStm>>>,
     paginas: OnceLock<Result<Vec<Pagina>, crate::Error>>,
     pub topes: Topes,
 }
@@ -49,7 +61,35 @@ impl Deref for Valor<'_> {
     }
 }
 
-static NULO: Objeto = Objeto::Nulo;
+impl Valor<'_> {
+    /// Como `Arc`, clonando si era directo.
+    pub fn compartido(self) -> Arc<Objeto> {
+        match self {
+            Valor::Directo(o) => Arc::new(o.clone()),
+            Valor::Indirecto(a) => a,
+        }
+    }
+}
+
+/// Tras la palabra `stream` va un fin de línea (CRLF o LF; se tolera CR solo). Devuelve dónde
+/// empiezan los datos.
+pub(crate) fn saltar_eol<O: Origen>(lx: &mut Lector<O>) -> Resultado<u64> {
+    if lx.mirar()? == Some(b'\r') {
+        lx.avanzar();
+    }
+    if lx.mirar()? == Some(b'\n') {
+        lx.avanzar();
+    }
+    Ok(lx.posicion())
+}
+
+/// Cómo se busca un objeto: guardándolo en la caché o no (el recorrido del árbol de páginas
+/// visita millones de nodos una sola vez).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Cache {
+    Si,
+    No,
+}
 
 impl Documento {
     pub fn abrir(fuente: Arc<dyn Fuente>) -> Resultado<Self> {
@@ -59,7 +99,14 @@ impl Documento {
             return Err(error!("no es un PDF: falta la cabecera %PDF-"));
         }
         let xref = Xref::leer(&fuente)?;
-        Ok(Self { fuente, xref, cache: Mutex::new(HashMap::new()), paginas: OnceLock::new(), topes: Topes::default() })
+        Ok(Self {
+            fuente,
+            xref,
+            cache: Mutex::new(HashMap::new()),
+            objstms: Mutex::new(HashMap::new()),
+            paginas: OnceLock::new(),
+            topes: Topes::default(),
+        })
     }
 
     pub fn fuente(&self) -> &Arc<dyn Fuente> {
@@ -68,6 +115,11 @@ impl Documento {
 
     pub fn trailer(&self) -> &Dic {
         &self.xref.trailer
+    }
+
+    /// Cuántos números de objeto tiene la xref.
+    pub fn num_objetos(&self) -> usize {
+        self.xref.len()
     }
 
     /// El catálogo (`/Root`).
@@ -83,9 +135,13 @@ impl Documento {
     /// Resuelve un objeto: si es una referencia, la sigue (con tope); si no, lo devuelve tal cual.
     /// Una referencia rota o a un objeto libre es `null`, como dice la especificación (7.3.10).
     pub fn resolver<'a>(&'a self, o: &'a Objeto) -> Resultado<Valor<'a>> {
+        self.resolver_con(o, Cache::Si)
+    }
+
+    pub(crate) fn resolver_con<'a>(&'a self, o: &'a Objeto, cache: Cache) -> Resultado<Valor<'a>> {
         let Objeto::Ref(mut r) = *o else { return Ok(Valor::Directo(o)) };
         for _ in 0..self.topes.cadena_refs {
-            let v = self.cargar(r)?;
+            let v = self.cargar(r, cache)?;
             match *v {
                 Objeto::Ref(r2) => r = r2,
                 _ => return Ok(Valor::Indirecto(v)),
@@ -105,23 +161,26 @@ impl Documento {
         self.resolver(o).ok().and_then(|v| v.como_numero())
     }
 
-    fn cargar(&self, r: Ref) -> Resultado<Arc<Objeto>> {
+    fn cargar(&self, r: Ref, cache: Cache) -> Resultado<Arc<Objeto>> {
         if let Some(o) = self.cache.lock().map_err(|_| error!("caché envenenada"))?.get(&r.num) {
             return Ok(o.clone());
         }
         let o = match self.xref.get(r.num) {
             None | Some(Entrada::Libre) => Objeto::Nulo,
-            Some(Entrada::EnUso { off, .. }) => self.leer_objeto_en(off, r.num).unwrap_or(Objeto::Nulo),
-            Some(Entrada::Comprimido { .. }) => return Err(error!("object streams: llegan en la fase 2")),
+            Some(Entrada::EnUso { off }) => self.leer_objeto_en(off, r.num).unwrap_or(Objeto::Nulo),
+            Some(Entrada::Comprimido { stm, idx }) => self.leer_comprimido(stm, idx, r.num).unwrap_or(Objeto::Nulo),
         };
         let o = Arc::new(o);
-        self.cache.lock().map_err(|_| error!("caché envenenada"))?.insert(r.num, o.clone());
+        if cache == Cache::Si {
+            self.cache.lock().map_err(|_| error!("caché envenenada"))?.insert(r.num, o.clone());
+        }
         Ok(o)
     }
 
     fn leer_objeto_en(&self, off: u64, num: u32) -> Resultado<Objeto> {
         let largo = self.fuente.longitud();
-        let mut p = Parser::new(Lexer::new(Lector::new(Tramo::new(self.fuente.clone(), off, largo), off)), true);
+        let lector = Lector::con_capacidad(Tramo::new(self.fuente.clone(), off, largo), off, 4096);
+        let mut p = Parser::new(Lexer::new(lector), true);
         match (p.token()?, p.token()?, p.token()?) {
             (Token::Entero(n), Token::Entero(_), Token::Palabra(w)) if w.es(b"obj") => {
                 if n != num as i64 {
@@ -134,128 +193,116 @@ impl Documento {
         if let Objeto::Dic(d) = o {
             let t = p.token()?;
             if matches!(&t, Token::Palabra(w) if w.es(b"stream")) && !p.hay_vista() {
-                // Los datos empiezan tras el fin de línea que sigue a `stream` (CRLF o LF; se
-                // tolera CR solo).
-                let lx = &mut p.lexer.lector;
-                if lx.mirar()? == Some(b'\r') {
-                    lx.avanzar();
-                }
-                if lx.mirar()? == Some(b'\n') {
-                    lx.avanzar();
-                }
-                return Ok(Objeto::Flujo(Flujo { dic: d, inicio: lx.posicion() }));
+                let inicio = saltar_eol(&mut p.lexer.lector)?;
+                return Ok(Objeto::Flujo(Flujo { dic: d, inicio }));
             }
             return Ok(Objeto::Dic(d));
         }
         Ok(o)
     }
 
-    /// Dónde acaban los datos de un stream: `/Length` si es creíble; si no, el `endstream`.
-    fn fin_flujo(&self, f: &Flujo) -> Resultado<u64> {
-        let largo = self.fuente.longitud();
-        if let Some(l) = f.dic.get(b"Length").and_then(|o| self.resolver(o).ok()).and_then(|v| v.como_entero())
-            && l >= 0
-            && let Some(fin) = f.inicio.checked_add(l as u64)
-            && fin <= largo
-            && self.endstream_en(fin)?
-        {
-            return Ok(fin);
+    fn objstm(&self, stm: u32) -> Resultado<Arc<ObjStm>> {
+        if let Some(s) = self.objstms.lock().map_err(|_| error!("caché envenenada"))?.get(&stm) {
+            return Ok(s.clone());
         }
-        self.buscar_endstream(f.inicio)
-    }
-
-    fn endstream_en(&self, off: u64) -> Resultado<bool> {
-        let mut b = [0u8; 32];
-        let n = leer_exacto(self.fuente.as_ref(), off, &mut b)?;
-        let b = &b[..n];
-        let i = b.iter().take_while(|c| crate::lexer::es_blanco(**c)).count();
-        Ok(b[i..].starts_with(b"endstream"))
-    }
-
-    fn buscar_endstream(&self, desde: u64) -> Resultado<u64> {
-        const TROZO: usize = 1 << 20;
-        let largo = self.fuente.longitud();
-        let mut buf = vec![0u8; TROZO + 16];
-        let mut off = desde;
-        while off < largo {
-            let n = leer_exacto(self.fuente.as_ref(), off, &mut buf)?;
-            if n == 0 {
-                break;
-            }
-            if let Some(i) = buf[..n].windows(9).position(|w| w == b"endstream") {
-                // Sin el fin de línea que precede a endstream.
-                let mut fin = off + i as u64;
-                let mut j = i;
-                while j > 0 && (buf[j - 1] == b'\n' || buf[j - 1] == b'\r') && fin > desde {
-                    j -= 1;
-                    fin -= 1;
+        // El object stream tiene que estar sin comprimir en el fichero (7.5.7).
+        let Some(Entrada::EnUso { off }) = self.xref.get(stm) else {
+            return Err(error!("el object stream {stm} no está en el fichero"));
+        };
+        let Objeto::Flujo(f) = self.leer_objeto_en(off, stm)? else {
+            return Err(error!("el object stream {stm} no es un stream"));
+        };
+        let ent = |k: &[u8]| f.dic.get(k).and_then(|o| self.resolver(o).ok()).and_then(|v| v.como_entero());
+        let n = ent(b"N").filter(|&n| n >= 0).ok_or_else(|| error!("object stream {stm} sin /N"))? as usize;
+        let primero = ent(b"First").filter(|&n| n >= 0).ok_or_else(|| error!("object stream {stm} sin /First"))? as usize;
+        let mut o = self.abrir_flujo(&f)?;
+        let datos = leer_todo(&mut o, self.topes.objstm)?;
+        if primero > datos.len() || n > datos.len() / 2 + 1 {
+            return Err(error!("object stream {stm} con /N o /First imposibles"));
+        }
+        let mut p = Parser::new(Lexer::new(Lector::con_capacidad(EnMemoria::new(&datos[..primero]), 0, primero)), false);
+        let mut objetos = Vec::with_capacity(n);
+        for _ in 0..n {
+            match (p.token()?, p.token()?) {
+                (Token::Entero(num), Token::Entero(d)) if num >= 0 && d >= 0 && num <= u32::MAX as i64 => {
+                    let d = primero.saturating_add(d as usize).min(datos.len());
+                    objetos.push((num as u32, d));
                 }
-                return Ok(fin);
+                _ => break, // cabecera corta o rota: con lo leído
             }
-            if n < buf.len() {
-                break;
-            }
-            off += TROZO as u64; // solapa 16 bytes por si endstream cae entre dos trozos
         }
-        Ok(largo)
+        let s = Arc::new(ObjStm { datos, objetos });
+        self.objstms.lock().map_err(|_| error!("caché envenenada"))?.insert(stm, s.clone());
+        Ok(s)
+    }
+
+    fn leer_comprimido(&self, stm: u32, idx: u32, num: u32) -> Resultado<Objeto> {
+        let s = self.objstm(stm)?;
+        // El índice de la xref manda; si no cuadra con el número, se busca por número.
+        let i = match s.objetos.get(idx as usize) {
+            Some(&(n, _)) if n == num => idx as usize,
+            _ => s.objetos.iter().position(|&(n, _)| n == num).ok_or_else(|| error!("el objeto {num} no está en su object stream"))?,
+        };
+        let ini = s.objetos[i].1;
+        // Hasta el siguiente objeto (si los desplazamientos van en orden) o hasta el final.
+        let fin = s.objetos.get(i + 1).map(|o| o.1).filter(|&f| f > ini).unwrap_or(s.datos.len());
+        let trozo = &s.datos[ini..fin];
+        let mut p = Parser::new(Lexer::new(Lector::con_capacidad(EnMemoria::new(trozo), 0, trozo.len().min(4096))), true);
+        p.objeto()
     }
 
     /// Los bytes crudos de un stream, sin decodificar.
     pub fn flujo_crudo(&self, f: &Flujo) -> Resultado<Tramo> {
-        let fin = self.fin_flujo(f)?;
+        let largo = f.dic.get(b"Length").and_then(|o| self.resolver(o).ok()).and_then(|v| v.como_entero());
+        let fin = fin_con_largo(&self.fuente, f.inicio, largo)?;
         Ok(Tramo::new(self.fuente.clone(), f.inicio, fin))
     }
 
     /// Un stream decodificado, en streaming.
     pub fn abrir_flujo(&self, f: &Flujo) -> Resultado<Box<dyn Origen + Send>> {
-        let mut o: Box<dyn Origen + Send> = Box::new(self.flujo_crudo(f)?);
-        let filtros: Vec<Objeto> = match f.dic.get(b"Filter").map(|x| self.resolver(x)).transpose()? {
-            None => vec![],
-            Some(v) => match &*v {
-                Objeto::Nulo => vec![],
-                Objeto::Nombre(_) => vec![(*v).clone()],
-                Objeto::Array(a) => a.iter().map(|x| self.resolver(x).map(|v| (*v).clone())).collect::<Resultado<_>>()?,
-                _ => return Err(error!("/Filter no es un nombre ni un array")),
-            },
+        let crudo: Box<dyn Origen + Send> = Box::new(self.flujo_crudo(f)?);
+        let resolver_todo = |o: Option<&Objeto>| -> Resultado<Option<Objeto>> {
+            let Some(o) = o else { return Ok(None) };
+            let v = self.resolver(o)?;
+            Ok(Some(match &*v {
+                Objeto::Array(a) => Objeto::Array(a.iter().map(|x| self.resolver(x).map(|v| (*v).clone())).collect::<Resultado<_>>()?),
+                otro => otro.clone(),
+            }))
         };
-        let parms: Vec<Objeto> = match f.dic.get(b"DecodeParms").map(|x| self.resolver(x)).transpose()? {
-            None => vec![],
-            Some(v) => match &*v {
-                Objeto::Array(a) => a.iter().map(|x| self.resolver(x).map(|v| (*v).clone())).collect::<Resultado<_>>()?,
-                otro => vec![otro.clone()],
-            },
-        };
-        for (i, filtro) in filtros.iter().enumerate() {
-            let Some(nombre) = filtro.como_nombre() else { return Err(error!("filtro que no es un nombre")) };
-            let predictor = parms
-                .get(i)
-                .and_then(Objeto::como_dic)
-                .and_then(|d| d.get(b"Predictor"))
-                .and_then(Objeto::como_entero)
-                .unwrap_or(1);
-            o = match nombre.bytes() {
-                b"FlateDecode" | b"Fl" => {
-                    if predictor > 1 {
-                        return Err(error!("FlateDecode con predictor {predictor}: llega en la fase 2"));
-                    }
-                    Box::new(Flate::new(o))
-                }
-                otro => return Err(error!("filtro /{} sin implementar todavía", String::from_utf8_lossy(otro))),
-            };
-        }
-        Ok(o)
+        let filtro = resolver_todo(f.dic.get(b"Filter"))?;
+        let parms = resolver_todo(f.dic.get(b"DecodeParms"))?;
+        aplicar_filtros(crudo, filtro.as_ref(), parms.as_ref())
     }
 
-    /// Las páginas, en orden. El índice se construye una vez, sin recursión.
+    /// Número de páginas. Usa el `/Count` de la raíz si es creíble; si no, indexa el árbol.
+    pub fn num_paginas(&self) -> Resultado<usize> {
+        if let Some(Ok(v)) = self.paginas.get() {
+            return Ok(v.len());
+        }
+        match paginas::contar_rapido(self) {
+            Some(n) => Ok(n),
+            None => Ok(self.paginas()?.len()),
+        }
+    }
+
+    /// La página `i` (desde 0). Baja por el árbol guiándose por `/Count` y comprobando que las
+    /// cuentas cuadran en cada nodo del camino; si algo no cuadra, indexa el árbol entero.
+    pub fn pagina(&self, i: usize) -> Resultado<Pagina> {
+        if let Some(Ok(v)) = self.paginas.get() {
+            return v.get(i).cloned().ok_or_else(|| error!("la página no existe"));
+        }
+        match paginas::buscar(self, i) {
+            Ok(Some(p)) => Ok(p),
+            Ok(None) | Err(_) => self.paginas()?.get(i).cloned().ok_or_else(|| error!("la página no existe")),
+        }
+    }
+
+    /// Todas las páginas, en orden: el camino normal. El índice se construye una vez, sin
+    /// recursión.
     pub fn paginas(&self) -> Resultado<&[Pagina]> {
         match self.paginas.get_or_init(|| paginas::indexar(self)) {
             Ok(v) => Ok(v),
             Err(e) => Err(e.clone()),
         }
-    }
-
-    /// Para tests: `Valor` de un objeto nulo estático.
-    pub fn nulo(&self) -> Valor<'static> {
-        Valor::Directo(&NULO)
     }
 }

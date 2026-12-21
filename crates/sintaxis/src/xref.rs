@@ -1,19 +1,19 @@
-//! Tabla de referencias cruzadas (ISO 32000-1, 7.5.4) y trailer.
-//!
-//! Fase 1: solo la tabla clásica (`xref` … `trailer`), con su cadena `/Prev`. Los xref streams
-//! (7.5.8) y los object streams llegan en la fase 2.
+//! Referencias cruzadas (ISO 32000-1, 7.5.4 y 7.5.8): tabla clásica, xref streams y ficheros
+//! híbridos (`/XRefStm`), con su cadena `/Prev`.
 
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use filtros::Origen;
+
+use crate::flujos::{aplicar_filtros, fin_con_largo};
 use crate::{Dic, Fuente, Lector, Lexer, Objeto, Parser, Resultado, Token, Tramo, error};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Entrada {
     Libre,
-    EnUso { off: u64, generacion: u16 },
-    /// Dentro de un object stream (fase 2: aún no se construye).
-    #[allow(dead_code)]
+    EnUso { off: u64 },
+    /// Dentro de un object stream: número del stream e índice dentro de él.
     Comprimido { stm: u32, idx: u32 },
 }
 
@@ -21,6 +21,8 @@ pub enum Entrada {
 pub struct Xref {
     pub entradas: Vec<Option<Entrada>>,
     pub trailer: Dic,
+    /// Entradas libres que ha puesto la última tabla clásica leída (para /XRefStm).
+    libres_seccion: Vec<u32>,
 }
 
 /// Cuántas secciones `/Prev` se siguen como mucho.
@@ -28,10 +30,17 @@ const TOPE_PREV: usize = 4096;
 /// Tamaño mínimo de una entrada de la tabla clásica en el fichero: sirve de cota para no
 /// reservar más entradas de las que caben.
 const BYTES_POR_ENTRADA: u64 = 18;
+/// Objetos como mucho (un `/Index` hostil no puede reservar gigas).
+pub const TOPE_OBJETOS: u64 = 1 << 26;
 
 impl Xref {
     pub fn get(&self, num: u32) -> Option<Entrada> {
         self.entradas.get(num as usize).copied().flatten()
+    }
+
+    /// Cuántos números de objeto hay en la tabla (libres incluidos).
+    pub fn len(&self) -> usize {
+        self.entradas.len()
     }
 
     /// Lee la xref desde el `startxref` del final del fichero, siguiendo `/Prev`.
@@ -55,10 +64,28 @@ impl Xref {
                 Err(_) => break,
             };
             primero = false;
+            // Fichero híbrido (7.5.8.4): los objetos comprimidos figuran como libres en la tabla
+            // clásica y su sitio de verdad está en la xref stream de /XRefStm, que manda sobre
+            // esas entradas libres de la misma sección (y sobre las de /Prev).
+            if let Some(x) = trailer.get(b"XRefStm").and_then(Objeto::como_entero)
+                && let Ok(x) = u64::try_from(x)
+                && vistos.insert(x)
+            {
+                let libres = std::mem::take(&mut xref.libres_seccion);
+                for &num in &libres {
+                    xref.entradas[num as usize] = None;
+                }
+                // Si la xref stream falla, quedan como libres, igual que si no estuviera.
+                let _ = xref.leer_seccion(fuente, x);
+                for &num in &libres {
+                    xref.poner(num as usize, Entrada::Libre);
+                }
+            }
+            xref.libres_seccion.clear();
             siguiente = trailer.get(b"Prev").and_then(Objeto::como_entero).and_then(|p| u64::try_from(p).ok());
             // Las claves del trailer más nuevo mandan; las viejas solo rellenan huecos.
             for (k, v) in trailer.0 {
-                if !xref.trailer.contiene(k.bytes()) && !k.es(b"Prev") {
+                if !xref.trailer.contiene(k.bytes()) && !k.es(b"Prev") && !k.es(b"XRefStm") {
                     xref.trailer.insertar(k, v);
                 }
             }
@@ -66,37 +93,52 @@ impl Xref {
         Ok(xref)
     }
 
+    /// Asegura sitio para los objetos `[0, fin)`.
+    fn crecer(&mut self, fin: u64) -> Resultado<()> {
+        if fin > TOPE_OBJETOS {
+            return Err(error!("xref con {fin} objetos: más del tope de {TOPE_OBJETOS}"));
+        }
+        let fin = fin as usize;
+        if self.entradas.len() < fin {
+            self.entradas.try_reserve(fin - self.entradas.len()).map_err(|_| error!("sin memoria para la xref"))?;
+            self.entradas.resize(fin, None);
+        }
+        Ok(())
+    }
+
+    /// La sección más nueva se lee primero y manda: solo se rellenan huecos.
+    fn poner(&mut self, num: usize, e: Entrada) {
+        let hueco = &mut self.entradas[num];
+        if hueco.is_none() {
+            *hueco = Some(e);
+        }
+    }
+
     fn leer_seccion(&mut self, fuente: &Arc<dyn Fuente>, off: u64) -> Resultado<Dic> {
         let largo = fuente.longitud();
         if off >= largo {
             return Err(error!("startxref apunta fuera del fichero ({off} ≥ {largo})"));
         }
-        let mut p = Parser::new(Lexer::new(Lector::new(Tramo::new(fuente.clone(), off, largo), off)), true);
+        let mut p = Parser::new(Lexer::new(Lector::con_capacidad(Tramo::new(fuente.clone(), off, largo), off, 64 << 10)), true);
         match p.token()? {
-            Token::Palabra(w) if w.es(b"xref") => {}
-            Token::Entero(_) => return Err(error!("xref stream (PDF 1.5): llega en la fase 2")),
-            t => return Err(error!("no hay tabla xref en {off}: {t:?}")),
+            Token::Palabra(w) if w.es(b"xref") => self.leer_tabla(&mut p, largo),
+            Token::Entero(_) => self.leer_stream(fuente, p),
+            t => Err(error!("no hay tabla xref en {off}: {t:?}")),
         }
-        let tope = (largo / BYTES_POR_ENTRADA + 1) as usize;
+    }
+
+    fn leer_tabla<O: Origen>(&mut self, p: &mut Parser<O>, largo: u64) -> Resultado<Dic> {
+        let tope = largo / BYTES_POR_ENTRADA + 1;
         loop {
             match p.token()? {
                 Token::Entero(ini) => {
                     let Token::Entero(n) = p.token()? else { return Err(error!("subsección xref mal formada")) };
-                    if ini < 0 || n < 0 || (n as u64) > largo / BYTES_POR_ENTRADA + 1 {
+                    if ini < 0 || n < 0 || n as u64 > tope {
                         return Err(error!("subsección xref imposible: {ini} {n}"));
                     }
                     let (ini, n) = (ini as u64, n as u64);
-                    let fin = ini + n;
-                    if fin as usize > tope.max(self.entradas.len()) || fin > u32::MAX as u64 {
-                        return Err(error!("xref con más objetos de los que caben en el fichero"));
-                    }
-                    if self.entradas.len() < fin as usize {
-                        self.entradas
-                            .try_reserve(fin as usize - self.entradas.len())
-                            .map_err(|_| error!("sin memoria para la xref"))?;
-                        self.entradas.resize(fin as usize, None);
-                    }
-                    for num in ini..fin {
+                    self.crecer(ini + n)?;
+                    for num in ini..ini + n {
                         let (Token::Entero(o), Token::Entero(g), Token::Palabra(t)) = (p.token()?, p.token()?, p.token()?)
                         else {
                             return Err(error!("entrada xref mal formada en el objeto {num}"));
@@ -105,18 +147,17 @@ impl Xref {
                             if o <= 0 || !(0..=65535).contains(&g) {
                                 Entrada::Libre // entradas «en uso» imposibles: como libres
                             } else {
-                                Entrada::EnUso { off: o as u64, generacion: g as u16 }
+                                Entrada::EnUso { off: o as u64 }
                             }
                         } else if t.es(b"f") {
                             Entrada::Libre
                         } else {
                             return Err(error!("entrada xref con tipo desconocido en el objeto {num}"));
                         };
-                        // La sección más nueva se lee primero y manda.
-                        let hueco = &mut self.entradas[num as usize];
-                        if hueco.is_none() {
-                            *hueco = Some(e);
+                        if e == Entrada::Libre && self.entradas[num as usize].is_none() {
+                            self.libres_seccion.push(num as u32);
                         }
+                        self.poner(num as usize, e);
                     }
                 }
                 Token::Palabra(w) if w.es(b"trailer") => {
@@ -128,6 +169,89 @@ impl Xref {
                 t => return Err(error!("xref mal formada: {t:?}")),
             }
         }
+    }
+
+    /// Xref stream (7.5.8). Su diccionario hace de trailer. Como aún no hay xref, solo se
+    /// admiten valores directos; un `/Length` indirecto se sustituye por buscar `endstream`.
+    fn leer_stream(&mut self, fuente: &Arc<dyn Fuente>, mut p: Parser<Tramo>) -> Resultado<Dic> {
+        match (p.token()?, p.token()?) {
+            (Token::Entero(_), Token::Palabra(w)) if w.es(b"obj") => {}
+            _ => return Err(error!("xref stream mal formada")),
+        }
+        let Objeto::Dic(d) = p.objeto()? else { return Err(error!("la xref stream no es un diccionario")) };
+        if !matches!(p.token()?, Token::Palabra(w) if w.es(b"stream")) || p.hay_vista() {
+            return Err(error!("la xref stream no tiene stream"));
+        }
+        let inicio = crate::documento::saltar_eol(&mut p.lexer.lector)?;
+        let fin = fin_con_largo(fuente, inicio, d.get(b"Length").and_then(Objeto::como_entero))?;
+
+        let w: Vec<u64> = d
+            .get(b"W")
+            .and_then(Objeto::como_array)
+            .ok_or_else(|| error!("xref stream sin /W"))?
+            .iter()
+            .map(|x| x.como_entero().filter(|v| (0..=8).contains(v)).map(|v| v as u64))
+            .collect::<Option<_>>()
+            .ok_or_else(|| error!("/W de la xref stream no válido"))?;
+        if w.len() < 3 || w.iter().sum::<u64>() == 0 {
+            return Err(error!("/W de la xref stream no válido"));
+        }
+        let tam = d.get(b"Size").and_then(Objeto::como_entero).unwrap_or(0).max(0) as u64;
+        let indice: Vec<(u64, u64)> = match d.get(b"Index").and_then(Objeto::como_array) {
+            Some(a) => a
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|[a, b]| match (a.como_entero(), b.como_entero()) {
+                    (Some(i), Some(n)) if i >= 0 && n >= 0 => Ok((i as u64, n as u64)),
+                    _ => Err(error!("/Index de la xref stream no válido")),
+                })
+                .collect::<Resultado<_>>()?,
+            None => vec![(0, tam)],
+        };
+        let ancho: usize = w.iter().sum::<u64>() as usize;
+        let mut datos = aplicar_filtros(Box::new(Tramo::new(fuente.clone(), inicio, fin)), d.get(b"Filter"), d.get(b"DecodeParms"))?;
+        let mut lector = Lector::con_capacidad(&mut datos, 0, 64 << 10);
+        let mut ent = [0u8; 24];
+        'secciones: for (ini, n) in indice {
+            let Some(fin_sec) = ini.checked_add(n) else { return Err(error!("/Index desborda")) };
+            if fin_sec > TOPE_OBJETOS {
+                return Err(error!("xref stream con /Index hasta {fin_sec}: más del tope de {TOPE_OBJETOS}"));
+            }
+            for num in ini..fin_sec {
+                for b in ent.iter_mut().take(ancho) {
+                    match lector.siguiente()? {
+                        Some(c) => *b = c,
+                        None => break 'secciones,
+                    }
+                }
+                let mut campos = [0u64; 3];
+                let mut k = 0;
+                for (i, &wi) in w.iter().take(3).enumerate() {
+                    let mut v = 0u64;
+                    for _ in 0..wi {
+                        v = v << 8 | ent[k] as u64;
+                        k += 1;
+                    }
+                    campos[i] = v;
+                }
+                let tipo = if w[0] == 0 { 1 } else { campos[0] };
+                let e = match tipo {
+                    0 => Entrada::Libre,
+                    1 if campos[1] > 0 => Entrada::EnUso { off: campos[1] },
+                    2 if campos[1] <= u32::MAX as u64 && campos[2] <= u32::MAX as u64 => {
+                        Entrada::Comprimido { stm: campos[1] as u32, idx: campos[2] as u32 }
+                    }
+                    // Tipos desconocidos: referencias a null (7.5.8.3).
+                    _ => Entrada::Libre,
+                };
+                // Se crece entrada a entrada (con reserva amortizada): un /Index enorme con datos
+                // cortos no reserva más de lo que de verdad trae el stream.
+                self.crecer(num + 1)?;
+                self.poner(num as usize, e);
+            }
+        }
+        Ok(d)
     }
 }
 

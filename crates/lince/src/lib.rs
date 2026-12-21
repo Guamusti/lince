@@ -78,12 +78,12 @@ impl Documento {
 
     /// Número de páginas.
     pub fn paginas(&self) -> Resultado<usize> {
-        Ok(self.doc.paginas()?.len())
+        self.doc.num_paginas()
     }
 
-    fn pagina(&self, n: usize) -> Resultado<&sintaxis::Pagina> {
-        let ps = self.doc.paginas()?;
-        n.checked_sub(1).and_then(|i| ps.get(i)).ok_or_else(|| Error::new("la página no existe"))
+    fn pagina(&self, n: usize) -> Resultado<sintaxis::Pagina> {
+        let i = n.checked_sub(1).ok_or_else(|| Error::new("la página no existe"))?;
+        self.doc.pagina(i)
     }
 
     /// Tamaño de la página `n` (desde 1) en puntos, con `/Rotate` y `/UserUnit` aplicados.
@@ -100,8 +100,8 @@ impl Documento {
         let (wpt, hpt) = p.tamano_pt();
         let (wpx, hpx) = encajar(wpt, hpt, lado_px);
         let mut lienzo = Lienzo::new(wpx as usize, hpx as usize).ok_or_else(|| Error::new("sin memoria para el lienzo"))?;
-        let base = matriz_dispositivo(p, wpx, hpx);
-        let avisos = interp::dibujar_pagina(&self.doc, p, base, &mut lienzo)?;
+        let base = matriz_dispositivo(&p, wpx, hpx);
+        let avisos = interp::dibujar_pagina(&self.doc, &p, base, &mut lienzo)?;
         Ok(Imagen { ancho: wpx, alto: hpx, rgb: lienzo.rgb8(), avisos })
     }
 }

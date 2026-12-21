@@ -1,0 +1,98 @@
+//! Cadena de filtros de un stream y localización de su fin.
+
+use std::sync::Arc;
+
+use filtros::{Flate, Origen, Parametros, Predictor};
+
+use crate::xref::leer_exacto;
+use crate::{Fuente, Objeto, Resultado, error};
+
+/// Aplica `/Filter` y `/DecodeParms` (ya resueltos) sobre los bytes crudos de un stream.
+pub fn aplicar_filtros(
+    crudo: Box<dyn Origen + Send>,
+    filtro: Option<&Objeto>,
+    parms: Option<&Objeto>,
+) -> Resultado<Box<dyn Origen + Send>> {
+    let filtros: Vec<&Objeto> = match filtro {
+        None | Some(Objeto::Nulo) => vec![],
+        Some(o @ Objeto::Nombre(_)) => vec![o],
+        Some(Objeto::Array(a)) => a.iter().collect(),
+        Some(_) => return Err(error!("/Filter no es un nombre ni un array")),
+    };
+    let parms: Vec<Option<&Objeto>> = match parms {
+        Some(Objeto::Array(a)) => a.iter().map(Some).collect(),
+        Some(o) => vec![Some(o)],
+        None => vec![],
+    };
+    let mut o = crudo;
+    for (i, f) in filtros.iter().enumerate() {
+        let Some(nombre) = f.como_nombre() else { return Err(error!("filtro que no es un nombre")) };
+        let dp = parms.get(i).copied().flatten().and_then(Objeto::como_dic);
+        let ent = |k: &[u8], def: i64| dp.and_then(|d| d.get(k)).and_then(Objeto::como_entero).unwrap_or(def);
+        let p = Parametros {
+            predictor: ent(b"Predictor", 1),
+            colores: ent(b"Colors", 1).clamp(1, 1 << 16) as usize,
+            bits: ent(b"BitsPerComponent", 8).clamp(0, 64) as usize,
+            columnas: ent(b"Columns", 1).clamp(1, 1 << 30) as usize,
+        };
+        o = match nombre.bytes() {
+            b"FlateDecode" | b"Fl" => {
+                let z: Box<dyn Origen + Send> = Box::new(Flate::new(o));
+                if p.predictor > 1 { Box::new(Predictor::new(z, p)?) } else { z }
+            }
+            otro => return Err(error!("filtro /{} sin implementar todavía", String::from_utf8_lossy(otro))),
+        };
+    }
+    Ok(o)
+}
+
+/// Si en `off` (saltando blancos) empieza `endstream`.
+pub fn endstream_en(f: &dyn Fuente, off: u64) -> Resultado<bool> {
+    let mut b = [0u8; 32];
+    let n = leer_exacto(f, off, &mut b)?;
+    let b = &b[..n];
+    let i = b.iter().take_while(|c| crate::lexer::es_blanco(**c)).count();
+    Ok(b[i..].starts_with(b"endstream"))
+}
+
+/// Fin de los datos de un stream que empieza en `desde`: el `endstream` siguiente, sin el fin de
+/// línea que lo precede. Si no hay, el final del fichero.
+pub fn buscar_endstream(f: &dyn Fuente, desde: u64) -> Resultado<u64> {
+    const TROZO: usize = 1 << 20;
+    let largo = f.longitud();
+    let mut buf = vec![0u8; TROZO + 16];
+    let mut off = desde;
+    while off < largo {
+        let n = leer_exacto(f, off, &mut buf)?;
+        if n == 0 {
+            break;
+        }
+        if let Some(i) = buf[..n].windows(9).position(|w| w == b"endstream") {
+            let mut fin = off + i as u64;
+            let mut j = i;
+            while j > 0 && (buf[j - 1] == b'\n' || buf[j - 1] == b'\r') && fin > desde {
+                j -= 1;
+                fin -= 1;
+            }
+            return Ok(fin);
+        }
+        if n < buf.len() {
+            break;
+        }
+        off += TROZO as u64; // solapa 16 bytes por si endstream cae entre dos trozos
+    }
+    Ok(largo)
+}
+
+/// Fin de los datos con un `/Length` ya conocido (o no): se usa si es creíble.
+pub fn fin_con_largo(f: &Arc<dyn Fuente>, inicio: u64, largo: Option<i64>) -> Resultado<u64> {
+    if let Some(l) = largo
+        && l >= 0
+        && let Some(fin) = inicio.checked_add(l as u64)
+        && fin <= f.longitud()
+        && endstream_en(f.as_ref(), fin)?
+    {
+        return Ok(fin);
+    }
+    buscar_endstream(f.as_ref(), inicio)
+}

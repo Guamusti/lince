@@ -8,6 +8,7 @@
 
 mod documento;
 mod error;
+mod flujos;
 mod fuente;
 mod lector;
 mod lexer;
@@ -16,7 +17,7 @@ mod paginas;
 mod parser;
 mod xref;
 
-pub use documento::{Documento, Topes};
+pub use documento::{Documento, Topes, Valor};
 pub use error::{Error, Resultado};
 pub use fuente::{Fuente, FuenteMemoria, Tramo};
 pub use lector::Lector;
