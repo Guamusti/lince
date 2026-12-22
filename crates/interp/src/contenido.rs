@@ -275,7 +275,7 @@ pub struct Interprete<'a> {
     pub fusion_fina: bool,
     pub fino: usize,
     /// Contenido marcado abierto: si cada uno esconde lo que lleva dentro.
-    marcas: Vec<bool>,
+    pub(crate) marcas: Vec<bool>,
     /// Caché de `self.marcas.contains(&true)` para no recorrer `marcas` en cada operador.
     pub oculta: bool,
     pub avisos: Avisos,
@@ -1003,7 +1003,7 @@ impl<'a> Interprete<'a> {
     /// Ruta rápida: ejecuta directamente de la ventana del lector los operadores cuyos operandos son
     /// todos números escritos sin rarezas. Se para en lo primero que no lo sea o cuando queda poco,
     /// y devuelve cuántos bytes ha consumido; el camino normal sigue desde ahí.
-    fn ventana(&mut self, v: &[u8]) -> Resultado<usize> {
+    pub(crate) fn ventana(&mut self, v: &[u8]) -> Resultado<usize> {
         let mut i = 0;
         let Some(tope) = v.len().checked_sub(48) else { return Ok(0) };
         while i < tope {

@@ -8,7 +8,7 @@
 //! orden, con el intérprete de siempre, da el estado con el que empieza cada trozo, y con él los trozos se
 //! interpretan a la vez, cada uno en su lista de dibujo.
 //!
-//! Lo que no se sabe tratar así (formularios, imágenes, patrones, contenido marcado, sintaxis rara…) corta la
+//! Lo que no se sabe tratar así (formularios, imágenes, patrones, capas opcionales, sintaxis rara…) corta la
 //! cadena: desde ahí se sigue en secuencia.
 
 use std::sync::{Arc, Mutex};
@@ -98,6 +98,8 @@ struct Resumen {
     cierra: usize,
     /// Por niveles de `q` que quedan abiertos: el texto, y si falta algún recorte.
     niveles: Vec<(Vec<u8>, bool)>,
+    /// `EMC` que cierran marcas de antes del trozo, y marcas que deja abiertas. Ninguna oculta nada.
+    marcas: (usize, usize),
 }
 
 /// Texto ya leído y lo que falta por leer.
@@ -198,7 +200,9 @@ fn recorrer(v: &[u8], ini: &Corte, fin: usize) -> Option<Resumen> {
     let mut cierra = 0usize;
     // Operandos: dónde empiezan, si hay, cuántos números y dónde empieza el último.
     let (mut op_ini, mut hay, mut nums, mut ultimo) = (0, false, 0usize, 0);
-    let mut corchetes = 0i32;
+    // Listas y diccionarios abiertos: el carácter que cierra cada uno.
+    let mut corchetes: Vec<u8> = Vec::new();
+    let mut marcas = (0, 0);
     // El path a medias: si lo hay, si empezó antes del trozo y dónde.
     let (mut abierto, mut antes, mut path_ini) = (ini.abierto, ini.abierto, 0);
     let mut recorta = false;
@@ -233,7 +237,7 @@ fn recorrer(v: &[u8], ini: &Corte, fin: usize) -> Option<Resumen> {
                 if puntos > 1 || cifras == 0 || cifras > 30 {
                     return None;
                 }
-                nums += (corchetes == 0) as usize;
+                nums += corchetes.is_empty() as usize;
             }
             b'/' => {
                 i += 1;
@@ -256,6 +260,14 @@ fn recorrer(v: &[u8], ini: &Corte, fin: usize) -> Option<Resumen> {
                     }
                 }
             }
+            b'<' if v.get(i + 1) == Some(&b'<') => {
+                corchetes.push(b'>');
+                i += 2;
+            }
+            b'>' if v.get(i + 1) == Some(&b'>') && corchetes.last() == Some(&b'>') => {
+                corchetes.pop();
+                i += 2;
+            }
             b'<' => {
                 i += 1;
                 while i < fin && (v[i].is_ascii_hexdigit() || blanco(v[i])) {
@@ -267,11 +279,11 @@ fn recorrer(v: &[u8], ini: &Corte, fin: usize) -> Option<Resumen> {
                 i += 1;
             }
             b'[' => {
-                corchetes += 1;
+                corchetes.push(b']');
                 i += 1;
             }
-            b']' if corchetes > 0 => {
-                corchetes -= 1;
+            b']' if corchetes.last() == Some(&b']') => {
+                corchetes.pop();
                 i += 1;
             }
             b'%' => {
@@ -283,7 +295,7 @@ fn recorrer(v: &[u8], ini: &Corte, fin: usize) -> Option<Resumen> {
                     return None;
                 }
             }
-            b'a'..=b'z' | b'A'..=b'Z' | b'\'' if corchetes == 0 => {
+            b'a'..=b'z' | b'A'..=b'Z' | b'\'' if corchetes.is_empty() => {
                 let o = i;
                 while i < fin && es_regular(v[i]) {
                     i += 1;
@@ -383,6 +395,21 @@ fn recorrer(v: &[u8], ini: &Corte, fin: usize) -> Option<Resumen> {
                         nums > 0 && !v[op_ini..o].contains(&b'/')
                     }
                     b"ri" | b"i" => true,
+                    b"BMC" => {
+                        marcas.1 += 1;
+                        true
+                    }
+                    // Las capas opcionales (`/OC`), que pueden ocultar lo que llevan dentro, no.
+                    b"BDC" => {
+                        marcas.1 += 1;
+                        let n = v[op_ini + 1..o].iter().take_while(|c| es_regular(**c)).count();
+                        let nombre = &v[op_ini + 1..op_ini + 1 + n];
+                        v[op_ini] == b'/' && nombre != b"OC" && !nombre.contains(&b'#')
+                    }
+                    b"EMC" => {
+                        if marcas.1 > 0 { marcas.1 -= 1 } else { marcas.0 += 1 }
+                        true
+                    }
                     _ => false,
                 };
                 if !vale {
@@ -396,7 +423,7 @@ fn recorrer(v: &[u8], ini: &Corte, fin: usize) -> Option<Resumen> {
             _ => return None,
         }
     }
-    if i != fin || hay || corchetes != 0 || texto || recorta {
+    if i != fin || hay || !corchetes.is_empty() || texto || recorta {
         return None;
     }
     let mut sal = Vec::with_capacity(prof + 1);
@@ -409,7 +436,7 @@ fn recorrer(v: &[u8], ini: &Corte, fin: usize) -> Option<Resumen> {
         }
         sal.push((t, n.vago));
     }
-    Some(Resumen { cierra, niveles: sal })
+    Some(Resumen { cierra, niveles: sal, marcas })
 }
 
 /// El estado con el que empieza un trozo.
@@ -481,7 +508,10 @@ impl<'a> Comun<'a> {
 impl Interprete<'_> {
     /// Ejecuta un texto en memoria.
     fn ejecutar_texto(&mut self, v: &[u8]) -> Resultado<()> {
-        self.ejecutar_lector(Lector::con_capacidad(EnMemoria::new(v), 0, v.len() + 16)).map(|_| ())
+        // La ruta rápida corre directamente sobre él, y solo se copia, por partes, lo que ella no sepa hacer.
+        let n = self.ventana(v)?;
+        let v = &v[n..];
+        self.ejecutar_lector(Lector::con_capacidad(EnMemoria::new(v), 0, (v.len() + 16).min(64 << 10))).map(|_| ())
     }
 
     /// El contenido de la página: a trozos mientras se pueda, y en secuencia el resto.
@@ -566,7 +596,7 @@ impl Interprete<'_> {
                 *s = r;
             }
         });
-               let resumenes: Vec<Resumen> = resumenes.into_iter().map_while(|r| r.into_inner().ok()?).collect();
+        let resumenes: Vec<Resumen> = resumenes.into_iter().map_while(|r| r.into_inner().ok()?).collect();
         // Si el resumen es casi todo, no hay nada que ganar.
         let largo: usize = resumenes.iter().flat_map(|r| &r.niveles).map(|n| n.0.len()).sum();
         if resumenes.is_empty() || largo > (cortes[resumenes.len()].pos - corte.pos) / 4 {
@@ -594,7 +624,8 @@ impl Interprete<'_> {
             }
             a = Arranque { estado: guia.estado.clone(), pila: guia.pila.clone(), grabado: guia.grabado };
         }
-        let buenos = arranques.len();        let mut i0 = 0;
+        let buenos = arranques.len();
+        let mut i0 = 0;
         while i0 < buenos {
             let n = TANDA.min(buenos - i0);
             let libres = Mutex::new(std::mem::take(&mut self.destino.libres));
@@ -607,7 +638,7 @@ impl Interprete<'_> {
                     *s = h;
                 }
             });
-                       self.destino.libres = libres.into_inner().unwrap_or_default();
+            self.destino.libres = libres.into_inner().unwrap_or_default();
             for (k, h) in hechos.into_iter().enumerate() {
                 // Si pesaba demasiado o ha fallado, que lo diga el camino normal.
                 let Some(h) = h.into_inner().ok().flatten() else { return Ok(false) };
@@ -623,11 +654,14 @@ impl Interprete<'_> {
                 self.destino.anexar(h.lista, h.indice, self.reparto)?;
                 (self.estado, self.pila, self.grabado) = (h.fin.estado, h.fin.pila, h.fin.grabado);
                 self.avisos.extend(h.avisos);
+                let (cierra, abre) = resumenes[i0 + k].marcas;
+                self.marcas.truncate(self.marcas.len().saturating_sub(cierra));
+                self.marcas.resize(self.marcas.len() + abre, false);
                 *corte = cortes[i0 + k + 1];
             }
             i0 += n;
         }
-               Ok(buenos == trozos)
+        Ok(buenos == trozos)
     }
 
     /// Ejecuta el resumen de un trozo. `false` si no se puede seguir.
@@ -694,6 +728,8 @@ impl Interprete<'_> {
         }
         let total = ini[path.len()];
         let grupos = total.div_ceil(SUBS_TRAZO);
+        // La memoria de trabajo, que pasa de un grupo a otro.
+        let talleres: Mutex<Vec<(Taller, Trayecto, Trayecto)>> = Mutex::default();
         let (_, y0, _, alto) = self.destino.marco;
         let mut g0 = 0;
         while g0 < grupos {
@@ -705,7 +741,9 @@ impl Interprete<'_> {
                 let mut lista = libres.lock().ok().and_then(|mut l| l.pop()).unwrap_or_default();
                 let (a, b) = ((g0 + k) * SUBS_TRAZO, ((g0 + k + 1) * SUBS_TRAZO).min(total));
                 let p = ini.partition_point(|&i| i <= a) - 1;
-                let (mut taller, mut poli, mut junto) = (Taller::default(), Trayecto::new(), Trayecto::new());
+                let (mut taller, mut poli, mut junto) = talleres.lock().ok().and_then(|mut t| t.pop()).unwrap_or_default();
+                poli.vaciar();
+                junto.vaciar();
                 let (t, r) = if b <= ini[p + 1] {
                     (&path[p].0, a - ini[p]..b - ini[p])
                 } else {
@@ -722,6 +760,9 @@ impl Interprete<'_> {
                     && let Some(g) = lista.geo(&poli, Regla::NoNulo)
                 {
                     lista.ops.push(Op::Pintar(g, Tinta::lisa(e.trazo.rgb, e.alfa_trazo * f as f32)));
+                }
+                if let Ok(mut t) = talleres.lock() {
+                    t.push((taller, poli, junto));
                 }
                 let indice = Indice::new(&lista, y0, alto);
                 if let Ok(mut s) = hechos[k].lock() {

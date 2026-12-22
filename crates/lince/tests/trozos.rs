@@ -29,11 +29,15 @@ fn pdf(contenidos: &[&str]) -> Vec<u8> {
     let f = p.obj("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>");
     let form = p.flujo(" /Type /XObject /Subtype /Form /BBox [0 0 30 30]", b"0 1 0 rg 0 0 20 10 re f");
     let c: String = contenidos.iter().map(|c| format!("{} 0 R ", p.flujo_flate(c.as_bytes()))).collect();
+    let oculta = p.obj("<< /Type /OCG /Name (oculta) >>");
     let pag = p.obj(format!(
-        "<< /Type /Page /Parent {pags} 0 R /MediaBox [0 0 {LADO} {LADO}] /Contents [{c}] /Resources << /Font << /F {f} 0 R >> /XObject << /X {form} 0 R >> /ExtGState << /G << /ca 0.5 /CA 0.25 /LW 3 >> >> >> >>"
+        "<< /Type /Page /Parent {pags} 0 R /MediaBox [0 0 {LADO} {LADO}] /Contents [{c}] /Resources << /Font << /F {f} 0 R >> /XObject << /X {form} 0 R >> /ExtGState << /G << /ca 0.5 /CA 0.25 /LW 3 >> >> /Properties << /O {oculta} 0 R >> >> >>"
     ));
     p.poner(pags, format!("<< /Type /Pages /Kids [{pag} 0 R] /Count 1 >>"));
-    p.poner(cat, format!("<< /Type /Catalog /Pages {pags} 0 R >>"));
+    p.poner(
+        cat,
+        format!("<< /Type /Catalog /Pages {pags} 0 R /OCProperties << /OCGs [{oculta} 0 R] /D << /OFF [{oculta} 0 R] >> >> >>"),
+    );
     p.terminar(cat)
 }
 
@@ -95,9 +99,13 @@ fn estado_texto_y_recortes() {
 
 #[test]
 fn lo_que_no_se_reparte_corta_la_cadena() {
-    let casos: [(&str, &str); 9] = [
+    let casos: [(&str, &str); 13] = [
         ("formulario", "q 1 0 0 1 50 50 cm /X Do Q\n"),
         ("contenido marcado", "/Span <</MCID 0>> BDC 3 3 20 20 re f EMC\n"),
+        ("capa oculta", "/OC /O BDC 1 0 0 rg 0 0 200 200 re f EMC\n"),
+        ("capa oculta con otro nombre", "/O#43 /O BDC 1 0 0 rg 0 0 200 200 re f EMC\n"),
+        ("capa oculta sin cerrar", "/Span BMC /OC /O BDC\n"),
+        ("EMC de más", "EMC EMC /OC /O BDC EMC EMC 0 1 0 rg\n"),
         ("imagen en línea", "q 20 0 0 20 9 9 cm BI /W 1 /H 1 /BPC 8 /CS /G ID \x55 EI Q\n"),
         ("Q de más", "Q Q Q Q Q Q Q Q 1 0 0 rg\n"),
         ("texto que recorta", "q BT /F 90 Tf 7 Tr 9 60 Td (Hola) Tj ET 0 0 200 200 re f Q\n"),
@@ -111,6 +119,23 @@ fn lo_que_no_se_reparte_corta_la_cadena() {
             iguales(que, &[&mezcla(7, |_, s, i| if i == cuando { s.push_str(raro) })]);
         }
     }
+}
+
+/// El contenido marcado que no oculta nada sí se reparte, con sus diccionarios.
+#[test]
+fn contenido_marcado_por_todas_partes() {
+    let s = mezcla(13, |z, s, _| match z.hasta(12) {
+        0 => s.push_str("/P <</MCID 7 /A [<</B (>> EMC)>> <4142>]>> BDC\n"),
+        1 => s.push_str("/Artifact BMC "),
+        2 | 3 => s.push_str("EMC\n"),
+        4 => s.push_str("/Punto MP /Punto <</X 1>> DP\n"),
+        _ => {}
+    });
+    iguales("marcas", &[&s]);
+    // Una capa oculta que se abre entre marcas de los primeros trozos y se cierra muchos después.
+    let (a, b) = s.split_at(s[..500_000].rfind('\n').expect("línea") + 1);
+    let c = b.find('\n').expect("línea") + 1;
+    iguales("oculta a lo largo", &[a, "/OC /O BDC\n", &b[..c], "EMC 1 0 0 rg 9 9 50 50 re f\n", &b[c..]]);
 }
 
 #[test]
