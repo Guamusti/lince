@@ -119,6 +119,11 @@ impl Documento {
         Ok(Imagen { ancho: wpx, alto: hpx, rgb, avisos })
     }
 
+    /// Devuelve los bytes de una imagen que ya no hace falta, para que la próxima página use su memoria. Es opcional.
+    pub fn reciclar(&self, bytes: Vec<u8>) {
+        self.fuentes.reciclar(bytes);
+    }
+
     /// Dibuja lo que se ve de la página `n` en una ventana de `ancho` × `alto` píxeles, con `m`
     /// (`[a b c d e f]`) de unidades de usuario a píxeles. Da RGBA de 8 bits sobre fondo blanco.
     pub fn dibujar_ventana(&self, n: usize, m: [f64; 6], ancho: u32, alto: u32, o: &Opciones) -> Resultado<(Vec<u8>, Avisos)> {

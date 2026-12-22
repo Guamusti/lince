@@ -300,7 +300,7 @@ impl<'a> Interprete<'a> {
         alto: usize,
     ) -> Self {
         let visible = Caja::new(0.0, 0.0, ancho as f64, alto as f64);
-        let destino = Destino::new((0, 0, ancho, alto));
+        let destino = Destino::pagina(ancho, alto, fuentes.talleres.clone());
         let ocultos = Arc::new(Ocultos::cargar(doc));
         Self::con(doc, Fuentes::new(fuentes), reparto, destino, Estado::new(base, visible), base, ocultos)
     }
@@ -1341,5 +1341,7 @@ pub fn dibujar_pagina<const N: usize>(
         it.avisos.insert("algún content stream no se pudo leer entero");
     }
     let avisos = std::mem::take(&mut it.avisos);
-    Ok((it.destino.bytes::<N>(reparto, it.fusion_fina)?, avisos))
+    let bytes = it.destino.bytes::<N>(reparto, it.fusion_fina);
+    fuentes.talleres.aligerar();
+    Ok((bytes?, avisos))
 }

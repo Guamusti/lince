@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use fuentes::{CMap, Codificacion, Contorno, Estilo, Programa, Seg, estandar, unicode_de, unicode_de_glifo};
-use raster::{Matriz, Punto, Regla, Trayecto, cobertura_de, vueltas_de};
+use raster::{Matriz, Punto, Regla, Talleres, Trayecto, cobertura_de, vueltas_de};
 use sintaxis::{Dic, Documento, Objeto, Ref};
 
 use crate::color::{entero, numeros};
@@ -506,17 +506,24 @@ fn tipo3(doc: &Documento, d: &Dic) -> Option<Tipo3> {
 }
 
 /// Lo que se conserva de una página a otra: las fuentes ya cargadas, que casi siempre son las mismas en todas, y
-/// los formularios que se repiten.
+/// los formularios que se repiten. Y la memoria de trabajo de los hilos: estrenarla en cada página cuesta más que pintar
+/// una sencilla.
 #[derive(Default)]
 pub struct CacheFuentes {
     fuentes: Mutex<HashMap<Ref, Option<Arc<Fuente>>>>,
     pub(crate) formas: CacheFormas,
+    pub(crate) talleres: Arc<Talleres>,
 }
 
 /// Fuentes que se guardan de una página a otra.
 const TOPE_FUENTES: usize = 48;
 
 impl CacheFuentes {
+    /// Devuelve los bytes de una página que ya no hace falta: la siguiente que se dibuje usará su memoria.
+    pub fn reciclar(&self, v: Vec<u8>) {
+        self.talleres.reciclar(v);
+    }
+
     /// Al empezar una página: si ya son muchas, se olvidan todas.
     pub fn aligerar(&self) {
         if let Ok(mut c) = self.fuentes.lock()

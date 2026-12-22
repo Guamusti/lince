@@ -3,21 +3,31 @@
 //! Dibujar una página reparte trabajo varias veces seguidas (descomprimir, interpretar, pintar), y crear y
 //! acabar los hilos cada vez cuesta más que dibujar una página normal. Mientras dura
 //! [`Ejecutor::con_equipo`] hay un equipo de hilos esperando trabajo; al acabar, todos han terminado.
+//!
+//! El equipo empieza siendo pequeño y crece si un reparto se alarga: en una página ligera, crear veinte hilos
+//! cuesta más que lo que ahorran, y además frenan a quien la está interpretando.
 
 // El trabajo que se reparte vive en la pila de quien lo reparte, y los hilos lo reciben por un puntero sin
 // tiempo de vida. Es lo único inseguro del módulo: véase `Equipo::repartir`.
 #![allow(unsafe_code)]
 
 use std::any::Any;
+use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, TryLockError};
 use std::thread::Scope;
+use std::time::{Duration, Instant};
 
 use sintaxis::{Ejecutor, Secuencial};
 
 /// Vueltas que un hilo sin trabajo espera despierto antes de dormirse: unas decenas de microsegundos.
 const VUELTAS: usize = 4000;
+/// Hilos con los que empieza el equipo, además del que reparte.
+const DE_ENTRADA: usize = 7;
+/// Si un reparto lleva este tiempo y aún quedan tareas, el equipo se completa: varias veces lo que cuesta crear
+/// un hilo.
+const PACIENCIA: Duration = Duration::from_micros(2000);
 
 #[derive(Clone, Copy)]
 struct Trabajo {
@@ -66,6 +76,21 @@ impl Equipo {
         }
     }
 
+    /// Mientras el equipo está a medias, el primer hilo no trabaja: vigila cada reparto y, si se alarga, crea
+    /// los hilos que faltan. No puede ser uno de los que trabajan, porque una sola tarea puede durar mucho.
+    fn vigilar(&self, n: usize) -> bool {
+        let antes = Instant::now();
+        while self.siguiente.load(Ordering::Relaxed) < n {
+            if antes.elapsed() >= PACIENCIA {
+                return true;
+            }
+            for _ in 0..50 {
+                std::hint::spin_loop();
+            }
+        }
+        false
+    }
+
     /// `false` si otro está repartiendo.
     fn repartir(&self, n: usize, f: &(dyn Fn(usize) + Sync)) -> bool {
         let _turno = match self.turno.try_lock() {
@@ -103,8 +128,9 @@ impl Equipo {
     }
 
     /// Lo que hace cada hilo del equipo hasta que se acaba.
-    fn esperar(&self) {
+    fn esperar<'s>(&'s self, s: &'s Scope<'s, '_>, k: usize, n: usize) {
         let mut vista = 0;
+        let mut vigia = k == 0 && n > DE_ENTRADA;
         loop {
             for _ in 0..VUELTAS {
                 if self.vez.load(Ordering::Acquire) != vista {
@@ -131,6 +157,10 @@ impl Equipo {
             };
             // SAFETY: este hilo está apuntado en `dentro`: quien reparte no vuelve hasta que se borre.
             let f = unsafe { &*t.f };
+            if vigia && self.vigilar(t.n) {
+                vigia = false;
+                self.alistar(s, DE_ENTRADA, DE_ENTRADA..n, n);
+            }
             let r = catch_unwind(AssertUnwindSafe(|| self.hacer(f, t.n)));
             let mut e = abrir(&self.estado);
             if let Err(p) = r {
@@ -145,15 +175,13 @@ impl Equipo {
         }
     }
 
-    /// Los hilos `k` y los que cuelgan de él: cada uno crea otros dos, para no crearlos todos en fila.
-    fn alistar<'s>(&'s self, s: &'s Scope<'s, '_>, k: usize, n: usize) {
+    /// El hilo `k` de los de `r` y los que cuelgan de él: cada uno crea otros dos, para no crearlos
+    /// todos en fila.
+    fn alistar<'s>(&'s self, s: &'s Scope<'s, '_>, k: usize, r: Range<usize>, n: usize) {
         s.spawn(move || {
-            for h in [2 * k + 1, 2 * k + 2] {
-                if h < n {
-                    self.alistar(s, h, n);
-                }
-            }
-            self.esperar();
+            let h = 2 * k + 1 - r.start;
+            (h..r.end).take(2).for_each(|h| self.alistar(s, h, r.clone(), n));
+            self.esperar(s, k, n);
         });
     }
 }
@@ -214,7 +242,8 @@ impl Ejecutor for Hilos {
         }
         abrir(&q.estado).acabar = false;
         let r = std::thread::scope(|s| {
-            q.alistar(s, 0, self.n - 1);
+            let n = self.n - 1;
+            q.alistar(s, 0, 0..n.min(DE_ENTRADA), n);
             let r = catch_unwind(AssertUnwindSafe(&mut *f));
             q.activo.store(false, Ordering::Release);
             // Quien aún reparta (otra página a la vez) acaba lo suyo: los hilos solo salen entre trabajos.
@@ -257,6 +286,24 @@ mod tests {
                 assert_eq!(suma(&h, 50), 1275);
             }
         }
+    }
+
+    #[test]
+    fn el_equipo_crece_si_un_reparto_se_alarga() {
+        let h = Hilos::new(24);
+        h.con_equipo(&mut || {
+            // Todas las tareas a la vez: hacen falta tantos hilos como tareas, y al principio no los hay.
+            let dentro = AtomicUsize::new(0);
+            h.para_cada(24, &|_| {
+                dentro.fetch_add(1, Ordering::SeqCst);
+                let antes = Instant::now();
+                while dentro.load(Ordering::SeqCst) < 24 {
+                    assert!(antes.elapsed() < Duration::from_secs(20), "faltan hilos");
+                    std::thread::yield_now();
+                }
+            });
+            assert_eq!(suma(&h, 100), 5050);
+        });
     }
 
     #[test]

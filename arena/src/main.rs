@@ -138,6 +138,7 @@ fn main() -> ExitCode {
                     eprintln!("no se pudo escribir {ppm}: {e}");
                     fallos = true;
                 }
+                doc.reciclar(img.rgb);
             }
             Ok(Err(e)) => {
                 error("pagina", Some(n), &e.0);

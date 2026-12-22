@@ -16,8 +16,8 @@ pub struct Destino {
     peso_previas: usize,
     /// Listas vacías, para reaprovechar su memoria.
     pub libres: Vec<Lista>,
-    /// Memoria de trabajo de los hilos, de un volcado a otro.
-    talleres: Talleres,
+    /// Memoria de trabajo de los hilos. La de una página sirve para las siguientes.
+    talleres: Arc<Talleres>,
     /// Píxeles que ocupa: x0, y0, ancho, alto.
     pub marco: (usize, usize, usize, usize),
     /// Lo ya pintado. Se reserva al primer volcado.
@@ -43,13 +43,18 @@ impl Destino {
             previas: Vec::new(),
             peso_previas: 0,
             libres: Vec::new(),
-            talleres: Talleres::default(),
+            talleres: Arc::default(),
             marco,
             capa: None,
             tope: TOPE_LISTA,
             celda: false,
             trozo: false,
         }
+    }
+
+    /// Para la página entera, con los talleres de las anteriores.
+    pub fn pagina(ancho: usize, alto: usize, talleres: Arc<Talleres>) -> Self {
+        Self { libres: talleres.listas(), talleres, ..Self::new((0, 0, ancho, alto)) }
     }
 
     /// Para un trozo de la página, que graba en `lista`.
@@ -193,7 +198,10 @@ impl Destino {
     /// polígonos que comparten un lado no dejen ver el fondo por él.
     pub fn bytes<const N: usize>(mut self, reparto: Reparto, sin_costuras: bool) -> Resultado<Vec<u8>> {
         self.cerrar();
-        pintar_en_bytes::<N>(self.capa, self.marco, &self.previas, &self.talleres, reparto, sin_costuras).ok_or_else(sin_memoria)
+        let v = pintar_en_bytes::<N>(self.capa, self.marco, &self.previas, &self.talleres, reparto, sin_costuras);
+        let usadas = self.previas.into_iter().filter_map(Arc::into_inner).map(|l| l.0);
+        self.talleres.guardar(usadas.chain(self.libres).chain([self.lista]));
+        v.ok_or_else(sin_memoria)
     }
 }
 
