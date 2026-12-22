@@ -121,14 +121,20 @@ impl Pintor for Continuo {
         if let Some(c) = &self.capa {
             de_capa(c, x0, y, sal);
         } else {
-            self.calcular(x0, y, sal);
+            self.calcular(x0, y, sal.len(), 1, sal);
         }
-        if let Some(f) = self.fondo {
-            for p in sal {
-                let a = p[3];
-                *p = [f[0] + (p[0] - f[0]) * a, f[1] + (p[1] - f[1]) * a, f[2] + (p[2] - f[2]) * a, 1.0];
+        self.con_fondo(sal);
+    }
+
+    fn bloque(&self, x0: usize, y0: usize, ancho: usize, alto: usize, sal: &mut [Px]) {
+        if let Some(c) = &self.capa {
+            for f in 0..alto {
+                de_capa(c, x0, y0 + f, &mut sal[f * ancho..(f + 1) * ancho]);
             }
+        } else {
+            self.calcular(x0, y0, ancho, alto, sal);
         }
+        self.con_fondo(sal);
     }
 }
 
@@ -148,29 +154,43 @@ pub fn de_capa(c: &Capa, x0: usize, y: usize, sal: &mut [Px]) {
 }
 
 impl Continuo {
-    fn calcular(&self, x0: usize, y: usize, sal: &mut [Px]) {
+    fn con_fondo(&self, sal: &mut [Px]) {
+        if let Some(f) = self.fondo {
+            for p in sal {
+                let a = p[3];
+                *p = [f[0] + (p[0] - f[0]) * a, f[1] + (p[1] - f[1]) * a, f[2] + (p[2] - f[2]) * a, 1.0];
+            }
+        }
+    }
+
+    fn calcular(&self, x0: usize, y0: usize, ancho: usize, alto: usize, sal: &mut [Px]) {
+        let total = ancho * alto;
         // Solo se evalúan los píxeles que caen dentro.
-        let mut donde: Vec<u32> = Vec::with_capacity(sal.len());
+        let mut donde: Vec<u32> = Vec::with_capacity(total);
         let dos = matches!(self.s.clase, Clase::Funcion(..));
-        let mut ent = vec![Vec::with_capacity(sal.len()); if dos { 2 } else { 1 }];
-        for i in 0..sal.len() {
-            let p = self.inv.aplicar(Punto::new((x0 + i) as f64 + 0.5, y as f64 + 0.5));
-            let t = match &self.s.clase {
-                Clase::Funcion(d, _) => {
-                    if p.x >= d[0] && p.x <= d[1] && p.y >= d[2] && p.y <= d[3] {
-                        ent[0].push(p.x);
-                        ent[1].push(p.y);
-                        donde.push(i as u32);
+        let mut ent = vec![Vec::with_capacity(total); if dos { 2 } else { 1 }];
+        for fy in 0..alto {
+            let y = (y0 + fy) as f64 + 0.5;
+            let base = fy * ancho;
+            for i in 0..ancho {
+                let p = self.inv.aplicar(Punto::new((x0 + i) as f64 + 0.5, y));
+                let t = match &self.s.clase {
+                    Clase::Funcion(d, _) => {
+                        if p.x >= d[0] && p.x <= d[1] && p.y >= d[2] && p.y <= d[3] {
+                            ent[0].push(p.x);
+                            ent[1].push(p.y);
+                            donde.push((base + i) as u32);
+                        }
+                        continue;
                     }
-                    continue;
+                    Clase::Axial(c, d, e) => axial(c, e, p).map(|t| d[0] + t * (d[1] - d[0])),
+                    Clase::Radial(c, d, e) => radial(c, e, p).map(|t| d[0] + t * (d[1] - d[0])),
+                    Clase::Malla(_) => None,
+                };
+                if let Some(t) = t {
+                    ent[0].push(t);
+                    donde.push((base + i) as u32);
                 }
-                Clase::Axial(c, d, e) => axial(c, e, p).map(|t| d[0] + t * (d[1] - d[0])),
-                Clase::Radial(c, d, e) => radial(c, e, p).map(|t| d[0] + t * (d[1] - d[0])),
-                Clase::Malla(_) => None,
-            };
-            if let Some(t) = t {
-                ent[0].push(t);
-                donde.push(i as u32);
             }
         }
         let mut comps = Vec::new();

@@ -11,6 +11,14 @@ use crate::{Caja, Matriz, Mezcla, Px, Punto, Regla, Trayecto};
 pub trait Pintor: Send + Sync {
     /// Color (sin premultiplicar) y alfa de los píxeles `x0..x0 + sal.len()` de la fila `y`.
     fn fila(&self, x0: usize, y: usize, sal: &mut [Px]);
+
+    /// Color de un rectángulo `ancho × alto` desde `(x0, y0)`, fila a fila. Quien evalúa funciones
+    /// costosas puede calcular el bloque entero de golpe.
+    fn bloque(&self, x0: usize, y0: usize, ancho: usize, alto: usize, sal: &mut [Px]) {
+        for f in 0..alto {
+            self.fila(x0, y0 + f, &mut sal[f * ancho..(f + 1) * ancho]);
+        }
+    }
 }
 
 /// Máscara suave: un factor por píxel.

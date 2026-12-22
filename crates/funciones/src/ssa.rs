@@ -15,7 +15,7 @@ use crate::bucle::{self, Bucle};
 use crate::maquina::Real;
 use crate::num::{Op, escalar};
 
-pub use crate::maquina::{Codigo, Reparto};
+pub use crate::maquina::{Codigo, Codigo32, Reparto};
 use crate::maquina::{Abstracta, Cod, TOPE_REGS};
 
 /// Un valor: un nodo, una constante o una entrada, según los dos bits de arriba.
@@ -312,7 +312,11 @@ impl Grafo {
         for (r, clase) in tramos {
             hechos.push(match clase {
                 Clase::F64 => Tramo::F64(self.recto(r, false, &cruces)?),
-                Clase::F32 => Tramo::F32(self.recto(r, true, &cruces)?),
+                Clase::F32 => {
+                    let r = self.recto(r, true, &cruces)?;
+                    let vivos: Vec<u16> = r.salen.iter().map(|&(reg, _)| reg).collect();
+                    Tramo::F32(Recto32 { codigo: r.codigo.a_f32(&vivos), entran: r.entran, salen: r.salen })
+                }
                 Clase::Bucle(b) => Tramo::Bucle(Bucle::new(&self, b, &cruces)?),
             });
         }
@@ -557,9 +561,33 @@ fn pasar<A, B: Copy>(d: &mut [A], s: &[B], f: impl Fn(B) -> A) {
     }
 }
 
+/// Un tramo f32 compacto: con pocos registros recorre las instrucciones por bloques en L1.
+struct Recto32 {
+    codigo: Codigo32,
+    entran: Vec<(usize, u16)>,
+    salen: Vec<(u16, usize)>,
+}
+
+impl Recto32 {
+    fn evaluar(&self, n: usize, valores: &mut [Vec<f64>]) {
+        const LOTE: usize = 8192;
+        let mut regs = self.codigo.registros(LOTE.min(n));
+        for ini in (0..n).step_by(LOTE) {
+            let m = LOTE.min(n - ini);
+            for &(v, r) in &self.entran {
+                pasar(&mut regs[r as usize][..m], &valores[v][ini..ini + m], f32::de);
+            }
+            self.codigo.correr(&mut regs, m);
+            for &(r, v) in &self.salen {
+                pasar(&mut valores[v][ini..ini + m], &regs[r as usize][..m], f32::a);
+            }
+        }
+    }
+}
+
 enum Tramo {
     F64(Recto),
-    F32(Recto),
+    F32(Recto32),
     Bucle(Bucle),
 }
 
@@ -586,7 +614,7 @@ impl Compilado {
     }
 
     pub fn evaluar(&self, n: usize, ent: &[Vec<f64>], sal: &mut [Vec<f64>]) {
-        const LOTE: usize = 4096;
+        const LOTE: usize = 16384;
         let mut valores = vec![vec![0.0; LOTE.min(n)]; self.valores];
         for ini in (0..n).step_by(LOTE) {
             let m = LOTE.min(n - ini);
@@ -596,7 +624,7 @@ impl Compilado {
             for t in &self.tramos {
                 match t {
                     Tramo::F64(r) => r.evaluar::<f64>(m, &mut valores),
-                    Tramo::F32(r) => r.evaluar::<f32>(m, &mut valores),
+                    Tramo::F32(r) => r.evaluar(m, &mut valores),
                     Tramo::Bucle(b) => b.evaluar(m, &mut valores),
                 }
             }

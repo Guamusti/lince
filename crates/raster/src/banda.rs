@@ -230,6 +230,57 @@ impl<'a> Banda<'a> {
             }
             let (i0, i1) = (x0 as usize, x1 as usize);
             let (f0, f1) = (x0.ceil() as usize, i1);
+            if let Some(ex) = tinta.extra.as_deref()
+                && let Some(p) = &ex.pintor
+                && v.3 > v.1 + 1
+            {
+                let (a0, a1) = (i0, (x1.ceil() as usize).min(v.2));
+                if a0 < a1 {
+                    let (bw, bh) = (a1 - a0, v.3 - v.1);
+                    t.colores.clear();
+                    t.colores.resize(bw * bh, [tinta.rgb[0], tinta.rgb[1], tinta.rgb[2], 1.0]);
+                    p.bloque(self.x0 + a0, self.y0 + v.1, bw, bh, &mut t.colores);
+                    let dx = self.x0;
+                    for y in v.1..v.3 {
+                        let h = r.y1.min((y + 1) as f64) - r.y0.max(y as f64);
+                        if h <= 0.0 {
+                            continue;
+                        }
+                        let h = if h > 1.0 - 1e-9 { 1.0 } else { h };
+                        let (e0, e1) = self.filas(y);
+                        let (ra, rb) = (a0.max(e0), a1.min(e1));
+                        if ra >= rb {
+                            continue;
+                        }
+                        self.volcar(y);
+                        let i0_px = y * self.ancho;
+                        let dy = self.y0 + y;
+                        let fila = &t.colores[(y - v.1) * bw..][..bw];
+                        for x in ra..rb {
+                            let cx = if f0 > i1 {
+                                x1 - x0
+                            } else if x < f0 {
+                                f0 as f64 - x0
+                            } else if x >= f1 {
+                                (x1 - f1 as f64).max(0.0)
+                            } else {
+                                1.0
+                            };
+                            let q = fila[x - a0];
+                            let mut al = (h * cx) as f32 * tinta.alfa * q[3];
+                            if al <= 0.0 {
+                                continue;
+                            }
+                            if let Some(m) = &ex.mascara {
+                                al *= m.en(dx + x, dy);
+                            }
+                            let f = self.fondo.as_ref().map(|f| f[i0_px + x]);
+                            componer(&mut self.px[i0_px + x], [q[0], q[1], q[2]], al, ex.mezcla, f);
+                        }
+                    }
+                }
+                return;
+            }
             for y in v.1..v.3 {
                 let h = r.y1.min((y + 1) as f64) - r.y0.max(y as f64);
                 if h <= 0.0 {
