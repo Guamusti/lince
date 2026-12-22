@@ -77,6 +77,21 @@ impl Estado {
         Estado { alfa_relleno: 1.0, alfa_trazo: 1.0, mezcla: Mezcla::Normal, mascara: None, ..o.clone() }
     }
 
+    /// Deja de compartir con otros intérpretes las cuentas que se tocan en cada operador.
+    pub fn separar(&mut self) {
+        self.texto.separar();
+        self.pluma = Arc::new(Pluma::clone(&self.pluma));
+        for c in [&mut self.relleno, &mut self.trazo] {
+            let e = match &*c.espacio {
+                Espacio::Gris => Espacio::Gris,
+                Espacio::Rgb => Espacio::Rgb,
+                Espacio::Cmyk => Espacio::Cmyk,
+                _ => continue,
+            };
+            c.espacio = Arc::new(e);
+        }
+    }
+
     /// Si un formulario se vería igual con uno que con otro (sin contar dónde cae).
     pub fn mismo_dibujo(&self, o: &Estado) -> bool {
         self.relleno.igual(&o.relleno)

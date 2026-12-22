@@ -482,6 +482,8 @@ impl<'a> Comun<'a> {
     /// Interpreta un trozo, que acaba donde `v`. `None` si no se puede aparte.
     fn trozo(&self, a: Arranque, corte: &Corte, v: &[u8], lista: Lista) -> Option<Hecho> {
         let mut it = self.interprete(a, lista);
+        it.estado.separar();
+        it.pila.iter_mut().for_each(|p| p.0.separar());
         if corte.abierto {
             it.cabecera = Cabecera::Espera;
         }

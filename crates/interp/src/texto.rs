@@ -13,9 +13,13 @@ use crate::fuente::{CacheFuentes, Dibujo, Fuente, Glifo, contornear};
 /// Aviso de texto que no se ve porque falta su fuente.
 pub const SIN_LETRA: &str = "letras de una fuente que no está en el fichero";
 
+/// Una fuente con su propia cuenta. La de dentro la comparten todos los hilos, y tocarla en cada operador de texto haría
+/// que se quitaran unos a otros la línea de caché donde está; la de fuera es de un solo intérprete.
+type Propia = Arc<Arc<Fuente>>;
+
 #[derive(Clone)]
 pub struct EstadoTexto {
-    fuente: Option<Arc<Fuente>>,
+    fuente: Option<Propia>,
     tam: f64,
     /// `Tc`, `Tw`, `Tz` (como fracción), `TL` y `Ts`.
     letra: f64,
@@ -37,12 +41,17 @@ impl EstadoTexto {
     pub fn recorta(&self) -> bool {
         self.modo >= 4
     }
+
+    /// Deja de compartir la cuenta de la fuente con otros intérpretes.
+    pub fn separar(&mut self) {
+        self.fuente = self.fuente.take().map(|f| Arc::new(Arc::clone(&*f)));
+    }
 }
 
 impl PartialEq for EstadoTexto {
     fn eq(&self, o: &Self) -> bool {
         let misma = match (&self.fuente, &o.fuente) {
-            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (Some(a), Some(b)) => Arc::ptr_eq(&**a, &**b),
             (a, b) => a.is_none() && b.is_none(),
         };
         let n = |e: &Self| (e.tam, e.letra, e.palabra, e.ancho, e.linea, e.sube, e.modo);
@@ -68,8 +77,8 @@ pub struct Fuentes<'a> {
     partes: Vec<Parte>,
     /// Caché por nombre de recurso para los `/Resources` vigentes (evita rebuscar en cada `Tf`).
     rec_actual: Option<Arc<Objeto>>,
-    por_nombre: HashMap<Nombre, Option<Arc<Fuente>>>,
-    ultima: Option<(Nombre, Option<Arc<Fuente>>)>,
+    por_nombre: HashMap<Nombre, Option<Propia>>,
+    ultima: Option<(Nombre, Option<Propia>)>,
 }
 
 impl<'a> Fuentes<'a> {
@@ -211,7 +220,7 @@ impl Escrito {
 
 impl Interprete<'_> {
     pub fn poner_fuente(&mut self, f: &Objeto, tam: f64) {
-        let fuente = self.fuentes.cache.abrir(self.doc, f);
+        let fuente = self.fuentes.cache.abrir(self.doc, f).map(Arc::new);
         if fuente.is_none() {
             self.avisos.insert("fuente que no se puede leer");
         }
@@ -256,7 +265,7 @@ impl Interprete<'_> {
         let fuente = if let Some(f) = self.fuentes.por_nombre.get(&nombre) {
             f.clone()
         } else {
-            let f = self.recurso(b"Font", nombre.bytes()).and_then(|o| self.fuentes.cache.abrir(self.doc, &o));
+            let f = self.recurso(b"Font", nombre.bytes()).and_then(|o| self.fuentes.cache.abrir(self.doc, &o)).map(Arc::new);
             self.fuentes.por_nombre.insert(nombre.clone(), f.clone());
             f
         };
