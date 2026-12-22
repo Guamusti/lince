@@ -1041,6 +1041,13 @@ impl<'a> Interprete<'a> {
                         i += 1;
                     }
                 }
+                b'[' if !self.oculta => {
+                    // `[(…) n (…)] TJ` con cadenas sin rarezas: se escribe sin reservar nada.
+                    let Some(fin) = self.partes_simples(&v[i..], v.len() - tope) else { return Ok(i) };
+                    self.mostrar_partes(&v[i..], true)?;
+                    self.ops.limpiar();
+                    i += fin;
+                }
                 b'(' => {
                     // Cadena literal simple (sin escapes, paréntesis anidados ni CR).
                     let mut j = i + 1;

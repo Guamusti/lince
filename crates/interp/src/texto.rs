@@ -7,7 +7,7 @@ use std::sync::Arc;
 use raster::{Caja, Matriz, Menudo, Mezcla, Regla, Trayecto};
 use sintaxis::{Nombre, Objeto, Resultado};
 
-use crate::contenido::Interprete;
+use crate::contenido::{Interprete, es_regular, numero};
 use crate::fuente::{CacheFuentes, Dibujo, Fuente, Glifo, contornear};
 
 /// Aviso de texto que no se ve porque falta su fuente.
@@ -64,6 +64,8 @@ pub struct Fuentes<'a> {
     cache: &'a CacheFuentes,
     t: Objetivo,
     escrito: Escrito,
+    /// Lo que hay en el array de un `TJ` sencillo.
+    partes: Vec<Parte>,
     /// Caché por nombre de recurso para los `/Resources` vigentes (evita rebuscar en cada `Tf`).
     rec_actual: Option<Arc<Objeto>>,
     por_nombre: HashMap<Nombre, Option<Arc<Fuente>>>,
@@ -82,6 +84,7 @@ impl<'a> Fuentes<'a> {
             cache,
             t: Objetivo::default(),
             escrito: Escrito::default(),
+            partes: Vec::new(),
             rec_actual: None,
             por_nombre: HashMap::new(),
             ultima: None,
@@ -93,6 +96,12 @@ impl<'a> Fuentes<'a> {
     pub fn cache(&self) -> &'a CacheFuentes {
         self.cache
     }
+}
+
+/// Un elemento del array de `TJ`; las cadenas, por dónde están en el contenido.
+enum Parte {
+    Numero(f64),
+    Cadena(usize, usize),
 }
 
 /// Lo que lleva pintado un operador de texto.
@@ -318,40 +327,99 @@ impl Interprete<'_> {
     /// Ruta directa de `Tj` desde una rebanada del búfer del content stream, sin reservar `Vec<u8>`.
     pub fn mostrar_cadena(&mut self, bytes: &[u8], ver: bool) -> Resultado<()> {
         let Some(f) = self.estado.texto.fuente.clone() else { return Ok(()) };
+        self.mostrar_con(|t, s| t.cadena(&f, bytes, ver, s))
+    }
+
+    /// Lee en `partes` un array de números y cadenas simples seguido de `TJ`, y da dónde acaba. `None` si no es eso
+    /// o si no quedan más de `margen` bytes detrás.
+    pub fn partes_simples(&mut self, v: &[u8], margen: usize) -> Option<usize> {
+        let tope = v.len().checked_sub(margen)?;
+        let partes = &mut self.fuentes.partes;
+        partes.clear();
+        let mut i = 1;
+        while i < tope {
+            match v[i] {
+                b' ' | b'\n' | b'\r' | b'\t' => i += 1,
+                b'0'..=b'9' | b'-' | b'+' | b'.' => {
+                    let (x, n) = numero(&v[i..i + 40])?;
+                    partes.push(Parte::Numero(x));
+                    i += n;
+                }
+                b'(' => {
+                    let n = v[i + 1..tope].iter().position(|c| matches!(c, b')' | b'(' | b'\\' | b'\r'))?;
+                    if v[i + 1 + n] != b')' {
+                        return None;
+                    }
+                    partes.push(Parte::Cadena(i + 1, i + 1 + n));
+                    i += n + 2;
+                }
+                b']' => {
+                    i += 1;
+                    while i < tope && matches!(v[i], b' ' | b'\n' | b'\r' | b'\t') {
+                        i += 1;
+                    }
+                    return (i < tope && v[i..].starts_with(b"TJ") && !es_regular(v[i + 2])).then_some(i + 2);
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// `TJ` con lo que ha leído [`Self::partes_simples`] de `v`.
+    pub fn mostrar_partes(&mut self, v: &[u8], ver: bool) -> Resultado<()> {
+        let Some(f) = self.estado.texto.fuente.clone() else { return Ok(()) };
+        let partes = std::mem::take(&mut self.fuentes.partes);
+        let r = self.mostrar_con(|t, s| {
+            for p in &partes {
+                match *p {
+                    Parte::Numero(n) => t.separar(&f, n, s),
+                    Parte::Cadena(a, b) => t.cadena(&f, &v[a..b], ver, s)?,
+                }
+                if s.montadas {
+                    break;
+                }
+            }
+            Ok(())
+        });
+        self.fuentes.partes = partes;
+        r
+    }
+
+    /// Escribe con `f` todo lo de un operador, que es un solo path: las letras que se montan no se pintan dos veces.
+    fn mostrar_con(&mut self, f: impl Fn(&mut Self, &mut Escrito) -> Resultado<()>) -> Resultado<()> {
+        // Una celda se repetirá a otra escala, y ahí no se sabe qué cabe en un píxel.
         let motear = self.estado.texto.modo == 0 && self.estado.recto && !self.destino.celda;
         let mut s = std::mem::take(&mut self.fuentes.escrito);
         s.limpiar(motear);
         let tm = self.fuentes.t.tm;
-        self.cadena(&f, bytes, ver, &mut s)?;
+        f(self, &mut s)?;
         if s.montadas {
             self.fuentes.t.tm = tm;
             s.limpiar(false);
-            self.cadena(&f, bytes, ver, &mut s)?;
+            f(self, &mut s)?;
         }
         let r = self.pintar_escrito(&mut s);
         self.fuentes.escrito = s;
         r
     }
 
+    /// Un número de `TJ`.
+    fn separar(&mut self, f: &Fuente, v: f64, t: &mut Escrito) {
+        if v.is_finite() {
+            let e = &self.estado.texto;
+            let d = -v / 1000.0 * e.tam;
+            let (dx, dy) = if f.vertical() { (0.0, d) } else { (d * e.ancho, 0.0) };
+            self.fuentes.t.avanzar(dx, dy);
+            t.pos = (t.pos.0 + dx, t.pos.1 + dy);
+        }
+    }
+
     /// `Tj` y `TJ`: el último operando es la cadena o el array.
     fn mostrar(&mut self, ver: bool) -> Resultado<()> {
         let Some(o) = self.ops.objs.pop() else { return Ok(()) };
         let Some(f) = self.estado.texto.fuente.clone() else { return Ok(()) };
-        // Todo lo de un operador es un solo path: las letras que se montan no se pintan dos veces.
-        // Una celda se repetirá a otra escala, y ahí no se sabe qué cabe en un píxel.
-        let motear = self.estado.texto.modo == 0 && self.estado.recto && !self.destino.celda;
-        let mut s = std::mem::take(&mut self.fuentes.escrito);
-        s.limpiar(motear);
-        let tm = self.fuentes.t.tm;
-        self.escribir(&f, &o, ver, &mut s)?;
-        if s.montadas {
-            self.fuentes.t.tm = tm;
-            s.limpiar(false);
-            self.escribir(&f, &o, ver, &mut s)?;
-        }
-        let r = self.pintar_escrito(&mut s);
-        self.fuentes.escrito = s;
-        r
+        self.mostrar_con(|t, s| t.escribir(&f, &o, ver, s))
     }
 
     fn pintar_escrito(&mut self, s: &mut Escrito) -> Resultado<()> {
@@ -411,12 +479,8 @@ impl Interprete<'_> {
                     match x {
                         Objeto::Cadena(s) => self.cadena(f, s, ver, t)?,
                         x => {
-                            if let Some(v) = x.como_numero().filter(|v| v.is_finite()) {
-                                let e = &self.estado.texto;
-                                let d = -v / 1000.0 * e.tam;
-                                let (dx, dy) = if f.vertical() { (0.0, d) } else { (d * e.ancho, 0.0) };
-                                self.fuentes.t.avanzar(dx, dy);
-                                t.pos = (t.pos.0 + dx, t.pos.1 + dy);
+                            if let Some(v) = x.como_numero() {
+                                self.separar(f, v, t);
                             }
                         }
                     }

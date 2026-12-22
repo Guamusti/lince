@@ -28,7 +28,7 @@ const MINIMO: usize = 32 << 10;
 /// Lo que se junta antes de repartir.
 const LOTE: usize = 16 << 20;
 /// Tamaño de los trozos: el contenido entre 64, entre estos límites. No depende de los hilos.
-const TROZO: (usize, usize) = (6 << 10, 1 << 20);
+const TROZO: (usize, usize) = (6 << 10, 256 << 10);
 /// Trozos que se interpretan antes de poner sus listas en la página.
 const TANDA: usize = 64;
 /// Veces que se vuelve a probar con trozos después de algo que no se puede trocear.
