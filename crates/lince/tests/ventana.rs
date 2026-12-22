@@ -17,9 +17,9 @@ fn documento() -> (Documento, u32) {
     let mut p = Pdf::new();
     let cat = p.reservar();
     let pags = p.reservar();
-    let capa = p.obj("<< /Type /OCG /Name (Capa) >>".to_string());
+    let capa = p.obj("<< /Type /OCG /Name (Capa) >>");
     let ap = p.flujo(" /Type /XObject /Subtype /Form /BBox [0 0 20 20]", b"1 0 0 rg 0 0 20 20 re f");
-    let padre = p.obj("<< /FT /Sig /T (firma) >>".to_string());
+    let padre = p.obj("<< /FT /Sig /T (firma) >>");
     let campo = p.obj(format!(
         "<< /Type /Annot /Subtype /Widget /FT /Tx /T (a) /F 4 /Rect [{CAMPO} 10 {} 30] /AP << /N {ap} 0 R >> >>",
         CAMPO + 20

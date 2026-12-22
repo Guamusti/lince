@@ -12,9 +12,16 @@ use std::sync::Arc;
 
 use lince::{Documento, Error, Fuente, Opciones, Ref, Resultado, Secuencial};
 
+#[cfg(target_arch = "wasm32")]
 #[link(wasm_import_module = "lince")]
 unsafe extern "C" {
     fn leer(doc: u32, desde: f64, p: *mut u8, largo: usize) -> usize;
+}
+
+/// Fuera del navegador no hay quien lea: solo sirve para que el proyecto entero compile.
+#[cfg(not(target_arch = "wasm32"))]
+unsafe fn leer(_doc: u32, _desde: f64, _donde: *mut u8, _largo: usize) -> usize {
+    0
 }
 
 struct Remota {
