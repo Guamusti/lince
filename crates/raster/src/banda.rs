@@ -78,7 +78,9 @@ impl<'a> Banda<'a> {
 
     /// Ventana en la que se puede pintar.
     fn ventana(&self) -> (usize, usize, usize, usize) {
-        self.niveles.last().map_or((0, 0, self.ancho, self.alto), |n| (n.x0, n.y0, n.x1, n.y1))
+        self.niveles.last().map_or((0, 0, self.ancho, self.alto), |n| {
+            if n.vivas == 0 { (0, 0, 0, 0) } else { (n.x0, n.y0, n.x1, n.y1) }
+        })
     }
 
     /// Parte de la ventana que toca una caja en píxeles de la banda.
@@ -361,6 +363,9 @@ impl<'a> Banda<'a> {
     }
 
     fn recortar(&mut self, t: &mut Taller, lista: &Lista, g: Option<(&Geo, Regla)>, caja: &Caja, m: Option<&Matriz>) {
+        if self.niveles.last().is_some_and(|n| n.vivas == 0) {
+            return; // ya no queda nada visible en esta banda
+        }
         let rect = match g {
             Some((g, _)) => self.rect(lista, g, m),
             None => Some(*caja),
@@ -380,8 +385,40 @@ impl<'a> Banda<'a> {
         let v = (n.x0, n.y0, n.x1, n.y1);
         let alto = v.3 - v.1;
         if n.vivas > 0 {
+            let f_ini = n.filas.iter().position(|f| f.0 < f.1).unwrap_or(alto);
+            let f_fin = n.filas.iter().rposition(|f| f.0 < f.1).map_or(f_ini, |f| f + 1);
+            let fuera = f_ini >= f_fin
+                || caja.x1 <= v.0 as f64
+                || caja.x0 >= v.2 as f64
+                || caja.y1 <= (v.1 + f_ini) as f64
+                || caja.y0 >= (v.1 + f_fin) as f64;
+            if fuera {
+                for f in f_ini..f_fin {
+                    let y = v.1 + f;
+                    let fila = &self.px[y * self.ancho..][..self.ancho];
+                    let pend = self.pend[y];
+                    n.vaciar_fila(f, |x| match pend {
+                        Some(p) if x >= p.a as usize && x < p.b as usize => [p.c[0], p.c[1], p.c[2], 1.0],
+                        _ => fila[x],
+                    });
+                    if let Some(p) = &mut self.pend[y]
+                        && n.prof == self.prof
+                        && p.a as usize >= n.x0
+                        && p.b as usize <= n.x1
+                    {
+                        self.pend[y] = None;
+                    }
+                }
+                self.niveles.push(n);
+                return;
+            }
             match (rect, g) {
                 (Some(r), _) => t.corte.rect((r.x0, r.x1), (r.y0, r.y1), v.1, alto),
+                (None, Some((g, _))) if g.forma == Forma::Convexa && m.is_none() => {
+                    if let Some(pts) = lista.subs(g).next() {
+                        t.corte.convexa(pts, self.x0 as f64, (self.y0 + v.1) as f64, f_ini, f_fin, alto);
+                    }
+                }
                 (None, Some((g, regla))) => {
                     // Las x quedan relativas a la banda.
                     self.cargar(&mut t.esc, lista, g, m, (0, v.1, v.2, v.3), false);
@@ -389,7 +426,7 @@ impl<'a> Banda<'a> {
                 }
                 _ => {}
             }
-            for f in 0..alto {
+            for f in f_ini..f_fin {
                 let y = v.1 + f;
                 let fila = &self.px[y * self.ancho..][..self.ancho];
                 let pend = self.pend[y];
@@ -779,16 +816,36 @@ fn filas_de(lista: &Lista, op: &Op) -> Option<(f64, f64)> {
 /// Las operaciones que tocan cada banda, por orden, y si alguna pinta.
 fn por_bandas(lista: &Lista, y0: usize, alto: usize) -> Vec<(Vec<u32>, bool)> {
     let n = alto.div_ceil(FILAS);
-    let mut v: Vec<(Vec<u32>, bool)> = vec![(Vec::new(), false); n];
-    for (i, op) in lista.ops.iter().enumerate() {
-        let filas = filas_de(lista, op);
-        let (a, b) = filas.map_or((0, n), |(a, b)| {
+    let mut pinta = vec![false; n];
+    let mut rangos: Vec<(u32, u32)> = Vec::with_capacity(lista.ops.len());
+    for op in &lista.ops {
+        if let Some((a, b)) = filas_de(lista, op) {
             let y = |v: f64| ((v - y0 as f64) / FILAS as f64).clamp(-1.0, n as f64 + 1.0);
-            (y(a).floor().max(0.0) as usize, (y(b).floor() + 1.0).max(0.0) as usize)
-        });
-        for (v, pinta) in &mut v[a.min(n)..b.min(n)] {
-            v.push(i as u32);
-            *pinta |= filas.is_some();
+            let a = (y(a).floor().max(0.0) as usize).min(n);
+            let b = ((y(b).floor() + 1.0).max(0.0) as usize).min(n);
+            for p in &mut pinta[a..b] {
+                *p = true;
+            }
+            rangos.push((a as u32, b as u32));
+        } else {
+            rangos.push((0, u32::MAX));
+        }
+    }
+    let activas: Vec<usize> = (0..n).filter(|&k| pinta[k]).collect();
+    let mut v: Vec<(Vec<u32>, bool)> = (0..n).map(|k| (Vec::new(), pinta[k])).collect();
+    if activas.is_empty() {
+        return v;
+    }
+    for (i, &(a, b)) in rangos.iter().enumerate() {
+        let i = i as u32;
+        if b == u32::MAX {
+            for &k in &activas {
+                v[k].0.push(i);
+            }
+        } else {
+            for (bv, _) in &mut v[a as usize..b as usize] {
+                bv.push(i);
+            }
         }
     }
     v
@@ -870,10 +927,14 @@ pub fn pintar_en_bytes<const N: usize>(
                 b.terminar(t);
             }
             for (s, p) in sal.as_chunks_mut::<N>().0.iter_mut().zip(&px) {
+                if *p == [0.0; 4] {
+                    continue;
+                }
                 let f = 1.0 - p[3];
-                // El alfa sale 1, que es lo que toca sobre un fondo opaco.
-                let v = p.map(|v| ((v + f).clamp(0.0, 1.0) * 255.0 + 0.5) as i32 as u8);
-                s.copy_from_slice(&v[..N]);
+                // El alfa queda en 255 (ya inicializado), que es lo que toca sobre fondo opaco.
+                for k in 0..N.min(3) {
+                    s[k] = ((p[k] + f).clamp(0.0, 1.0) * 255.0 + 0.5) as i32 as u8;
+                }
             }
             t.px = px;
         });

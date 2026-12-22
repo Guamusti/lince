@@ -79,7 +79,13 @@ impl Caja {
         ]
     }
     /// Caja de la imagen de esta por una matriz.
+    #[inline]
     pub fn por(&self, m: &Matriz) -> Caja {
+        if m.b == 0.0 && m.c == 0.0 && self.x0 <= self.x1 && self.y0 <= self.y1 {
+            let (ax, bx) = (m.a * self.x0 + m.e, m.a * self.x1 + m.e);
+            let (ay, by) = (m.d * self.y0 + m.f, m.d * self.y1 + m.f);
+            return Caja::new(ax.min(bx), ay.min(by), ax.max(bx), ay.max(by));
+        }
         let mut c = Caja::VACIA;
         for p in self.esquinas() {
             c.meter(m.aplicar(p));

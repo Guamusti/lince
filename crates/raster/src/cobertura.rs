@@ -264,7 +264,7 @@ impl Escaner {
             // Tantas aristas que casi todas las filas serán densas: sin listas por fila.
             self.compactar(alto);
             for f in 0..alto {
-                self.fila_densa(f as f64, regla, ancho);
+                self.fila_densa(f, regla, ancho);
                 if mixta {
                     juntar(&mut self.acc[f * fila..][..fila], &mut self.cob[..ancho]);
                 }
@@ -307,7 +307,7 @@ impl Escaner {
                 if self.compactas.iter().all(Vec::is_empty) {
                     self.compactar(alto);
                 }
-                self.fila_densa(f as f64, regla, ancho);
+                self.fila_densa(f, regla, ancho);
                 if mixta {
                     juntar(&mut self.acc[k * fila..][..fila], &mut self.cob[..ancho]);
                 }
@@ -437,24 +437,27 @@ impl Escaner {
     /// Aristas para las filas densas, en poca memoria: x (en casillas) en `y0`, avance de x por línea
     /// de muestreo, `y0` e `y1`, ya cortadas a la banda. Primero las que bajan y luego las que suben.
     fn compactar(&mut self, alto: usize) {
+        let k = SUB_X as f64;
+        let inv_l = k / LINEAS as f64;
         for e in &self.aristas {
             let y0 = e.y0.max(0.0);
             let y1 = e.y1.min(alto as f64);
-            let k = SUB_X as f64;
-            let v = [e.x(y0) * k + 0.5, e.m * k / LINEAS as f64, y0, y1].map(|v| v as f32);
+            let v = [e.x(y0) * k + 0.5, e.m * inv_l, y0, y1].map(|v| v as f32);
             self.compactas[(e.dir < 0) as usize].push(v);
         }
     }
 
-    fn fila_densa(&mut self, y: f64, regla: Regla, w: usize) {
+    fn fila_densa(&mut self, f: usize, regla: Regla, w: usize) {
         // Una tira de casillas por línea de muestreo. Cada arista se lee una vez y marca todas las
         // líneas que cruza en la fila.
         let n = w * SUB_X;
         let tira = n + 1;
-        self.delta.resize(tira * LINEAS, 0);
+        if self.delta.len() < tira * LINEAS {
+            self.delta.resize(tira * LINEAS, 0);
+        }
         let tope = n as f32;
         let ult = (LINEAS - 1) as f32;
-        let yl = y as f32;
+        let yl = f as f32;
         // La posición de una arista en unidades de línea de muestreo desde el principio de la fila.
         for (lista, dir) in self.compactas.iter().zip([1i16, -1]) {
             for &[x0, m, y0, y1] in lista {
@@ -467,29 +470,51 @@ impl Escaner {
                 let b = (y1.ceil() as usize).min(LINEAS);
                 let mut x = x0 + m * (a - y0);
                 for l in a as usize..b {
-                    let c = x.clamp(0.0, tope) as usize;
-                    let d = &mut self.delta[l * tira + c];
-                    *d = d.wrapping_add(dir);
+                    if x < tope {
+                        let c = x.max(0.0) as usize;
+                        if c < n {
+                            let d = &mut self.delta[l * tira + c];
+                            *d = d.wrapping_add(dir);
+                        }
+                    }
                     x += m;
                 }
             }
         }
         self.cob[..w].fill(0.0);
-        for t in self.delta.chunks_exact_mut(tira) {
-            let mut v = 0i16;
-            for (c, bloque) in self.cob[..w].iter_mut().zip(t[..n].as_chunks_mut::<SUB_X>().0) {
-                let mut m = 0u32;
-                for d in bloque.iter_mut() {
-                    v = v.wrapping_add(*d);
-                    *d = 0;
-                    m += regla.dentro(v as i32) as u32;
-                }
-                *c += m as f32;
-            }
-            t[n] = 0;
+        let delta = &mut self.delta[..tira * LINEAS];
+        match regla {
+            Regla::NoNulo => sumar_densa::<false>(delta, tira, n, &mut self.cob[..w]),
+            Regla::ParImpar => sumar_densa::<true>(delta, tira, n, &mut self.cob[..w]),
         }
         for c in &mut self.cob[..w] {
             *c *= 1.0 / (SUB_X * LINEAS) as f32;
+        }
+    }
+}
+
+/// Suma acumulada de todas las líneas de muestreo densas, saltando los bloques sin ningún cruce.
+fn sumar_densa<const PAR_IMPAR: bool>(delta: &mut [i16], tira: usize, n: usize, cob: &mut [f32]) {
+    for t in delta.chunks_exact_mut(tira) {
+        let mut v = 0i16;
+        for (c, bloque) in cob.iter_mut().zip(t[..n].as_chunks_mut::<SUB_X>().0) {
+            let mut or = 0i16;
+            for &d in bloque.iter() {
+                or |= d;
+            }
+            if or == 0 {
+                if if PAR_IMPAR { v & 1 != 0 } else { v != 0 } {
+                    *c += SUB_X as f32;
+                }
+                continue;
+            }
+            let mut m = 0u32;
+            for &d in bloque.iter() {
+                v = v.wrapping_add(d);
+                m += if PAR_IMPAR { (v & 1) as u32 } else { (v != 0) as u32 };
+            }
+            bloque.fill(0);
+            *c += m as f32;
         }
     }
 }

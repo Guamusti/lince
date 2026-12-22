@@ -5,7 +5,7 @@
 //! se ve en cada una de sus partes.
 
 use crate::cobertura::Arista;
-use crate::{Px, Regla};
+use crate::{Punto, Px, Regla};
 
 /// Subfilas por fila de píxeles.
 pub const SUBS: usize = 16;
@@ -154,6 +154,44 @@ impl Corte {
         }
         self.enteras.clear();
         self.enteras.extend(self.pesos.chunks(SUBS).map(|p| p.iter().all(|&p| p == 1.0)));
+    }
+
+    /// Corte por un polígono convexo ya en píxeles, sin construir la lista de aristas.
+    /// Solo rellena las filas vivas `f_ini..f_fin`.
+    pub fn convexa(&mut self, pts: &[Punto], ox: f64, oy: f64, f_ini: usize, f_fin: usize, alto: usize) {
+        let n = alto * SUBS;
+        let k = SUBS as f64;
+        self.pesos.clear();
+        self.subs.limpiar();
+        self.subs.lo.resize(n, f32::INFINITY);
+        self.subs.hi.resize(n, f32::NEG_INFINITY);
+        let (s_ini, s_fin) = (f_ini * SUBS, f_fin * SUBS);
+        let (y_min, y_max) = (oy + f_ini as f64, oy + f_fin as f64);
+        let len = pts.len();
+        if len < 2 {
+            return;
+        }
+        let mut p = pts[len - 1];
+        for &q in pts {
+            if !((p.y <= y_min && q.y <= y_min) || (p.y >= y_max && q.y >= y_max)) && p.y != q.y {
+                let (p0, p1) = if p.y < q.y { (p, q) } else { (q, p) };
+                let y0 = p0.y - oy;
+                let y1 = p1.y - oy;
+                let a = ((y0 * k - 0.5).ceil().max(s_ini as f64) as usize).min(s_fin);
+                let b = ((y1 * k - 0.5).ceil().max(s_ini as f64) as usize).min(s_fin);
+                if a < b {
+                    let m = (p1.x - p0.x) / (p1.y - p0.y);
+                    let paso = m / k;
+                    let x = (p0.x - ox) + m * ((a as f64 + 0.5) / k - y0);
+                    for (i, (lo, hi)) in self.subs.lo[a..b].iter_mut().zip(&mut self.subs.hi[a..b]).enumerate() {
+                        let v = (x + paso * i as f64) as f32;
+                        *lo = lo.min(v);
+                        *hi = hi.max(v);
+                    }
+                }
+            }
+            p = q;
+        }
     }
 
     /// Corte por un path: sus aristas, con y relativa a la primera fila de la ventana.
@@ -330,6 +368,39 @@ impl Nivel {
             self.c[..n].fill(1.0);
         }
         libres.0.push((self.c, self.fuera));
+    }
+
+    /// Deja la fila `f` vacía, apartando en `fuera` todo lo que aún quedaba dentro.
+    pub fn vaciar_fila(&mut self, f: usize, dentro: impl Fn(usize) -> Px) {
+        let (e0, e1) = self.filas[f];
+        if e0 >= e1 {
+            return;
+        }
+        let w = self.x1 - self.x0;
+        let base = f * w;
+        anotar(&mut self.cambios[f], e0, e1);
+        for x in e0..e1 {
+            let i = base + x - self.x0;
+            let d = self.c[i];
+            if d > 0.0 {
+                let p = dentro(x);
+                let q = &mut self.fuera[i];
+                for k in 0..4 {
+                    q[k] += d * p[k];
+                }
+                self.c[i] = 0.0;
+            }
+        }
+        let r = f * SUBS..(f + 1) * SUBS;
+        self.subs.lo[r.clone()].fill(0.0);
+        self.subs.hi[r.clone()].fill(0.0);
+        if !self.subs.mas.is_empty() {
+            for m in &mut self.subs.mas[r] {
+                *m = None;
+            }
+        }
+        self.filas[f] = (e0, e0);
+        self.vivas -= 1;
     }
 
     /// Fila `f` de la ventana: corta con `corte` y aparta en `fuera` lo que se pierde. `dentro(x)` da
