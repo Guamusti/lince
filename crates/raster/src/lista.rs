@@ -2,6 +2,7 @@
 
 use std::sync::{Arc, Mutex, OnceLock};
 
+use crate::banda::Reparto;
 use crate::simple::vueltas;
 use crate::tabla::Tabla;
 use crate::{Caja, Matriz, Mezcla, Px, Punto, Regla, Trayecto};
@@ -143,7 +144,16 @@ pub struct Lista {
     pub funde: bool,
     /// Bytes de lo que cuelga de las operaciones (listas y capas de los grupos).
     pub anidado: usize,
+    /// Paths que quizá sean simples y aún no se han mirado: primer punto, y primer y último de sus `fines`.
+    pub dudosos: Vec<[u32; 3]>,
 }
+
+/// Puntos que mira cada hilo de una vez en [`Lista::mirar`].
+const LOTE: usize = 1 << 16;
+/// Con tantos puntos perdidos en paths que no eran simples (menos los que sí) se deja de mirar: donde abundan,
+/// como en los trazos con uniones redondas, la prueba cuesta más de lo que ahorra. Los que no se miran devuelven
+/// un poco de crédito, así que se vuelve a probar de vez en cuando. El dibujo es el mismo.
+const TOPE_PERDIDO: usize = 1 << 13;
 
 /// Puntos de un path hasta los que se mira si es simple.
 const TOPE_SIMPLE: usize = 1 << 14;
@@ -257,24 +267,73 @@ impl Lista {
         } else {
             Forma::General
         };
-        // Lo que no se cruza ni se solapa se suma sin más. Averiguarlo cuesta menos que una banda por el
-        // camino general.
         if forma == Forma::General && self.vueltas.len() <= sub0 && self.pts.len() - pt0 <= TOPE_SIMPLE {
-            let v = vueltas(self.pts[pt0..].len(), {
-                let mut ini = pt0;
-                let pts = &self.pts;
-                self.fines[sub0..].iter().map(move |&f| {
-                    let s = &pts[ini..f as usize];
-                    ini = f as usize;
-                    s
-                })
-            });
-            if v != 0 {
-                self.vueltas.resize(sub0, 0);
-                self.vueltas.resize(self.fines.len(), v);
-            }
+            self.dudosos.push([pt0 as u32, sub0 as u32, self.fines.len() as u32]);
         }
         Some(Geo { sub0: sub0 as u32, sub1: self.fines.len() as u32, pt0: pt0 as u32, regla, forma, caja })
+    }
+
+    /// Busca los paths simples: lo que no se cruza ni se solapa se suma sin más. Hay que llamarla antes de
+    /// pintar; sin ella se pinta lo mismo, más despacio.
+    pub fn mirar(&mut self, reparto: Reparto) {
+        let dudosos = std::mem::take(&mut self.dudosos);
+        let mut lotes = Vec::new();
+        let (mut ini, mut n) = (0, 0);
+        for (i, d) in dudosos.iter().enumerate() {
+            n += self.fines[d[2] as usize - 1] as usize - d[0] as usize;
+            if n >= LOTE || i + 1 == dudosos.len() {
+                lotes.push((&dudosos[ini..=i], Mutex::new(Vec::new())));
+                (ini, n) = (i + 1, 0);
+            }
+        }
+        let uno = |i: usize| {
+            let (lote, sal) = &lotes[i];
+            let v = self.mirar_lote(lote);
+            if let Ok(mut s) = sal.lock() {
+                *s = v;
+            }
+        };
+        match lotes.len() {
+            0 => return,
+            1 => uno(0),
+            n => reparto(n, &uno),
+        }
+        for (_, sal) in lotes {
+            for (sub0, sub1, v) in sal.into_inner().unwrap_or_default() {
+                if self.vueltas.len() < sub1 {
+                    self.vueltas.resize(sub1, 0);
+                }
+                self.vueltas[sub0..sub1].fill(v);
+            }
+        }
+    }
+
+    fn mirar_lote(&self, lote: &[[u32; 3]]) -> Vec<(usize, usize, i8)> {
+        let mut sal = Vec::new();
+        let mut perdido = 0usize;
+        for &[pt0, sub0, sub1] in lote {
+            let (mut ini, sub0, sub1) = (pt0 as usize, sub0 as usize, sub1 as usize);
+            let n = self.fines[sub1 - 1] as usize - ini;
+            if perdido >= TOPE_PERDIDO {
+                perdido -= n / 32;
+                continue;
+            }
+            let v = vueltas(
+                n,
+                self.fines[sub0..sub1].iter().map(|&f| {
+                    let s = &self.pts[ini..f as usize];
+                    ini = f as usize;
+                    s
+                }),
+            );
+            if v != 0 {
+                sal.push((sub0, sub1, v));
+                perdido = perdido.saturating_sub(n);
+            } else {
+                perdido += n;
+            }
+        }
+        sal
     }
 
     pub fn subs<'a>(&'a self, g: &Geo) -> impl Iterator<Item = &'a [Punto]> + use<'a> {
@@ -292,7 +351,7 @@ impl Lista {
 
     /// Bytes que ocupa, más o menos.
     pub fn peso(&self) -> usize {
-        self.ops.len() * size_of::<Op>() + self.pts.len() * 16 + self.fines.len() * 4 + self.discos.len() * 8 + self.anidado
+        self.ops.len() * size_of::<Op>() + self.pts.len() * 16 + self.fines.len() * 4 + self.discos.len() * 8 + self.dudosos.len() * 12 + self.anidado
     }
 
     pub fn vaciar(&mut self) {
@@ -301,6 +360,7 @@ impl Lista {
         self.fines.clear();
         self.vueltas.clear();
         self.discos.clear();
+        self.dudosos.clear();
         self.anidado = 0;
     }
 }

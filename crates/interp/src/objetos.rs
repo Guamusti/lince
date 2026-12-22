@@ -375,7 +375,7 @@ impl<'a> Interprete<'a> {
 
     fn poner_grupo(
         &mut self,
-        d: Destino,
+        mut d: Destino,
         (x, y, w, h): Marco,
         alfa: f32,
         mezcla: Mezcla,
@@ -385,6 +385,7 @@ impl<'a> Interprete<'a> {
         if d.lista.is_empty() && d.capa.is_none() {
             return Ok(());
         }
+        d.lista.mirar(self.reparto);
         let l = &mut self.destino.lista;
         l.funde |= mezcla != Mezcla::Normal || (!aislado && d.lista.funde);
         l.anidado += d.lista.peso() + d.capa.as_ref().map_or(0, |c| c.px.len() * 16);
@@ -950,11 +951,12 @@ impl<'a> Interprete<'a> {
         });
         self.activos.pop();
         self.sin_color = sin_color;
-        let (d, r) = r?;
+        let (mut d, r) = r?;
         // Una celda que pesa demasiado se dibuja también de la otra manera.
         if r.is_err() || d.lista.fija {
             return Ok(None);
         }
+        d.lista.mirar(self.reparto);
         let mut toca = Caja::VACIA;
         for op in &d.lista.ops {
             match op {

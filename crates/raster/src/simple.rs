@@ -6,6 +6,10 @@
 
 use crate::{Punto, Trayecto};
 
+/// Comparaciones por lado, de media, hasta las que se busca. Con más se da por no simple: la prueba no puede
+/// costar más que lo que ahorra.
+const PASOS: usize = 32;
+
 struct Lado {
     p: Punto,
     q: Punto,
@@ -63,11 +67,23 @@ pub(crate) fn vueltas<'a>(n: usize, subs: impl Iterator<Item = &'a [Punto]>) -> 
             contornos.push((pts[0], k, if area < 0.0 { 1 } else { -1 }));
         }
     }
+    // Mirar cada contorno contra los demás cuesta contornos × lados.
+    let mut pasos = PASOS * n.max(64);
+    if contornos.len() > 1 {
+        match pasos.checked_sub(contornos.len() * lados.len()) {
+            Some(p) => pasos = p,
+            None => return 0,
+        }
+    }
     let arriba = |l: &Lado| l.p.y.min(l.q.y);
     lados.sort_unstable_by(|a, b| arriba(a).total_cmp(&arriba(b)));
     for (i, a) in lados.iter().enumerate() {
         let abajo = a.p.y.max(a.q.y);
         for b in lados[i + 1..].iter().take_while(|b| arriba(b) <= abajo) {
+            if pasos == 0 {
+                return 0;
+            }
+            pasos -= 1;
             if a.contorno == b.contorno {
                 let n = contornos[a.contorno as usize].1;
                 if a.k.abs_diff(b.k) == 1 || a.k.abs_diff(b.k) == n - 1 {

@@ -200,8 +200,9 @@ fn guiones_en_rectangulo_cerrado_doblan_la_esquina() {
     assert!(c[9 * 40 + 15] < 1e-6, "hueco");
 }
 
-fn pintar(l: &Lista, w: usize, h: usize) -> Capa {
+fn pintar(l: &mut Lista, w: usize, h: usize) -> Capa {
     let mut c = Capa::new(0, 0, w, h).expect("capa");
+    l.mirar(&|n, f| (0..n).for_each(f));
     pintar_lista(&mut c, l, &|n, f| (0..n).for_each(f));
     c
 }
@@ -229,7 +230,7 @@ fn recortes_encadenados_sin_halos() {
         let g = l.geo(&fondo, Regla::NoNulo).expect("geo");
         l.ops.push(Op::Pintar(g, Tinta::lisa([if i == 49 { 0.0 } else { 1.0 }, 0.0, 0.0], 1.0)));
     }
-    let c = pintar(&l, 40, 40);
+    let c = pintar(&mut l, 40, 40);
     let q = cobertura_de(&circulo(20.0, 20.0, 15.3), 40, 40, Regla::NoNulo);
     for (p, k) in c.px.iter().zip(&q) {
         assert!((p[3] - k).abs() < 0.01 && p[0].abs() < 1e-4, "{p:?} {k}");
@@ -258,7 +259,7 @@ fn recorte_anidado_y_restaurado() {
     l.ops.push(Op::Restaurar);
     let g = rect(&mut l, 0.0, 19.0, 20.0, 20.0);
     l.ops.push(Op::Pintar(g, Tinta::lisa([0.0, 1.0, 0.0], 1.0)));
-    let c = pintar(&l, 20, 20);
+    let c = pintar(&mut l, 20, 20);
     let rojo = |x: usize, y: usize| c.px[y * 20 + x][0];
     assert!((rojo(9, 5) - 1.0).abs() < 1e-4);
     assert!((rojo(7, 5) - 0.5).abs() < 1e-4, "{}", rojo(7, 5));
@@ -279,7 +280,7 @@ fn discos_igual_que_poligonos() {
         let mut l = Lista::default();
         l.discos.push([x as f32, y as f32]);
         l.ops.push(Op::Discos(0, 1, ra as f32, Tinta::lisa([0.0; 3], 1.0)));
-        let c = pintar(&l, 8, 8);
+        let c = pintar(&mut l, 8, 8);
         let q = cobertura_de(&circulo(x, y, ra), 8, 8, Regla::NoNulo);
         for (p, k) in c.px.iter().zip(&q) {
             assert!((p[3] - k).abs() < 1e-3, "{x} {y} {ra}: {} {k}", p[3]);

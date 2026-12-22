@@ -70,6 +70,7 @@ impl Destino {
         if self.capa.is_none() {
             self.capa = Some(Capa::new(x, y, w, h).ok_or_else(sin_memoria)?);
         }
+        self.lista.mirar(reparto);
         if let Some(c) = &mut self.capa {
             pintar_lista(c, &self.lista, reparto);
         }
@@ -92,6 +93,7 @@ impl Destino {
         self.lista.ops.append(&mut nueva.ops);
         self.lista.pts.append(&mut nueva.pts);
         self.lista.fines.append(&mut nueva.fines);
+        self.lista.dudosos.append(&mut nueva.dudosos);
         Ok(())
     }
 
@@ -102,12 +104,14 @@ impl Destino {
             Some(c) => c,
             None => Capa::new(x, y, w, h).ok_or_else(sin_memoria)?,
         };
+        self.lista.mirar(reparto);
         pintar_lista(&mut c, &self.lista, reparto);
         Ok(c)
     }
 
     /// Termina y da la página en bytes sobre blanco: RGB (`N` = 3) o RGBA (`N` = 4).
-    pub fn bytes<const N: usize>(self, reparto: Reparto) -> Resultado<Vec<u8>> {
+    pub fn bytes<const N: usize>(mut self, reparto: Reparto) -> Resultado<Vec<u8>> {
+        self.lista.mirar(reparto);
         pintar_en_bytes::<N>(self.capa, self.marco, &self.lista, reparto).ok_or_else(sin_memoria)
     }
 }
