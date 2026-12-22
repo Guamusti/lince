@@ -14,6 +14,7 @@ mod geom;
 mod lista;
 mod mezcla;
 mod recorte;
+mod tabla;
 mod trayecto;
 mod trazo;
 

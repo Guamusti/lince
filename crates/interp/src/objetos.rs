@@ -932,6 +932,7 @@ impl<'a> Interprete<'a> {
                 paso: (1.0, 1.0),
                 recortar: false,
                 media: OnceLock::new(),
+            tablas: Default::default(),
             })));
         }
         let m = Matriz::escala(s);
@@ -969,6 +970,7 @@ impl<'a> Interprete<'a> {
             paso: (p.paso.0 * s, p.paso.1 * s),
             recortar,
             media: OnceLock::new(),
+            tablas: Default::default(),
         })))
     }
 

@@ -3,9 +3,10 @@
 use std::sync::{Arc, Mutex};
 
 use crate::cobertura::Escaner;
-use crate::lista::{Capa, Celda, Forma, Geo, Grupo, Lista, Op, RellenoPatron, Tinta};
+use crate::lista::{Capa, Celda, EnTabla, Extra, Forma, Geo, Grupo, Lista, Op, RellenoPatron, Tinta};
 use crate::mezcla::{Px, componer, normal};
 use crate::recorte::{Corte, Nivel, Tmp};
+use crate::tabla::{Rejilla, Tabla, Tabulado};
 use crate::{Caja, Matriz, Punto, Regla};
 
 /// Reparte `n` tareas independientes; vuelve cuando han terminado todas.
@@ -23,6 +24,10 @@ const CELDA_MIN: f64 = 1.0;
 const CELDA_GRANDE: f64 = 64.0;
 /// Celdas dibujadas una a una por relleno y banda, como mucho.
 const TOPE_CELDAS: f64 = 4e6;
+/// Con al menos estas celdas pequeñas en un relleno, se tabula una y se leen de ahí todas.
+const TABLA_MIN: f64 = 8.0;
+/// Tablas que guarda una celda.
+const TOPE_TABLAS: usize = 8;
 /// Un color liso opaco sobre al menos estos píxeles se deja pendiente.
 const PEND_MIN: usize = 16;
 /// Lado al que se dibuja una celda para calcular su color medio.
@@ -442,15 +447,7 @@ impl<'a> Banda<'a> {
             (self.x0 + v.2) as f64,
             (self.y0 + v.3) as f64,
         );
-        let rango = mc.inversa().map(|i| {
-            let c = ventana.por(&i);
-            let b = &p.celda.caja;
-            let eje = |a0: f64, a1: f64, b0: f64, b1: f64, s: f64| {
-                let (u, w) = ((a0 - b1) / s, (a1 - b0) / s);
-                (u.min(w).ceil(), u.max(w).floor())
-            };
-            (eje(c.x0, c.x1, b.x0, b.x1, px), eje(c.y0, c.y1, b.y0, b.y1, py))
-        });
+        let rango = rango(&p.celda, &mc, &ventana);
         let vale = |r: &((f64, f64), (f64, f64))| {
             let n = (r.0.1 - r.0.0 + 1.0).max(0.0) * (r.1.1 - r.1.0 + 1.0).max(0.0);
             n <= TOPE_CELDAS && r.0.0.abs() < 1e15 && r.1.0.abs() < 1e15
@@ -467,6 +464,17 @@ impl<'a> Banda<'a> {
                 return;
             }
         };
+        // Muchas y pequeñas: cada píxel sale de una tabla.
+        let cerca = |r: (f64, f64)| r.0.abs().max(r.1.abs()) < 1e6;
+        if lado < CELDA_GRANDE
+            && caja.ancho() * caja.alto() >= TABLA_MIN * lado * lado
+            && cerca(r.0)
+            && cerca(r.1)
+            && let Some(ti) = tabulado(t, &p.celda, &mc, p.alfa)
+        {
+            self.pintar(t, lista, &p.geo, m, &ti);
+            return;
+        }
         if !fina && (lado < CELDA_GRANDE || p.alfa < 1.0) {
             // En una banda SS veces más fina, y luego se promedia.
             for y in v.1..v.3 {
@@ -504,11 +512,17 @@ impl<'a> Banda<'a> {
         }
         self.prof += 1;
         self.recortar(t, lista, Some((&p.geo, p.geo.regla)), &caja, m);
-        let ((i0, i1), (j0, j1)) = r;
+        self.celdas(t, &p.celda, &mc, r);
+        self.restaurar();
+    }
+
+    /// Dibuja una a una las celdas de un rango.
+    fn celdas(&mut self, t: &mut Taller, celda: &Celda, mc: &Matriz, ((i0, i1), (j0, j1)): Rango) {
+        let (px, py) = celda.paso;
         for j in j0 as i64..=j1 as i64 {
             for i in i0 as i64..=i1 as i64 {
                 let mm = mc.tras(&Matriz::mover(i as f64 * px, j as f64 * py));
-                let c = p.celda.caja.por(&mm);
+                let c = celda.caja.por(&mm);
                 let c = Caja::new(
                     c.x0 - self.x0 as f64,
                     c.y0 - self.y0 as f64,
@@ -518,22 +532,21 @@ impl<'a> Banda<'a> {
                 if self.dentro(&c).is_none() {
                     continue;
                 }
-                if p.celda.recortar {
+                if celda.recortar {
                     let mut l = Lista::default();
                     let mut tr = crate::Trayecto::new();
-                    tr.rectangulo(&p.celda.caja);
+                    tr.rectangulo(&celda.caja);
                     if let Some(g) = l.geo(&tr, Regla::NoNulo) {
                         self.prof += 1;
                         self.recortar(t, &l, Some((&g, Regla::NoNulo)), &c, Some(&mm));
-                        self.ejecutar(t, &p.celda.lista, None, Some(&mm));
+                        self.ejecutar(t, &celda.lista, None, Some(&mm));
                         self.restaurar();
                     }
                 } else {
-                    self.ejecutar(t, &p.celda.lista, None, Some(&mm));
+                    self.ejecutar(t, &celda.lista, None, Some(&mm));
                 }
             }
         }
-        self.restaurar();
     }
 
     /// Ejecuta las operaciones `cuales` (o todas) con una transformación opcional.
@@ -571,6 +584,58 @@ impl<'a> Banda<'a> {
             self.volcar(y);
         }
     }
+}
+
+/// Primera y última celda en cada eje.
+type Rango = ((f64, f64), (f64, f64));
+
+/// Celdas cuya caja toca una ventana en píxeles.
+fn rango(c: &Celda, mc: &Matriz, ventana: &Caja) -> Option<Rango> {
+    let v = ventana.por(&mc.inversa()?);
+    let b = &c.caja;
+    let eje = |a0: f64, a1: f64, b0: f64, b1: f64, s: f64| {
+        let (u, w) = ((a0 - b1) / s, (a1 - b0) / s);
+        (u.min(w).ceil(), u.max(w).floor())
+    };
+    Some((eje(v.x0, v.x1, b.x0, b.x1, c.paso.0), eje(v.y0, v.y1, b.y0, b.y1, c.paso.1)))
+}
+
+/// Un mosaico como tinta, con su celda tabulada para esa matriz. `None` si no se puede tabular.
+fn tabulado(t: &mut Taller, c: &Celda, mc: &Matriz, alfa: f32) -> Option<Tinta> {
+    let rejilla = Rejilla::new(c.paso, mc)?;
+    let clave = [mc.a, mc.b, mc.c, mc.d].map(f64::to_bits);
+    let hueco = {
+        let mut v = c.tablas.0.lock().ok()?;
+        match v.iter().find(|h| h.0 == clave) {
+            Some(h) => h.1.clone(),
+            None => {
+                if v.len() >= TOPE_TABLAS {
+                    v.remove(0);
+                }
+                let h = EnTabla::default();
+                v.push((clave, h.clone()));
+                h
+            }
+        }
+    };
+    let tabla = hueco.get_or_init(|| {
+        let (w, h) = (rejilla.ancho, rejilla.alto);
+        let r = rango(c, &rejilla.m, &Caja::new(0.0, 0.0, w as f64, h as f64))?;
+        // Una celda mucho mayor que el paso se solapa consigo misma demasiadas veces.
+        let cabe = (r.0.1 - r.0.0 + 1.0) * (r.1.1 - r.1.0 + 1.0) <= 64.0;
+        if !cabe {
+            return None;
+        }
+        let mut px = vec![[0.0; 4]; w * h];
+        let mut b = Banda::new(0, 0, w, h, &mut px);
+        b.fina = true;
+        b.celdas(t, c, &rejilla.m, r);
+        b.terminar();
+        Tabla::new(&rejilla, &px, mc).map(Arc::new)
+    });
+    let pintor = Tabulado { tabla: tabla.clone()?, m: rejilla.m.tras(&mc.inversa()?) };
+    let extra = Extra { pintor: Some(Arc::new(pintor)), ..Extra::default() };
+    Some(Tinta { rgb: [0.0; 3], alfa, extra: Some(Arc::new(extra)) })
 }
 
 /// Área del disco de radio `r` con x > `a` e y > `b`.

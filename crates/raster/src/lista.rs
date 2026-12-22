@@ -1,7 +1,8 @@
 //! Lista de dibujo: lo que hay que pintar, ya en píxeles, para que cada banda lo pinte por su cuenta.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
+use crate::tabla::Tabla;
 use crate::{Caja, Matriz, Mezcla, Px, Punto, Regla, Trayecto};
 
 /// Colores que cambian de píxel a píxel: sombreados, imágenes, texturas.
@@ -90,6 +91,12 @@ pub struct Grupo {
     pub aislado: bool,
 }
 
+/// Tablas de una celda, por la parte lineal de la matriz. Cada una se calcula una vez, aunque la pidan varios
+/// hilos.
+#[derive(Default)]
+pub struct Tablas(pub(crate) Mutex<Vec<([u64; 4], EnTabla)>>);
+pub(crate) type EnTabla = Arc<OnceLock<Option<Arc<Tabla>>>>;
+
 /// Celda de un patrón de mosaico, en su propio espacio.
 pub struct Celda {
     pub lista: Lista,
@@ -98,6 +105,8 @@ pub struct Celda {
     /// Si lo que se dibuja se sale de la caja y hay que recortarlo.
     pub recortar: bool,
     pub media: OnceLock<Px>,
+    /// Tabulada para las últimas matrices con que se ha pintado.
+    pub tablas: Tablas,
 }
 
 pub struct RellenoPatron {
