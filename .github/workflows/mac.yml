@@ -1,0 +1,79 @@
+# Mide Lince en un Mac con Apple Silicon, contra Teseo, con los PDFs de la arena recién generados. Las máquinas de
+# GitHub son un M1 virtual de 3 núcleos y 7 GB: sirven para comparar los dos motores en ARM, no para adelantar los
+# tiempos del M1 Pro de la arena. Solo se lanza a mano: `gh workflow run mac.yml`.
+name: Medir en un Mac
+
+on:
+  workflow_dispatch:
+    inputs:
+      semilla:
+        description: Semilla de los PDFs
+        default: "7340211"
+      veces:
+        description: Veces que se mide cada sesión
+        default: "5"
+
+permissions:
+  contents: read
+
+env:
+  ARENA_COMMIT: eb1f3897257b177cb22c16675efd3f26d9a48bfa
+  SEMILLA: ${{ inputs.semilla }}
+  VECES: ${{ inputs.veces }}
+
+jobs:
+  medir:
+    runs-on: macos-15
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: motor-pdf
+      - uses: actions/checkout@v4
+        with:
+          repository: devruso-php-caca/pdf-arena
+          ref: ${{ env.ARENA_COMMIT }}
+          path: pdf-arena
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install numpy pillow psutil
+      - name: La máquina
+        run: |
+          sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize
+          system_profiler SPDisplaysDataType | grep -iE "chipset|metal" || echo "sin GPU a la vista"
+          df -h .
+      - name: Compilar Lince
+        run: |
+          rustup toolchain install stable --profile minimal && rustup default stable && rustc -V
+          cargo install --path motor-pdf/arena --locked --root lince --bin lince-arena
+      - name: Pruebas de Lince en ARM
+        continue-on-error: true # que un fallo no deje sin medidas
+        run: cd motor-pdf && cargo test --workspace --no-fail-fast
+      - name: Compilar Teseo, en el commit que fija la arena
+        run: |
+          rev=$(sed -n "s/^TESEO_COMMIT = '\([0-9a-f]*\)'.*/\1/p" pdf-arena/medir/arena.py)
+          cargo install --git https://github.com/aintoniodev/teseo.git --rev "$rev" --locked --root teseo --bin teseo teseo
+      - name: Generar los PDFs
+        run: cd pdf-arena && python generar.py todos --semilla "$SEMILLA" && ls -la out
+      - name: Las 16 sesiones
+        run: |
+          set -o pipefail
+          python motor-pdf/bench/duelo.py lince=lince/bin/lince-arena teseo=teseo/bin/teseo \
+            --veces "$VECES" --json duelo.json | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Interactividad
+        run: |
+          set -o pipefail
+          for m in lince/bin/lince-arena teseo/bin/teseo; do
+            echo "== $m"
+            python motor-pdf/bench/arena.py --exe "$m" --veces "$VECES" inter
+          done | tee interactividad.txt
+          { echo '```'; cat interactividad.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: medidas
+          path: |
+            duelo.json
+            interactividad.txt

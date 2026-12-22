@@ -90,6 +90,8 @@ Dentro de Paper Reader (Chrome, 1200 px, primera página de 1133 PDFs), el 23-12
 
 ```sh
 python bench/arena.py                                                   # notas como las de la web, con las referencias
+python bench/duelo.py lince=target/release/lince-arena teseo=RUTA         # contra otro motor, en el mismo equipo
+gh workflow run mac.yml                                                 # lo mismo en un Mac de GitHub
 python bench/medir.py lince --iteracion "F14 · nombre"                  # las 16 sesiones de la arena
 node bench/navegador.mjs SALIDA.json --carpeta DIR                      # en el lector
 python bench/resumen_navegador.py SALIDA.json --iteracion "F14 · nombre" --commit SHA
