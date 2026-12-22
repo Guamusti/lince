@@ -658,8 +658,72 @@ impl<'a> Banda<'a> {
         }
         self.prof += 1;
         self.recortar(t, lista, Some((&p.geo, p.geo.regla)), &caja, m);
-        self.celdas(t, &p.celda, &mc, r);
+        let (c, (i, j)) = (&p.celda, r);
+        let separadas = c.caja.ancho() <= px.abs() * (1.0 + 1e-9) && c.caja.alto() <= py.abs() * (1.0 + 1e-9);
+        if separadas && (i.0 < i.1 || j.0 < j.1) {
+            self.celdas_sumadas(t, c, &mc, r, v);
+        } else {
+            self.celdas(t, c, &mc, r);
+        }
         self.restaurar(t);
+    }
+
+    /// Celdas que no se montan unas en otras: se dibuja cada una aparte y se suman, porque en un píxel
+    /// partido entre dos lo que tapa una es justo lo que deja la otra. Una encima de otra dejarían rendijas.
+    fn celdas_sumadas(
+        &mut self,
+        t: &mut Taller,
+        celda: &Celda,
+        mc: &Matriz,
+        ((i0, i1), (j0, j1)): Rango,
+        v: (usize, usize, usize, usize),
+    ) {
+        let (w, h) = (v.2 - v.0, v.3 - v.1);
+        let mut suma: Vec<Px> = vec![[0.0; 4]; w * h];
+        let mut px: Vec<Px> = Vec::new();
+        for j in j0 as i64..=j1 as i64 {
+            for i in i0 as i64..=i1 as i64 {
+                let mm = mc.tras(&Matriz::mover(i as f64 * celda.paso.0, j as f64 * celda.paso.1));
+                let c = celda.caja.por(&mm);
+                let c = Caja::new(
+                    c.x0 - self.x0 as f64,
+                    c.y0 - self.y0 as f64,
+                    c.x1 - self.x0 as f64,
+                    c.y1 - self.y0 as f64,
+                );
+                let Some(q) = self.dentro(&c) else { continue };
+                let (a, b) = ((q.0.max(v.0), q.2.min(v.2)), (q.1.max(v.1), q.3.min(v.3)));
+                if a.0 >= a.1 || b.0 >= b.1 {
+                    continue;
+                }
+                let (cw, ch) = (a.1 - a.0, b.1 - b.0);
+                px.clear();
+                px.resize(cw * ch, [0.0; 4]);
+                let mut una = Banda::new(self.x0 + a.0, self.y0 + b.0, cw, ch, &mut px);
+                una.fina = self.fina;
+                una.celdas(t, celda, mc, ((i as f64, i as f64), (j as f64, j as f64)));
+                una.terminar(t);
+                for (y, fila) in px.chunks_exact(cw).enumerate() {
+                    let s = &mut suma[(b.0 - v.1 + y) * w + a.0 - v.0..][..cw];
+                    for (s, p) in s.iter_mut().zip(fila) {
+                        for k in 0..4 {
+                            s[k] += p[k];
+                        }
+                    }
+                }
+            }
+        }
+        for y in v.1..v.3 {
+            self.volcar(y);
+            let (e0, e1) = self.filas(y);
+            for x in e0.max(v.0)..e1.min(v.2) {
+                let s = suma[(y - v.1) * w + x - v.0];
+                if s[3] > 0.0 {
+                    let k = 1.0 / s[3];
+                    normal(&mut self.px[y * self.ancho + x], [s[0] * k, s[1] * k, s[2] * k], s[3].min(1.0));
+                }
+            }
+        }
     }
 
     /// Dibuja una a una las celdas de un rango.
@@ -768,7 +832,7 @@ fn rango(c: &Celda, mc: &Matriz, ventana: &Caja) -> Option<Rango> {
 
 /// Un mosaico como tinta, con su celda tabulada para esa matriz. `None` si no se puede tabular.
 fn tabulado(t: &mut Taller, c: &Celda, mc: &Matriz, alfa: f32) -> Option<Tinta> {
-    let rejilla = Rejilla::new(c.paso, mc)?;
+    let rejilla = Rejilla::new(c.paso, (c.caja.x0, c.caja.y0), mc)?;
     let clave = [mc.a, mc.b, mc.c, mc.d].map(f64::to_bits);
     let hueco = {
         let mut v = c.tablas.0.lock().ok()?;

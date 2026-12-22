@@ -20,11 +20,16 @@ pub struct Rejilla {
 }
 
 impl Rejilla {
-    pub fn new(paso: (f64, f64), m: &Matriz) -> Option<Rejilla> {
+    /// `esquina`, la de la celda, cae justo entre casillas: así las celdas vecinas casan sin rendijas (dos
+    /// medias coberturas no tapan lo de debajo del todo).
+    pub fn new(paso: (f64, f64), esquina: (f64, f64), m: &Matriz) -> Option<Rejilla> {
         let (px, py) = (paso.0.abs(), paso.1.abs());
-        let lado = |l: f64| (l * POR_PIXEL).ceil().clamp(LADO_MIN, LADO_MAX);
+        // Múltiplo de 8, para que también casen las mitades y los cuartos.
+        let lado = |l: f64| ((l * POR_PIXEL / 8.0).ceil() * 8.0).clamp(LADO_MIN, LADO_MAX);
         let (n, k) = (lado(m.a.hypot(m.b) * px), lado(m.c.hypot(m.d) * py));
-        let r = Rejilla { ancho: n as usize, alto: k as usize, m: Matriz::new(n / px, 0.0, 0.0, k / py, 0.0, 0.0) };
+        let (ex, ey) = (n / px, k / py);
+        let m = Matriz::new(ex, 0.0, 0.0, ey, -esquina.0 * ex, -esquina.1 * ey);
+        let r = Rejilla { ancho: n as usize, alto: k as usize, m };
         r.m.es_finita().then_some(r)
     }
 }
