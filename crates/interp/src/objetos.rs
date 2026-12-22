@@ -24,9 +24,11 @@ const TOPE_NIVEL: usize = 64;
 /// Formularios que se ejecutan por página, como mucho.
 const TOPE_FORMS: usize = 4_000_000;
 /// Un grupo aislado que se ve a menos de estos píxeles se dibuja desde una textura…
-const LADO_TEXTURA: f64 = 24.0;
-/// …si ya se ha usado así de pequeño estas veces.
-const USOS_TEXTURA: u32 = 8;
+const LADO_TEXTURA: f64 = 256.0;
+/// …si ya se ha usado estas veces antes (en la segunda aparición ya se guarda).
+const USOS_TEXTURA: u32 = 1;
+/// Bytes de texturas de grupos que se guardan como mucho.
+const TOPE_TEXTURAS: usize = 64 << 20;
 /// Imágenes con menos píxeles que esto se guardan decodificadas.
 const IMAGEN_CHICA: usize = 4 << 20;
 /// Bytes de imágenes decodificadas que se guardan.
@@ -49,8 +51,9 @@ pub struct Cache {
     peso_imagenes: usize,
     /// Lo que dicen de sí mismos los JPEG.
     jpeg: HashMap<Ref, Option<Cabecera>>,
-    /// Texturas de grupos pequeños: con qué estado se dibujaron y a qué escala.
-    texturas: HashMap<Ref, (Estado, u32, Arc<Textura>)>,
+    /// Texturas de grupos repetidos: con qué estado se dibujaron y a qué resolución (nw, nh).
+    texturas: HashMap<Ref, (Estado, u32, u32, Arc<Textura>)>,
+    peso_texturas: usize,
     usos: HashMap<Ref, u32>,
     /// Si dentro de un formulario hay modos de fusión que verían el fondo.
     pub funden: HashMap<Ref, bool>,
@@ -554,12 +557,12 @@ impl<'a> Interprete<'a> {
         self.poner_grupo(d, marco, alfa, mezcla, mascara, aislado)
     }
 
-    /// Un grupo aislado que se ve muy pequeño y se repite: lo que se ve de él solo depende del estado con
-    /// el que empieza, así que se dibuja una vez más grande y se reduce por área.
+    /// Un grupo aislado que se repite: lo que se ve de él solo depende del estado con el que empieza,
+    /// así que se dibuja una vez a mayor resolución en una textura con pirámide y se reduce por área.
     fn desde_textura(&mut self, f: &Flujo, clave: Ref, ctm: Matriz, bbox: &Caja) -> Resultado<bool> {
         let (w, h) = (ctm.a.hypot(ctm.b) * bbox.ancho(), ctm.c.hypot(ctm.d) * bbox.alto());
         let lado = w.max(h);
-        if !(lado > 0.0 && lado < LADO_TEXTURA) {
+        if !(lado > 0.0 && lado < LADO_TEXTURA && w > 0.0 && h > 0.0) {
             return Ok(false);
         }
         let usos = self.cache.usos.entry(clave).or_insert(0);
@@ -568,29 +571,36 @@ impl<'a> Interprete<'a> {
             return Ok(false);
         }
         let limpio = Estado::limpio(&self.estado);
-        // El detalle, al menos cuatro texeles por píxel.
-        let nivel = (lado * 4.0).log2().ceil().max(4.0) as u32;
-        let guardada = self.cache.texturas.get(&clave).filter(|(e, n, _)| *n >= nivel && e.mismo_dibujo(&limpio));
+        // Al menos 2-4 texeles por píxel, hasta 512 por lado (potencias de dos para la pirámide).
+        let nivel = |v: f64| (v * 4.0).log2().ceil().clamp(4.0, 9.0) as u32;
+        let (nx, ny) = (nivel(w), nivel(h));
+        let guardada =
+            self.cache.texturas.get(&clave).filter(|(e, gx, gy, _)| *gx >= nx && *gy >= ny && e.mismo_dibujo(&limpio));
         let t = match guardada {
-            Some((_, _, t)) => t.clone(),
+            Some((_, _, _, t)) => t.clone(),
             None => {
-                let n = 1usize << nivel;
-                let marco = (0, 0, n, n);
-                let m = Matriz::new(1.0, 0.0, 0.0, -1.0, 0.0, 1.0);
-                let m = Matriz::escala(n as f64).tras(&m).tras(&Matriz::new(
-                    1.0 / bbox.ancho(),
+                let (tw, th) = (1usize << nx, 1usize << ny);
+                let marco = (0, 0, tw, th);
+                let m = Matriz::new(
+                    tw as f64 / bbox.ancho(),
                     0.0,
                     0.0,
-                    1.0 / bbox.alto(),
-                    -bbox.x0 / bbox.ancho(),
-                    -bbox.y0 / bbox.alto(),
-                ));
+                    -(th as f64) / bbox.alto(),
+                    -bbox.x0 * tw as f64 / bbox.ancho(),
+                    bbox.y1 * th as f64 / bbox.alto(),
+                );
                 let mut e = limpio.clone();
                 e.visible = caja_de(marco);
                 let (d, r) = self.aparte(marco, e, |s| s.directo(f, m, bbox))?;
                 r?;
-                let t = Arc::new(Textura::piramide(d.capa_final(&uno_a_uno)?));
-                self.cache.texturas.insert(clave, (limpio, nivel, t.clone()));
+                let reparto: Reparto = if tw * th >= 1 << 14 { self.reparto } else { &uno_a_uno };
+                let t = Arc::new(Textura::piramide(d.capa_final(reparto)?));
+                self.cache.peso_texturas += t.bytes();
+                if self.cache.peso_texturas > TOPE_TEXTURAS {
+                    self.cache.texturas.clear();
+                    self.cache.peso_texturas = t.bytes();
+                }
+                self.cache.texturas.insert(clave, (limpio, nx, ny, t.clone()));
                 t
             }
         };

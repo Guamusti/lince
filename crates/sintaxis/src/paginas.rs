@@ -155,8 +155,230 @@ const TOPE_PLANOS: usize = 1 << 16;
 
 /// Resumen de una ficha más sus hijos planos, tal como sale del escaneo.
 pub(crate) struct Resumido {
-    bits: u64,
-    hijos: Option<Vec<u32>>,
+    pub(crate) bits: u64,
+    pub(crate) hijos: Option<Vec<u32>>,
+}
+
+/// Escaneo rápido, sin reservas por nodo, de un diccionario simple (`/Page` o `/Pages` sin claves
+/// heredables ni rarezas). Devuelve `Some(0)` si seguro no es candidato, `Some(bits)` si basta el
+/// resumen (añadiendo sus hijos a `hijos`), o `None` para que lo lea el parser completo.
+pub(crate) fn resumen_rapido(b: &[u8], hijos: &mut Vec<u32>) -> Option<u64> {
+    let mut i = 0;
+    let saltar = |i: &mut usize| {
+        while *i < b.len() && crate::lexer::es_blanco(b[*i]) {
+            *i += 1;
+        }
+    };
+    let leer_nombre = |i: &mut usize| -> Option<&[u8]> {
+        if *i >= b.len() || b[*i] != b'/' {
+            return None;
+        }
+        *i += 1;
+        let ini = *i;
+        while *i < b.len() && crate::lexer::es_regular(b[*i]) {
+            if b[*i] == b'#' {
+                return None;
+            }
+            *i += 1;
+        }
+        Some(&b[ini..*i])
+    };
+    let leer_u64 = |i: &mut usize| -> Option<u64> {
+        let ini = *i;
+        let mut v = 0u64;
+        while *i < b.len() && b[*i].is_ascii_digit() {
+            v = v.checked_mul(10)?.checked_add((b[*i] - b'0') as u64)?;
+            *i += 1;
+        }
+        if *i == ini || (*i < b.len() && crate::lexer::es_regular(b[*i])) {
+            return None;
+        }
+        Some(v)
+    };
+    // Salta un valor simple (nombre, número, ref, bool/null o array plano de ellos).
+    let saltar_valor = |i: &mut usize| -> Option<()> {
+        let mut en_array = false;
+        loop {
+            saltar(i);
+            let &c = b.get(*i)?;
+            match c {
+                b'/' => {
+                    leer_nombre(i)?;
+                }
+                b'[' if !en_array => {
+                    *i += 1;
+                    en_array = true;
+                    continue;
+                }
+                b']' if en_array => {
+                    *i += 1;
+                    return Some(());
+                }
+                b'0'..=b'9' | b'+' | b'-' | b'.' => {
+                    while *i < b.len() && crate::lexer::es_regular(b[*i]) {
+                        *i += 1;
+                    }
+                    // Si es una referencia `n g R`, saltamos también `g` y `R`.
+                    let marca = *i;
+                    saltar(i);
+                    if b.get(*i).is_some_and(u8::is_ascii_digit) {
+                        while *i < b.len() && b[*i].is_ascii_digit() {
+                            *i += 1;
+                        }
+                        saltar(i);
+                        if b.get(*i) == Some(&b'R') && b.get(*i + 1).is_none_or(|&x| !crate::lexer::es_regular(x)) {
+                            *i += 1;
+                        } else {
+                            *i = marca;
+                        }
+                    } else {
+                        *i = marca;
+                    }
+                }
+                b'a'..=b'z' | b'A'..=b'Z' => {
+                    while *i < b.len() && crate::lexer::es_regular(b[*i]) {
+                        *i += 1;
+                    }
+                }
+                _ => return None,
+            }
+            if !en_array {
+                return Some(());
+            }
+        }
+    };
+
+    saltar(&mut i);
+    if b.get(i..i + 2) != Some(b"<<") {
+        return None;
+    }
+    i += 2;
+    let hijos_ini = hijos.len();
+    let (mut es_pages, mut es_page, mut tiene_kids) = (false, false, false);
+    let mut cuenta_v: Option<u64> = None;
+    loop {
+        saltar(&mut i);
+        if b.get(i..i + 2) == Some(b">>") {
+            break;
+        }
+        let Some(clave) = leer_nombre(&mut i) else {
+            hijos.truncate(hijos_ini);
+            return None;
+        };
+        saltar(&mut i);
+        match clave {
+            b"Type" => {
+                let Some(n) = leer_nombre(&mut i) else {
+                    hijos.truncate(hijos_ini);
+                    return None;
+                };
+                match n {
+                    b"Pages" => {
+                        es_pages = true;
+                        es_page = false;
+                    }
+                    b"Page" => {
+                        es_page = true;
+                        es_pages = false;
+                    }
+                    _ => {
+                        es_pages = false;
+                        es_page = false;
+                    }
+                }
+            }
+            b"Count" => {
+                let Some(c) = leer_u64(&mut i) else {
+                    hijos.truncate(hijos_ini);
+                    return None;
+                };
+                // Comprueba que no sea el inicio de una referencia indirecta `n g R`.
+                let m = i;
+                saltar(&mut i);
+                if b.get(i).is_some_and(u8::is_ascii_digit) {
+                    hijos.truncate(hijos_ini);
+                    return None;
+                }
+                i = m;
+                if c > CUENTA {
+                    hijos.truncate(hijos_ini);
+                    return None;
+                }
+                cuenta_v = Some(c);
+            }
+            b"Kids" => {
+                if b.get(i) != Some(&b'[') {
+                    hijos.truncate(hijos_ini);
+                    return None;
+                }
+                i += 1;
+                hijos.truncate(hijos_ini);
+                tiene_kids = true;
+                loop {
+                    saltar(&mut i);
+                    if b.get(i) == Some(&b']') {
+                        i += 1;
+                        break;
+                    }
+                    let Some(num) = leer_u64(&mut i).and_then(|v| u32::try_from(v).ok()) else {
+                        hijos.truncate(hijos_ini);
+                        return None;
+                    };
+                    saltar(&mut i);
+                    let Some(gener) = leer_u64(&mut i) else {
+                        hijos.truncate(hijos_ini);
+                        return None;
+                    };
+                    saltar(&mut i);
+                    if gener != 0 || b.get(i) != Some(&b'R') || b.get(i + 1).is_some_and(|&c| crate::lexer::es_regular(c)) {
+                        hijos.truncate(hijos_ini);
+                        return None;
+                    }
+                    i += 1;
+                    hijos.push(num);
+                    if hijos.len() - hijos_ini >= TOPE_PLANOS {
+                        hijos.truncate(hijos_ini);
+                        return None;
+                    }
+                }
+            }
+            b"MediaBox" | b"CropBox" | b"Rotate" | b"Resources" | b"UserUnit" => {
+                hijos.truncate(hijos_ini);
+                return None;
+            }
+            _ => {
+                if saltar_valor(&mut i).is_none() {
+                    hijos.truncate(hijos_ini);
+                    return None;
+                }
+            }
+        }
+    }
+    let nodo = if es_pages {
+        true
+    } else if es_page {
+        false
+    } else if tiene_kids {
+        true
+    } else {
+        hijos.truncate(hijos_ini);
+        return Some(0);
+    };
+    if nodo {
+        let Some(c) = cuenta_v else {
+            hijos.truncate(hijos_ini);
+            return None;
+        };
+        if !tiene_kids {
+            hijos.truncate(hijos_ini);
+            return None;
+        }
+        let n = hijos.len() - hijos_ini;
+        Some(PRESENTE | NODO | PLANOS | c | ((n as u64) << DESP_LARGO))
+    } else {
+        hijos.truncate(hijos_ini);
+        Some(PRESENTE)
+    }
 }
 
 impl Arbol {
@@ -193,19 +415,19 @@ impl Arbol {
         Self { fichas, resumen: vec![Resumen::default(); n], hijos: Vec::new() }
     }
 
-    pub(crate) fn poner(&mut self, num: u32, f: Ficha, r: Resumido) {
+    pub(crate) fn poner(&mut self, num: u32, f: Option<Ficha>, bits: u64, hijos: &[u32]) {
         let i = num as usize;
-        let mut res = Resumen { bits: r.bits, hijos_ini: 0 };
-        if let Some(h) = r.hijos {
+        let mut res = Resumen { bits, hijos_ini: 0 };
+        if bits & PLANOS != 0 {
             match u32::try_from(self.hijos.len()) {
                 Ok(ini) => {
                     res.hijos_ini = ini;
-                    self.hijos.extend_from_slice(&h);
+                    self.hijos.extend_from_slice(hijos);
                 }
                 Err(_) => res.bits &= !PLANOS,
             }
         }
-        self.fichas[i] = Some(f);
+        self.fichas[i] = f;
         self.resumen[i] = res;
     }
 

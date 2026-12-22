@@ -10,7 +10,7 @@ use filtros::{Cabecera, EnMemoria, FlateParalelo, MINIMO_PARALELO, Origen, infla
 use crate::cifrado::Cifrado;
 use crate::flujos::{FLATE_HECHO, aplicar_filtros, fin_con_largo};
 use crate::ejecutor::{Ejecutor, Secuencial};
-use crate::paginas::{self, Arbol, Busqueda, Ficha, Pagina, Resumido};
+use crate::paginas::{self, Arbol, Busqueda, Ficha, Pagina, resumen_rapido};
 use crate::xref::{Entrada, Xref, leer_exacto};
 use crate::{Dic, Flujo, Fuente, Lector, Lexer, Objeto, Parser, Ref, Resultado, Token, Tramo, error};
 
@@ -467,19 +467,27 @@ impl Documento {
         }
         let mut tareas: Vec<Tarea> = por_stm.iter().map(|(&s, v)| Tarea::Stm(s, v)).collect();
         tareas.extend(sueltos.chunks(4096).map(Tarea::Sueltos));
-        let salida: Mutex<Vec<Vec<(u32, Ficha, Resumido)>>> = Mutex::new(Vec::new());
-        let guardar = |mut v: Vec<(u32, Ficha, Resumido)>, num: u32, o: Resultado<Objeto>| {
+        struct Lote {
+            nodos: Vec<(u32, Option<Ficha>, u64, u32, u32)>,
+            hijos: Vec<u32>,
+        }
+        let salida: Mutex<Vec<Lote>> = Mutex::new(Vec::new());
+        let guardar = |lote: &mut Lote, num: u32, o: Resultado<Objeto>| {
             if let Ok(Objeto::Dic(d)) = o
                 && Ficha::candidato(&d)
             {
                 let f = Ficha::desde(d);
                 let r = Arbol::resumir(self, &f);
-                v.push((num, f, r));
+                let ini = lote.hijos.len() as u32;
+                if let Some(h) = r.hijos {
+                    lote.hijos.extend_from_slice(&h);
+                }
+                let fin = lote.hijos.len() as u32;
+                lote.nodos.push((num, Some(f), r.bits, ini, fin));
             }
-            v
         };
         self.ejecutor.para_cada(tareas.len(), &|i| {
-            let mut v = Vec::new();
+            let mut lote = Lote { nodos: Vec::new(), hijos: Vec::new() };
             match &tareas[i] {
                 Tarea::Stm(stm, objs) => {
                     // Si ya estaba decodificado se aprovecha; si no, se decodifica sin guardarlo.
@@ -496,10 +504,18 @@ impl Documento {
                         if let Ok(t) = trozo_de(&s, idx, num)
                             && Ficha::candidato_crudo(t)
                         {
+                            let ini = lote.hijos.len() as u32;
+                            if let Some(bits) = resumen_rapido(t, &mut lote.hijos) {
+                                if bits != 0 {
+                                    let fin = lote.hijos.len() as u32;
+                                    lote.nodos.push((num, None, bits, ini, fin));
+                                }
+                                continue;
+                            }
                             let mut p = Parser::new(Lexer::new(Lector::con_bufer(EnMemoria::new(t), 0, buf)), true);
                             let o = p.objeto();
                             buf = p.lexer.lector.soltar_bufer();
-                            v = guardar(v, num, o);
+                            guardar(&mut lote, num, o);
                         }
                     }
                 }
@@ -533,18 +549,18 @@ impl Documento {
                             }
                             _ => self.leer_objeto_en(off, num),
                         };
-                        v = guardar(v, num, o);
+                        guardar(&mut lote, num, o);
                     }
                 }
             }
             if let Ok(mut s) = salida.lock() {
-                s.push(v);
+                s.push(lote);
             }
         });
         let mut arbol = Arbol::new(n);
-        for v in salida.into_inner().unwrap_or_default() {
-            for (num, f, r) in v {
-                arbol.poner(num, f, r);
+        for lote in salida.into_inner().unwrap_or_default() {
+            for (num, f, bits, ini, fin) in lote.nodos {
+                arbol.poner(num, f, bits, &lote.hijos[ini as usize..fin as usize]);
             }
         }
         arbol
@@ -571,7 +587,9 @@ impl Documento {
         if solo_flate && self.cifrado.is_none() && matches!(f.dic.get(b"DecodeParms"), None | Some(Objeto::Nulo)) {
             let largo = f.dic.get(b"Length").and_then(|o| self.resolver(o).ok()).and_then(|v| v.como_entero());
             let fin = fin_con_largo(&self.fuente, f.inicio, largo)?;
-            if fin - f.inicio <= TOPE_CRUDO {
+            // Si hay hilos y el stream es grande, conviene FlateParalelo en vez de inflar en serie.
+            let en_serie = fin - f.inicio < MINIMO_PARALELO || self.ejecutor.hilos() < 2;
+            if en_serie && fin - f.inicio <= TOPE_CRUDO {
                 let mut crudo = vec![0u8; (fin - f.inicio) as usize];
                 let n = leer_exacto(self.fuente.as_ref(), f.inicio, &mut crudo)?;
                 crudo.truncate(n);
