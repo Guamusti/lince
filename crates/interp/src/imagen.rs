@@ -199,16 +199,6 @@ impl Imagen {
                 bordes.push((i, c, w, z));
             }
         }
-        let lee = |o: &mut Box<dyn Origen + Send>, b: &mut [u8]| -> usize {
-            let mut n = 0;
-            while n < b.len() {
-                match o.leer(&mut b[n..]) {
-                    Ok(0) | Err(_) => break,
-                    Ok(k) => n += k,
-                }
-            }
-            n
-        };
         struct Trabajo {
             fila: Vec<[f32; 5]>,
             pend: Vec<(usize, Vec<[f32; 5]>)>,
@@ -216,24 +206,47 @@ impl Imagen {
             alfa: Vec<u8>,
         }
         let talleres: Mutex<Vec<Trabajo>> = Mutex::new(Vec::new());
-        let mut actual = reservar(filas * por)?;
-        let mut otro = if self.alto > filas { reservar(filas * por)? } else { vec![] };
-        let mut hay = lee(&mut o, &mut actual);
+        // Se pide sitio por adelantado para saber si lo hay; luego crece lo que pida cada lectura.
+        let (mut actual, mut otro) = (reservar(filas * por)?, Vec::new());
+        // Lee detrás de lo que ya hay hasta tener una fila entera. Da cuánto queda, y si se ha acabado.
+        let lee = |o: &mut Box<dyn Origen + Send>, b: &mut Vec<u8>, mut hay: usize| -> (usize, bool) {
+            while hay < por {
+                match o.anexar(b, hay, filas * por - hay) {
+                    Ok(0) | Err(_) => return (hay, true),
+                    Ok(k) => hay += k,
+                }
+            }
+            (hay, false)
+        };
+        let (mut hay, mut fin) = lee(&mut o, &mut actual, 0);
         let mut y0 = 0;
         while y0 < self.alto && hay > 0 {
-            let n = hay.div_ceil(por).min(self.alto - y0);
-            // Lo que falte de una fila cortada queda a cero.
-            actual[hay..n * por].fill(0);
-            let sigue = y0 + n < self.alto && hay == actual.len();
-            let leido = Mutex::new((&mut o, &mut otro, 0usize));
+            let mut n = (hay / por).min(self.alto - y0);
+            if fin && n * por < hay && y0 + n < self.alto {
+                // Lo que falte de una fila cortada queda a cero.
+                n += 1;
+                if actual.len() < n * por {
+                    actual.resize(n * por, 0);
+                }
+                actual[hay..n * por].fill(0);
+            }
+            let sigue = y0 + n < self.alto && !fin;
+            // El trozo de fila que sobra va al principio de lo siguiente, que se lee mientras se suma esto.
+            let resto = if sigue { hay - n * por } else { 0 };
+            if otro.len() < resto {
+                otro.resize(resto, 0);
+            }
+            otro[..resto].copy_from_slice(&actual[n * por..][..resto]);
+            let a_la_vez = sigue && !o.reparte();
+            let leido = Mutex::new((&mut o, &mut otro, (0, true)));
             const PARTE: usize = 4;
             let partes = n.div_ceil(PARTE);
-            reparto(partes + sigue as usize, &|k| {
-                let k = if sigue {
+            reparto(partes + a_la_vez as usize, &|k| {
+                let k = if a_la_vez {
                     if k == 0 {
                         if let Ok(mut l) = leido.lock() {
-                            let (o, b, hay) = &mut *l;
-                            *hay = lee(o, b);
+                            let (o, b, r) = &mut *l;
+                            *r = lee(o, b, resto);
                         }
                         return;
                     }
@@ -267,11 +280,11 @@ impl Imagen {
                     v.push(t);
                 }
             });
-            let l = leido.into_inner().map_or(0, |l| l.2);
             if !sigue {
                 break;
             }
-            hay = l;
+            let Ok((o, b, r)) = leido.into_inner() else { break };
+            (hay, fin) = if a_la_vez { r } else { lee(o, b, resto) };
             std::mem::swap(&mut actual, &mut otro);
             y0 += n;
         }
