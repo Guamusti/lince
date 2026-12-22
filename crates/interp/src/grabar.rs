@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use raster::{Capa, Geo, Indice, Lista, Op, Punto, Px, Regla, Reparto, Talleres, Trayecto, pintar_en_bytes, pintar_en_factores, pintar_listas};
+use raster::{Capa, Geo, Indice, Lista, Obra, Op, Punto, Px, Regla, Reparto, Talleres, Trayecto, pintar_en_bytes, pintar_en_factores, pintar_listas};
 use sintaxis::{Error, Resultado};
 
 /// Bytes de lista a partir de los que se pinta lo grabado.
@@ -10,52 +10,6 @@ pub const TOPE_LISTA: usize = 96 << 20;
 
 /// Una lista terminada y qué toca cada banda.
 pub type Cerrada = Arc<(Lista, Indice)>;
-
-/// Los recortes puestos al final de unas listas que ya no se guardan; `None` es un `Guardar`.
-#[derive(Default)]
-pub struct Vigentes(Vec<Option<(Trayecto, Regla)>>);
-
-impl Vigentes {
-    /// Pasa una lista más.
-    pub fn pasar(&mut self, l: &Lista, i: &Indice) {
-        let mut suyos: Vec<Option<Geo>> = Vec::new();
-        for op in i.estado().iter().map(|&i| &l.ops[i as usize]) {
-            match op {
-                Op::Guardar => suyos.push(None),
-                Op::Recortar(g) => suyos.push(Some(*g)),
-                Op::Restaurar => {
-                    let aqui = loop {
-                        match suyos.pop() {
-                            Some(None) => break true,
-                            Some(_) => {}
-                            None => break false,
-                        }
-                    };
-                    if !aqui {
-                        while let Some(Some(_)) = self.0.pop() {}
-                    }
-                }
-                _ => {}
-            }
-        }
-        self.0.extend(suyos.into_iter().map(|g| {
-            g.map(|g| {
-                let mut t = Trayecto::new();
-                l.subs(&g).for_each(|s| t.poligono(s.iter().copied()));
-                (t, g.regla)
-            })
-        }));
-    }
-
-    fn grabar(&self, l: &mut Lista) {
-        for v in &self.0 {
-            match v {
-                None => l.ops.push(Op::Guardar),
-                Some((t, regla)) => _ = grabar_recorte(l, t, *regla),
-            }
-        }
-    }
-}
 
 /// Dónde se pinta: la página, un grupo o una celda.
 pub struct Destino {
@@ -69,8 +23,8 @@ pub struct Destino {
     talleres: Arc<Talleres>,
     /// Píxeles que ocupa: x0, y0, ancho, alto.
     pub marco: (usize, usize, usize, usize),
-    /// Lo ya pintado. Se reserva al primer volcado.
-    pub capa: Option<Capa>,
+    /// Donde se pinta lo que ya no cabe en listas. Empieza con el primer volcado, o con una tubería.
+    obra: Option<Obra>,
     tope: usize,
     /// La celda de un patrón no se puede volcar: no se sabe dónde caerá.
     pub celda: bool,
@@ -94,7 +48,7 @@ impl Destino {
             libres: Vec::new(),
             talleres: Arc::default(),
             marco,
-            capa: None,
+            obra: None,
             tope: TOPE_LISTA,
             celda: false,
             trozo: false,
@@ -132,31 +86,29 @@ impl Destino {
         self.previas.push(l);
     }
 
-    /// Entrega lo grabado y lo pintado, para que siga una [`raster::Obra`], y si había algo pintado. `None` si no hay
-    /// memoria para la capa.
-    pub fn ceder(&mut self) -> Option<(Capa, bool, Vec<Cerrada>)> {
-        let (x, y, w, h) = self.marco;
-        let habia = self.capa.is_some();
-        let capa = self.capa.take().or_else(|| Capa::new(x, y, w, h))?;
+    /// Si ya hay algo pintado.
+    pub fn pintado(&self) -> bool {
+        self.obra.is_some()
+    }
+
+    /// Pasa lo grabado a la obra, y la presta. Si no la hay, empieza una, que con `espera` no pinta hasta que sea seguro
+    /// que [`Destino::bytes`] no miraría las costuras. `None` si no hay memoria.
+    pub fn prestar(&mut self, espera: bool) -> Option<Obra> {
+        let o = self.obra.take().or_else(|| Obra::new(self.marco, self.talleres.clone(), espera))?;
         self.cerrar();
         self.peso_previas = 0;
-        Some((capa, habia, std::mem::take(&mut self.previas)))
+        self.previas.drain(..).for_each(|l| o.poner(l));
+        Some(o)
     }
 
-    /// Sigue desde donde la haya dejado la obra: con las listas que no ha llegado a pintar, o con lo pintado y los
-    /// recortes vigentes. `capa` es `None` si sigue sin nada pintado. `funde`: si hay modos de fusión en lo que ha
-    /// pintado.
-    pub fn retomar(&mut self, capa: Option<Capa>, listas: Option<Vec<Cerrada>>, vigentes: &Vigentes, funde: bool) {
+    /// Recoge la obra prestada; si no ha llegado a pintar nada, se queda solo con sus listas. `funde`: si hay modos de
+    /// fusión en lo que se le ha añadido.
+    pub fn devolver(&mut self, mut o: Obra, funde: bool) {
         self.lista.funde |= funde;
-        self.capa = capa;
-        match listas {
+        match o.intacta() {
             Some(l) => l.into_iter().for_each(|l| self.poner(l)),
-            None => vigentes.grabar(&mut self.lista),
+            None => self.obra = Some(o),
         }
-    }
-
-    pub fn talleres(&self) -> Arc<Talleres> {
-        self.talleres.clone()
     }
 
     /// Añade una lista hecha aparte, ya mirada, y pinta si se junta demasiado.
@@ -207,87 +159,67 @@ impl Destino {
         self.volcar(reparto)
     }
 
-    /// Pinta lo grabado y deja la lista vacía, salvo los recortes vigentes, que se vuelven a poner.
+    /// Pinta lo grabado y deja la lista vacía. Los recortes siguen puestos en la obra.
     pub fn volcar(&mut self, reparto: Reparto) -> Resultado<()> {
-        let mut vigentes: Vec<Option<(&Lista, Geo)>> = Vec::new(); // None es un Guardar
-        let estado = self.previas.iter().map(|p| &**p).flat_map(|(l, i)| i.estado().iter().map(move |&i| (l, &l.ops[i as usize])));
-        for (l, op) in estado.chain(self.lista.ops.iter().map(|o| (&self.lista, o))) {
-            match op {
-                Op::Guardar => vigentes.push(None),
-                Op::Restaurar => while let Some(Some(_)) = vigentes.pop() {},
-                Op::Recortar(g) => vigentes.push(Some((l, *g))),
-                _ => {}
-            }
-        }
-        // Muchos recortes encadenados: volcar no liberaría casi nada. Se amplía el tope.
-        let peso: usize =
-            vigentes.iter().flatten().map(|(l, g)| 120 + 16 * l.subs(g).map(<[Punto]>::len).sum::<usize>()).sum();
-        if peso > self.tope / 4 && self.tope < 4 << 30 {
-            self.tope *= 2;
-            return Ok(());
-        }
-        let mut nueva = Lista { fija: self.lista.fija, funde: self.lista.funde, golpe: self.lista.golpe, ..Lista::default() };
-        let mut t = Trayecto::new();
-        for v in &vigentes {
-            match v {
-                None => nueva.ops.push(Op::Guardar),
-                Some((l, g)) => {
-                    t.vaciar();
-                    for s in l.subs(g) {
-                        t.poligono(s.iter().copied());
-                    }
-                    grabar_recorte(&mut nueva, &t, g.regla);
-                }
-            }
-        }
-        let (x, y, w, h) = self.marco;
-        if self.capa.is_none() {
-            self.capa = Some(Capa::new(x, y, w, h).ok_or_else(sin_memoria)?);
-        }
-        self.cerrar();
-        if let Some(c) = &mut self.capa {
-            pintar_listas(c, &self.previas, &self.talleres, reparto);
-        }
-        // Se reaprovecha la memoria de las listas.
-        let usadas: Vec<_> = self.previas.drain(..).filter_map(Arc::into_inner).map(|p| Mutex::new(p.0)).collect();
-        reparto(usadas.len(), &|i| {
-            if let Ok(mut l) = usadas[i].lock() {
-                l.vaciar();
+        let mut o = self.prestar(false).ok_or_else(sin_memoria)?;
+        let libres = Mutex::new(std::mem::take(&mut self.libres));
+        o.apurar(reparto, &|l| {
+            if let Ok(mut v) = libres.lock() {
+                v.push(l);
             }
         });
-        self.libres.extend(usadas.into_iter().filter_map(|l| l.into_inner().ok()));
-        self.peso_previas = 0;
-        self.lista = Lista { fija: self.lista.fija, funde: self.lista.funde, golpe: self.lista.golpe, ..self.libres.pop().unwrap_or_default() };
-        self.lista.ops.append(&mut nueva.ops);
-        self.lista.pts.append(&mut nueva.pts);
-        self.lista.fines.append(&mut nueva.fines);
-        self.lista.dudosos.append(&mut nueva.dudosos);
+        self.libres = libres.into_inner().unwrap_or_default();
+        self.obra = Some(o);
         Ok(())
     }
 
     /// Termina y da la capa pintada.
     pub fn capa_final(mut self, reparto: Reparto) -> Resultado<Capa> {
+        if self.pintado() {
+            return self.prestar(false).and_then(|o| o.capa(reparto)).ok_or_else(sin_memoria);
+        }
         let (x, y, w, h) = self.marco;
-        let mut c = match self.capa.take() {
-            Some(c) => c,
-            None => Capa::new(x, y, w, h).ok_or_else(sin_memoria)?,
-        };
+        let mut c = Capa::new(x, y, w, h).ok_or_else(sin_memoria)?;
         self.cerrar();
         pintar_listas(&mut c, &self.previas, &self.talleres, reparto);
         Ok(c)
     }
 
+    /// Termina y da lo grabado y, si no ha cabido, lo pintado: entonces la lista está vacía.
+    pub fn para_grupo(mut self, reparto: Reparto) -> Resultado<(Lista, Option<Capa>)> {
+        if !self.pintado() {
+            return Ok((self.lista, None));
+        }
+        let vacia = Lista { fija: self.lista.fija, funde: self.lista.funde, golpe: self.lista.golpe, ..Lista::default() };
+        self.lista.funde = false;
+        Ok((vacia, Some(self.capa_final(reparto)?)))
+    }
+
     /// Termina y da lo que diga `valor` de cada píxel.
     pub fn factores(mut self, reparto: Reparto, valor: impl Fn(&Px) -> f32 + Sync) -> Resultado<Vec<f32>> {
+        if self.pintado() {
+            return Ok(self.capa_final(reparto)?.px.iter().map(valor).collect());
+        }
         self.cerrar();
-        pintar_en_factores(self.capa, self.marco, &self.previas, &self.talleres, reparto, valor).ok_or_else(sin_memoria)
+        pintar_en_factores(self.marco, &self.previas, &self.talleres, reparto, valor).ok_or_else(sin_memoria)
     }
 
     /// Termina y da la página en bytes sobre blanco: RGB (`N` = 3) o RGBA (`N` = 4). `sin_costuras`: que los
     /// polígonos que comparten un lado no dejen ver el fondo por él.
     pub fn bytes<const N: usize>(mut self, reparto: Reparto, sin_costuras: bool) -> Resultado<Vec<u8>> {
+        if self.pintado() {
+            let o = self.prestar(false).ok_or_else(sin_memoria)?;
+            let libres = Mutex::new(self.libres);
+            let v = o.bytes::<N>(reparto, &|l| {
+                if let Ok(mut v) = libres.lock() {
+                    v.push(l);
+                }
+            });
+            self.talleres.guardar(libres.into_inner().unwrap_or_default().into_iter().chain([self.lista]));
+            return v.ok_or_else(sin_memoria);
+        }
         self.cerrar();
-        let v = pintar_en_bytes::<N>(self.capa, self.marco, &self.previas, &self.talleres, reparto, sin_costuras);
+        let v = pintar_en_bytes::<N>(self.marco, &self.previas, &self.talleres, reparto, sin_costuras);
         let usadas = self.previas.into_iter().filter_map(Arc::into_inner).map(|l| l.0);
         self.talleres.guardar(usadas.chain(self.libres).chain([self.lista]));
         v.ok_or_else(sin_memoria)

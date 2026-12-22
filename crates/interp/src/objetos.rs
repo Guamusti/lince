@@ -410,13 +410,14 @@ impl<'a> Interprete<'a> {
         aislado: bool,
         fino: usize,
     ) -> Resultado<()> {
-        if d.lista.is_empty() && d.capa.is_none() {
+        let (lista, capa) = d.para_grupo(self.reparto)?;
+        if lista.is_empty() && capa.is_none() {
             return Ok(());
         }
         let l = &mut self.destino.lista;
-        l.funde |= mezcla != Mezcla::Normal || (!aislado && d.lista.funde);
-        l.anidado += d.lista.peso() + d.capa.as_ref().map_or(0, |c| c.px.len() * 16);
-        let g = Grupo { lista: d.lista, capa: d.capa, x0: x, y0: y, x1: x + w, y1: y + h, alfa, mezcla, mascara, aislado, fino };
+        l.funde |= mezcla != Mezcla::Normal || (!aislado && lista.funde);
+        l.anidado += lista.peso() + capa.as_ref().map_or(0, |c| c.px.len() * 16);
+        let g = Grupo { lista, capa, x0: x, y0: y, x1: x + w, y1: y + h, alfa, mezcla, mascara, aislado, fino };
         self.destino.op(Op::Grupo(Box::new(g)), self.reparto)
     }
 

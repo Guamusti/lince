@@ -184,6 +184,23 @@ fn tuberia_que_no_empieza() {
     iguales_tal_cual("sin cortes", &[&gordos[0], &gordos[1], &gordos[2]]);
 }
 
+/// Los operadores pueden ir pegados al nombre que sigue: también ahí se corta. Y los recortes de una tubería siguen
+/// puestos en la siguiente tal como estaban, sin volver a ponerlos encima de lo pintado.
+#[test]
+fn operadores_pegados_y_recortes_entre_tuberias() {
+    let mut z = Azar(3);
+    let mut s = String::from("q 1 0 0 rg 0 0 200 200 re f ");
+    for i in 0..30_000 {
+        let r = 95.0 - i as f64 * 0.002;
+        let (x, y) = (100.0 - r + z.coord() * 1e-4, 100.0 - r);
+        let _ = write!(s, "{x:.4} 100 m 100 {y:.4} l {:.4} 100 l 100 {:.4} l h W n/DeviceRGB cs ", 200.0 - x, 200.0 - y);
+        let _ = writeln!(s, "{:.3} {:.3} 0.5 sc 0 0 200 200 re f/RelativeColorimetric ri", z.coord() / 200.0, z.coord() / 200.0);
+    }
+    let corte = |n: usize| s[..s.len() * n / 3].rfind('\n').expect("línea") + 1;
+    let (a, b) = (corte(1), corte(2));
+    iguales("pegados", &[&s[..a], &s[a..b], &s[b..], "Q 0 1 0 rg 5 5 9 9 re f"]);
+}
+
 /// Un solo path con todo dentro, que los trozos tienen que juntar.
 #[test]
 fn path_repartido_entre_trozos() {

@@ -20,7 +20,7 @@ use sintaxis::{Documento, Lector, Objeto, Resultado};
 use crate::contenido::{Avisos, CLASE, Cabecera, Interprete, Pausa, SUBS_TRAZO, es_regular, numero};
 use crate::estado::Estado;
 use crate::fuente::CacheFuentes;
-use crate::grabar::{Destino, TOPE_LISTA, Vigentes};
+use crate::grabar::{Destino, TOPE_LISTA};
 use crate::texto::Fuentes;
 
 /// Contenido a partir del que merece la pena.
@@ -67,9 +67,8 @@ struct Relevo {
     hechos: Vec<Option<(Hecho, (usize, usize))>>,
     /// La primera pieza que no se ha podido hacer.
     roto: usize,
-    /// Las que ya han dado su lista para pintar, y lo que dejan.
+    /// Las que ya han dado su lista para pintar, y si hay modos de fusión en ellas.
     puestas: usize,
-    vigentes: Vigentes,
     funde: bool,
 }
 
@@ -85,7 +84,6 @@ impl Relevo {
             }
             let (l, i) = (std::mem::take(&mut h.lista), std::mem::take(&mut h.indice));
             if !l.is_empty() {
-                self.vigentes.pasar(&l, &i);
                 self.funde |= l.funde;
                 obra.poner(Arc::new((l, i)));
             }
@@ -258,8 +256,9 @@ fn buscar(v: &[u8], desde: usize) -> Option<Corte> {
         if fin >= tope {
             return None;
         }
-        if v[fin] == b' ' || v[fin] == b'\n' {
-            let pos = fin + 1;
+        // Lo que sigue puede ir pegado, si empieza por un delimitador: `f/DeviceRGB cs`.
+        if blanco(v[fin]) || matches!(v[fin], b'/' | b'[' | b'(' | b'<') {
+            let pos = fin + blanco(v[fin]) as usize;
             match &v[i..fin] {
                 b"S" | b"s" | b"f" | b"F" | b"f*" | b"B" | b"B*" | b"b" | b"b*" | b"n" | b"ET" | b"Q" => {
                     return Some(Corte { pos, abierto: false, actual: None });
@@ -805,22 +804,14 @@ impl Interprete<'_> {
         let comun = self.comun();
         let a = Arranque { estado: self.estado.clone(), pila: self.pila.clone(), grabado: self.grabado };
         let cabeza = BUSCA.max(buf.len() - corte.pos);
-        let espera = self.fusion_fina && self.destino.capa.is_none();
-        let Some((mut capa, habia, previas)) = self.destino.ceder() else { return Ok(false) };
-        let talleres = self.destino.talleres();
-        let mut obra = Obra::new(&mut capa, &talleres, espera);
-        let mut vigentes = Vigentes::default();
-        for l in previas {
-            vigentes.pasar(&l.0, &l.1);
-            obra.poner(l);
-        }
+        let espera = self.fusion_fina && !self.destino.pintado();
+        let Some(obra) = self.destino.prestar(espera) else { return Ok(false) };
         let paso = Mutex::new(Relevo {
             colas: vec![Some(Arc::new((std::mem::take(buf), *corte)))],
             arranques: vec![Some(a)],
             hechos: vec![],
             roto: usize::MAX,
             puestas: 0,
-            vigentes,
             funde: false,
         });
         let hay = Condvar::new();
@@ -886,13 +877,8 @@ impl Interprete<'_> {
             seguir && obra.vivo() < 4 * TOPE_LISTA
         });
         let p = paso.into_inner().unwrap_or_else(|e| e.into_inner());
-        let sin_pintar = obra.intacta();
-        if sin_pintar.is_none() {
-            obra.acabar(self.reparto, &libre);
-        }
         self.destino.libres = libres.into_inner().unwrap_or_default();
-        let capa = (habia || sin_pintar.is_none()).then_some(capa);
-        self.destino.retomar(capa, sin_pintar, &p.vigentes, p.funde);
+        self.destino.devolver(obra, p.funde);
         let mut n = 0;
         for h in p.hechos.into_iter().take(p.roto) {
             let Some((h, marcas)) = h else { break };

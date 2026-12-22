@@ -1631,10 +1631,29 @@ pub fn pintar_listas(capa: &mut Capa, listas: Listas, talleres: &Talleres, repar
 
 type Cerrada = Arc<(Lista, Indice)>;
 
-/// Una banda que se va pintando, y cuántas listas lleva.
-struct Viva<'a> {
-    banda: Banda<'a>,
+/// Una banda a medio pintar: sus píxeles, lo que tiene sin asentar y cuántas listas lleva.
+#[derive(Default)]
+struct Viva {
+    px: Vec<Px>,
+    pend: Vec<Option<Pend>>,
+    lleno: Option<[f32; 3]>,
+    niveles: Vec<Nivel>,
+    prof: u32,
     listas: usize,
+}
+
+impl Viva {
+    /// Sigue pintando donde se dejó. `y`: su primera fila.
+    fn con(&mut self, (x0, y, ancho): (usize, usize, usize), f: impl FnOnce(&mut Banda)) {
+        let alto = self.px.len() / ancho.max(1);
+        let mut b = Banda::new(x0, y, ancho, alto, &mut self.px);
+        if !self.pend.is_empty() {
+            b.pend = std::mem::take(&mut self.pend);
+        }
+        (b.lleno, b.niveles, b.prof) = (self.lleno, std::mem::take(&mut self.niveles), self.prof);
+        f(&mut b);
+        (self.pend, self.lleno, self.niveles, self.prof) = (b.pend, b.lleno, b.niveles, b.prof);
+    }
 }
 
 /// Lo que llega a una [`Obra`]. Todo por orden de llegada.
@@ -1650,10 +1669,13 @@ struct Cola {
     pinturas: usize,
 }
 
-/// Pinta sobre una capa listas que van llegando, sin esperar a que estén todas: cada banda va por donde va. Así el
-/// trabajo de pintar rellena los huecos de quien las hace, y su memoria se vuelve a usar mientras aún está en la caché.
-pub struct Obra<'a> {
-    bandas: Vec<Mutex<Viva<'a>>>,
+/// Un lienzo donde se pintan listas que van llegando, sin esperar a que estén todas: cada banda va por donde va. Así
+/// el trabajo de pintar rellena los huecos de quien las hace, y su memoria se vuelve a usar mientras aún está en la
+/// caché. Los recortes de una lista siguen puestos en las siguientes.
+pub struct Obra {
+    /// x0, y0, ancho, alto.
+    marco: (usize, usize, usize, usize),
+    bandas: Vec<Mutex<Viva>>,
     /// Lo que pesan las listas que lleva pintadas cada banda, y las que han llegado.
     pintado: Vec<AtomicUsize>,
     llegado: AtomicUsize,
@@ -1662,27 +1684,32 @@ pub struct Obra<'a> {
     cola: Mutex<Cola>,
     /// Si ya se puede pintar.
     abierta: AtomicBool,
-    talleres: &'a Talleres,
+    /// Si se ha pintado algo.
+    tocada: AtomicBool,
+    talleres: Arc<Talleres>,
 }
 
-impl<'a> Obra<'a> {
-    /// `espera`: no pintar hasta estar seguros de que [`pintar_en_bytes`] no vería costuras en estas listas.
-    pub fn new(capa: &'a mut Capa, talleres: &'a Talleres, espera: bool) -> Self {
-        let (ancho, x0, y0) = (capa.ancho.max(1), capa.x0, capa.y0);
-        let banda = |(i, px): (usize, &'a mut [Px])| {
-            let banda = Banda::new(x0, y0 + i * FILAS, ancho, px.len() / ancho, px);
-            Mutex::new(Viva { banda, listas: 0 })
-        };
-        let bandas: Vec<_> = capa.px.chunks_mut(FILAS * ancho).enumerate().map(banda).collect();
-        Obra {
-            pintado: bandas.iter().map(|_| AtomicUsize::new(0)).collect(),
-            bandas,
+impl Obra {
+    /// `espera`: no pintar hasta estar seguros de que [`pintar_en_bytes`] no vería costuras en estas listas. `None` si
+    /// no hay memoria.
+    pub fn new(marco: (usize, usize, usize, usize), talleres: Arc<Talleres>, espera: bool) -> Option<Obra> {
+        let (_, _, ancho, alto) = marco;
+        let largo = ancho.checked_mul(alto)?;
+        Vec::<Px>::new().try_reserve_exact(largo).ok()?;
+        let n = if ancho > 0 { alto.div_ceil(FILAS) } else { 0 };
+        // A cero sin tocarlos: los estrena quien los pinta.
+        let px = |i: usize| vec![[0.0; 4]; FILAS.min(alto - i * FILAS) * ancho];
+        Some(Obra {
+            marco,
+            bandas: (0..n).map(|i| Mutex::new(Viva { px: px(i), ..Viva::default() })).collect(),
+            pintado: (0..n).map(|_| AtomicUsize::new(0)).collect(),
             llegado: AtomicUsize::new(0),
             vivo: AtomicUsize::new(0),
             cola: Mutex::default(),
             abierta: AtomicBool::new(!espera),
+            tocada: AtomicBool::new(false),
             talleres,
-        }
+        })
     }
 
     /// Añade una lista encima de las que ya hay. Quien la llame desde varios hilos pone el orden.
@@ -1721,8 +1748,13 @@ impl<'a> Obra<'a> {
         }
     }
 
+    /// Dónde empieza una banda.
+    fn sitio(&self, i: usize) -> (usize, usize, usize) {
+        (self.marco.0, self.marco.1 + i * FILAS, self.marco.2)
+    }
+
     /// Pinta en una banda todo lo que haya llegado.
-    fn pintar(&self, i: usize, v: &mut Viva<'a>, libre: &dyn Fn(Lista)) {
+    fn pintar(&self, i: usize, v: &mut Viva, libre: &dyn Fn(Lista)) {
         let ini = v.listas;
         let (listas, total) = {
             let Ok(c) = self.cola.lock() else { return };
@@ -1730,7 +1762,8 @@ impl<'a> Obra<'a> {
             (c.listas[ini..].iter().flatten().cloned().collect::<Vec<_>>(), c.hasta.last().copied().unwrap_or(0))
         };
         if listas.iter().any(|l| !l.1.de(i).is_empty() || !l.1.estado.is_empty()) {
-            self.talleres.con(|t| v.banda.ejecutar_banda(t, &listas, i, None));
+            self.tocada.store(true, Ordering::Relaxed);
+            self.talleres.con(|t| v.con(self.sitio(i), |b| b.ejecutar_banda(t, &listas, i, None)));
         }
         v.listas = ini + listas.len();
         self.pintado[i].store(total, Ordering::Relaxed);
@@ -1753,30 +1786,77 @@ impl<'a> Obra<'a> {
         }
     }
 
-    /// Si no se ha pintado nada aún, devuelve las listas; si no, `None`.
+    /// Si no se ha pintado nada aún, da las listas y la obra ya no sirve; si no, `None`.
     pub fn intacta(&mut self) -> Option<Vec<Cerrada>> {
-        if self.pintado.iter().any(|p| p.load(Ordering::Relaxed) > 0) {
+        if *self.tocada.get_mut() {
             return None;
         }
         Some(std::mem::take(&mut self.cola.get_mut().ok()?.listas).into_iter().flatten().collect())
     }
 
-    /// Pinta lo que quede. Los recortes vigentes se cierran.
-    pub fn acabar(self, reparto: Reparto, libre: &(dyn Fn(Lista) + Sync)) {
+    /// Pinta todo lo que falta. Los recortes se quedan puestos.
+    pub fn apurar(&mut self, reparto: Reparto, libre: &(dyn Fn(Lista) + Sync)) {
+        self.todas(reparto, libre, &|_, _, _| ());
+        // Ya no hace falta saber cómo han ido llegando.
+        self.cola = Mutex::default();
+        self.abierta = AtomicBool::new(true);
+        self.llegado = AtomicUsize::new(0);
+        for (p, b) in self.pintado.iter_mut().zip(&mut self.bandas) {
+            *p.get_mut() = 0;
+            if let Ok(b) = b.get_mut() {
+                b.listas = 0;
+            }
+        }
+    }
+
+    /// Lo mismo, y a cada banda, cuando está al día, le hace algo.
+    fn todas(&self, reparto: Reparto, libre: &(dyn Fn(Lista) + Sync), luego: &(dyn Fn(usize, &mut Banda, &mut Taller) + Sync)) {
+        let listas: Vec<Cerrada> = self.cola.lock().map(|c| c.listas.iter().flatten().cloned().collect()).unwrap_or_default();
+        let dudas = Dudas::new(&listas);
+        reparto(dudas.lotes, &|i| dudas.mirar(i));
+        drop(listas);
         reparto(self.bandas.len(), &|i| {
             if let Ok(mut v) = self.bandas[i].lock() {
                 self.pintar(i, &mut v, libre);
-                self.talleres.con(|t| v.banda.terminar(t));
+                self.talleres.con(|t| v.con(self.sitio(i), |b| luego(i, b, t)));
             }
         });
     }
+
+    /// Termina y da lo pintado.
+    pub fn capa(self, reparto: Reparto) -> Option<Capa> {
+        self.todas(reparto, &|_| (), &|_, b, t| b.terminar(t));
+        let (x0, y0, ancho, alto) = self.marco;
+        let mut px = Vec::new();
+        px.try_reserve_exact(ancho * alto).ok()?;
+        for b in self.bandas {
+            px.append(&mut b.into_inner().ok()?.px);
+        }
+        Some(Capa { x0, y0, ancho, alto, px })
+    }
+
+    /// Termina y da los bytes sobre blanco, como [`pintar_en_bytes`].
+    pub fn bytes<const N: usize>(self, reparto: Reparto, libre: &(dyn Fn(Lista) + Sync)) -> Option<Vec<u8>> {
+        let (_, _, ancho, alto) = self.marco;
+        let mut sal = self.talleres.lienzo(ancho.checked_mul(alto)?.checked_mul(N)?)?;
+        if sal.is_empty() {
+            return Some(sal);
+        }
+        let trozos: Vec<Mutex<&mut [u8]>> = sal.chunks_mut(FILAS * ancho * N).map(Mutex::new).collect();
+        self.todas(reparto, libre, &|i, b, t| {
+            if let Ok(mut sal) = trozos[i].lock() {
+                b.terminar_en::<N>(t, &mut sal);
+            }
+        });
+        drop(trozos);
+        Some(sal)
+    }
 }
 
-/// Pinta las listas, encima de `capa` si ya hay algo, y da bytes sobre blanco: RGB con `N` = 3 y RGBA opaco
-/// con `N` = 4. Con `sin_costuras`, si hay polígonos que comparten lados se pinta más fino. Cada banda se pasa a bytes en cuanto está, sin guardar la página en coma flotante. `None`
-/// si no hay memoria.
+/// Pinta las listas y da bytes sobre blanco: RGB con `N` = 3 y RGBA opaco con `N` = 4. Con `sin_costuras`, si hay
+/// polígonos que comparten lados se pinta más fino. Cada banda se pasa a bytes en cuanto está, sin guardar la página
+/// en coma flotante. `None` si no hay memoria.
 pub fn pintar_en_bytes<const N: usize>(
-    capa: Option<Capa>,
     (x0, y0, ancho, alto): (usize, usize, usize, usize),
     listas: Listas,
     talleres: &Talleres,
@@ -1794,14 +1874,14 @@ pub fn pintar_en_bytes<const N: usize>(
     // Antes de las bandas, qué paths son simples: si se dejara para cuando hace falta, las bandas vecinas, que
     // suelen necesitar los mismos, se esperarían unas a otras.
     let dudas = Dudas::new(listas);
-    let finas = sin_costuras && capa.is_none() && hay_costuras(listas);
+    let finas = sin_costuras && hay_costuras(listas);
     reparto(dudas.lotes + trozos.len(), &|i| {
         let Some(i) = i.checked_sub(dudas.lotes) else { return dudas.mirar(i) };
         let Ok(mut sal) = trozos[i].lock() else {
             return;
         };
         let pinta = listas.iter().any(|l| !l.1.de(i).is_empty());
-        if !pinta && capa.is_none() {
+        if !pinta {
             return sal.fill(255); // blanca
         }
         let n = sal.len() / N;
@@ -1823,17 +1903,8 @@ pub fn pintar_en_bytes<const N: usize>(
                 return;
             }
             let (y, alto) = (y0 + i * FILAS, n / ancho);
-            let mut b = match &capa {
-                Some(c) => {
-                    px.clear();
-                    px.extend_from_slice(&c.px[i * FILAS * ancho..][..n]);
-                    Banda::new(x0, y, ancho, alto, &mut px)
-                }
-                None => {
-                    px.resize(px.len().max(n), [0.0; 4]);
-                    Banda::vacia(x0, y, ancho, alto, &mut px[..n])
-                }
-            };
+            px.resize(px.len().max(n), [0.0; 4]);
+            let mut b = Banda::vacia(x0, y, ancho, alto, &mut px[..n]);
             b.ejecutar_banda(t, listas, i, None);
             b.terminar_en::<N>(t, &mut sal);
             t.px = px;
@@ -1843,10 +1914,9 @@ pub fn pintar_en_bytes<const N: usize>(
     Some(sal)
 }
 
-/// Pinta las listas, encima de `capa` si ya hay algo, y da de cada píxel solo lo que diga `valor`: para las máscaras,
+/// Pinta las listas y da de cada píxel solo lo que diga `valor`: para las máscaras,
 /// que así no pasan por una capa entera. `None` si no hay memoria.
 pub fn pintar_en_factores(
-    capa: Option<Capa>,
     (x0, y0, ancho, alto): (usize, usize, usize, usize),
     listas: Listas,
     talleres: &Talleres,
@@ -1864,25 +1934,17 @@ pub fn pintar_en_factores(
     reparto(dudas.lotes + trozos.len(), &|i| {
         let Some(i) = i.checked_sub(dudas.lotes) else { return dudas.mirar(i) };
         let Ok(mut sal) = trozos[i].lock() else { return };
-        let hecho = capa.as_ref().map(|c| &c.px[i * FILAS * ancho..][..sal.len()]);
-        let pasar = |sal: &mut [f32], px: &[Px]| sal.iter_mut().zip(px).for_each(|(s, p)| *s = valor(p));
         if listas.iter().all(|l| l.1.de(i).is_empty()) {
-            return match hecho {
-                Some(px) => pasar(&mut sal, px),
-                None => sal.fill(valor(&[0.0; 4])),
-            };
+            return sal.fill(valor(&[0.0; 4]));
         }
         talleres.con(|t| {
             let mut px = std::mem::take(&mut t.px);
             px.clear();
-            match hecho {
-                Some(c) => px.extend_from_slice(c),
-                None => px.resize(sal.len(), [0.0; 4]),
-            }
+            px.resize(sal.len(), [0.0; 4]);
             let mut b = Banda::new(x0, y0 + i * FILAS, ancho, sal.len() / ancho, &mut px);
             b.ejecutar_banda(t, listas, i, None);
             b.terminar(t);
-            pasar(&mut sal, &px);
+            sal.iter_mut().zip(&px).for_each(|(s, p)| *s = valor(p));
             t.px = px;
         });
     });

@@ -555,7 +555,7 @@ fn tramos(semilla: u64, (w, h): (usize, usize), opaco: f32, talleres: &Talleres)
         }
     }
     let i = Indice::new(&l, 0, h);
-    pintar_en_bytes::<3>(None, (0, 0, w, h), &[std::sync::Arc::new((l, i))], talleres, &|n, f| (0..n).for_each(f), false).expect("bytes")
+    pintar_en_bytes::<3>((0, 0, w, h), &[std::sync::Arc::new((l, i))], talleres, &|n, f| (0..n).for_each(f), false).expect("bytes")
 }
 
 #[test]
