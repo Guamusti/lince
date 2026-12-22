@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use crate::cobertura::Escaner;
+use crate::cobertura::{Escaner, Trecho};
 use crate::costuras::hay_costuras;
 use crate::lista::{Mota, Capa, Celda, EnTabla, Extra, Forma, Geo, Grupo, Lista, Op, RellenoPatron, Tinta};
 use crate::mezcla::{Mezcla, Px, componer, normal};
@@ -31,6 +31,8 @@ const TABLA_MIN: f64 = 8.0;
 const TOPE_TABLAS: usize = 8;
 /// Un color liso opaco sobre al menos estos píxeles se deja pendiente.
 const PEND_MIN: usize = 16;
+/// Lado de las losetas de un tramo pendiente, en bits; más en las bandas muy anchas.
+const LOSETA: u32 = 4;
 /// Lado al que se dibuja una celda para calcular su color medio.
 const LADO_MEDIA: usize = 240;
 /// Filas de la página que se pintan a la vez en un grupo de píxeles más finos.
@@ -52,11 +54,32 @@ pub struct Taller {
     solo_medias: bool,
 }
 
+/// Un tramo de un color que aún no se ha escrito del todo.
 #[derive(Clone, Copy)]
 struct Pend {
     a: u32,
     b: u32,
-    c: [f32; 3],
+    c: Px,
+    /// Las losetas de la fila que ya están en `px`, una por bit.
+    hechas: u64,
+}
+
+impl Pend {
+    fn new(a: usize, b: usize, c: [f32; 3]) -> Pend {
+        Pend { a: a as u32, b: b as u32, c: [c[0], c[1], c[2], 1.0], hechas: 0 }
+    }
+
+    /// Lo que hay en el píxel `x`, si no está en `px`.
+    #[inline]
+    fn en(&self, x: usize, loseta: u32) -> Option<Px> {
+        (x >= self.a as usize && x < self.b as usize && self.hechas >> (x >> loseta) & 1 == 0).then_some(self.c)
+    }
+}
+
+/// Un bit por cada loseta que tocan los píxeles `a..b`, que no están vacíos.
+#[inline]
+fn losetas(a: usize, b: usize, loseta: u32) -> u64 {
+    (!0 << (a >> loseta)) & (!0 >> (63 - ((b - 1) >> loseta)))
 }
 
 /// Cómo se compone cada pintura con las anteriores.
@@ -78,8 +101,11 @@ struct Banda<'a> {
     px: &'a mut [Px],
     /// Lo que hay debajo de un grupo no aislado.
     fondo: Option<Vec<Px>>,
-    /// Un tramo opaco y liso por fila que aún no se ha escrito: si otro lo tapa, no hace falta.
+    /// Un tramo opaco y liso por fila que aún no se ha escrito: si otro lo tapa, no hace falta. Cuando se pinta
+    /// encima de una parte, se escriben solo las losetas que toca.
     pend: Vec<Option<Pend>>,
+    /// Una loseta son `1 << loseta` píxeles: las de una fila caben en 64 bits.
+    loseta: u32,
     /// Un color opaco que tapa todo lo que se ve de la banda y aún no se ha escrito. Mientras lo hay, no hay
     /// tramos en `pend`.
     lleno: Option<[f32; 3]>,
@@ -92,7 +118,18 @@ struct Banda<'a> {
 
 impl<'a> Banda<'a> {
     fn new(x0: usize, y0: usize, ancho: usize, alto: usize, px: &'a mut [Px]) -> Self {
-        Banda { x0, y0, ancho, alto, px, fondo: None, pend: vec![None; alto], lleno: None, niveles: vec![], prof: 0, modo: Modo::Normal, fina: false }
+        let mut loseta = LOSETA;
+        while ancho > 64 << loseta {
+            loseta += 1;
+        }
+        Banda { x0, y0, ancho, alto, px, fondo: None, pend: vec![None; alto], loseta, lleno: None, niveles: vec![], prof: 0, modo: Modo::Normal, fina: false }
+    }
+
+    /// Vacía, sin que haga falta que `px` lo esté.
+    fn vacia(x0: usize, y0: usize, ancho: usize, alto: usize, px: &'a mut [Px]) -> Self {
+        let mut b = Self::new(x0, y0, ancho, alto, px);
+        b.pend.fill(Some(Pend { c: [0.0; 4], ..Pend::new(0, ancho, [0.0; 3]) }));
+        b
     }
 
     /// Ventana en la que se puede pintar.
@@ -117,10 +154,22 @@ impl<'a> Banda<'a> {
         self.niveles.last().map_or((0, self.ancho), |n| if y >= n.y0 && y < n.y1 { n.filas[y - n.y0] } else { (0, 0) })
     }
 
+    /// Escribe todo lo pendiente de una fila.
     #[inline]
     fn volcar(&mut self, y: usize) {
-        if let Some(p) = self.pend[y].take() {
-            self.px[y * self.ancho..][p.a as usize..p.b as usize].fill([p.c[0], p.c[1], p.c[2], 1.0]);
+        self.volcar_en(y, 0, self.ancho);
+        self.pend[y] = None;
+    }
+
+    /// Escribe lo pendiente en los píxeles `a..b` de una fila, para pintar encima.
+    #[inline]
+    fn volcar_en(&mut self, y: usize, a: usize, b: usize) {
+        let Some(p) = &mut self.pend[y] else { return };
+        let faltan = if a < b { losetas(a, b, self.loseta) & !p.hechas } else { 0 };
+        if faltan != 0 {
+            p.hechas |= faltan;
+            let p = *p;
+            escribir(&mut self.px[y * self.ancho..][..self.ancho], &p, faltan, self.loseta);
         }
     }
 
@@ -147,7 +196,7 @@ impl<'a> Banda<'a> {
             for y in 0..self.alto {
                 let (a, b) = self.filas(y);
                 if a < b {
-                    self.pend[y] = Some(Pend { a: a as u32, b: b as u32, c });
+                    self.pend[y] = Some(Pend::new(a, b, c));
                 }
             }
         }
@@ -167,27 +216,57 @@ impl<'a> Banda<'a> {
 
     /// Un tramo de cobertura constante.
     fn tramo(&mut self, t: &mut Taller, y: usize, a: usize, b: usize, c: f32, tinta: &Tinta) {
+        if tinta.extra.is_none() {
+            return self.tramo_liso(y, a, b, c, tinta);
+        }
         let (e0, e1) = self.filas(y);
         let (a, b) = (a.max(e0), b.min(e1));
         if a >= b || c <= 0.0 {
             return;
         }
-        if c >= 1.0 && tinta.alfa >= 1.0 && tinta.extra.is_none() {
-            if let Some(p) = self.pend[y]
+        self.volcar_en(y, a, b);
+        self.colorear(t, y, a, b, |_| c, tinta);
+    }
+
+    /// Lo mismo para color liso (sin `Extra`).
+    #[inline]
+    fn tramo_liso(&mut self, y: usize, a: usize, b: usize, c: f32, tinta: &Tinta) {
+        let (e0, e1) = self.filas(y);
+        let (a, b) = (a.max(e0), b.min(e1));
+        if a >= b || c <= 0.0 {
+            return;
+        }
+        if c >= 1.0 && tinta.alfa >= 1.0 {
+            let nuevo = Pend::new(a, b, tinta.rgb);
+            if let Some(p) = &mut self.pend[y]
                 && !(a <= p.a as usize && b >= p.b as usize)
             {
+                if 2 * (b - a) < (p.b - p.a) as usize {
+                    // Mucho más corto que lo pendiente: se escribe encima. De lo que tapa entero no hace falta nada.
+                    let dentro = (a.next_multiple_of(1 << self.loseta), b >> self.loseta << self.loseta);
+                    if dentro.0 < dentro.1 {
+                        p.hechas |= losetas(dentro.0, dentro.1, self.loseta);
+                    }
+                    self.volcar_en(y, a, b);
+                    self.px[y * self.ancho..][a..b].fill(nuevo.c);
+                    return;
+                }
                 self.volcar(y);
             }
             if b - a >= PEND_MIN {
-                self.pend[y] = Some(Pend { a: a as u32, b: b as u32, c: tinta.rgb });
+                self.pend[y] = Some(nuevo);
             } else {
                 self.pend[y] = None;
-                self.px[y * self.ancho..][a..b].fill([tinta.rgb[0], tinta.rgb[1], tinta.rgb[2], 1.0]);
+                self.px[y * self.ancho..][a..b].fill(nuevo.c);
             }
             return;
         }
-        self.volcar(y);
-        self.colorear(t, y, a, b, |_| c, tinta);
+        self.volcar_en(y, a, b);
+        let i0 = y * self.ancho;
+        if self.modo != Modo::Normal {
+            return (a..b).for_each(|x| self.especial(i0 + x, tinta.rgb, c, tinta.alfa, Mezcla::Normal));
+        }
+        self.px[i0 + a..i0 + b].iter_mut().for_each(|p| normal(p, tinta.rgb, c * tinta.alfa));
     }
 
     /// Coberturas píxel a píxel desde `x` para color liso (sin `Extra`, no usa `Taller`).
@@ -198,15 +277,14 @@ impl<'a> Banda<'a> {
         if a >= b {
             return;
         }
-        self.volcar(y);
+        self.volcar_en(y, a, b);
         let i0 = y * self.ancho;
         if self.modo != Modo::Normal {
             return (a..b).for_each(|i| self.especial(i0 + i, rgb, cob[i - x], alfa, Mezcla::Normal));
         }
         for (p, &c) in self.px[i0 + a..i0 + b].iter_mut().zip(&cob[a - x..b - x]) {
-            if c > 0.0 {
-                normal(p, rgb, c * alfa);
-            }
+            // Sin mirar si es 0, que no cambia nada: en los bordes no se acierta qué toca.
+            normal(p, rgb, c * alfa);
         }
     }
 
@@ -218,7 +296,7 @@ impl<'a> Banda<'a> {
         if a >= b {
             return;
         }
-        self.volcar(y);
+        self.volcar_en(y, a, b);
         self.colorear(t, y, a, b, |i| cob[i - x], tinta);
     }
 
@@ -360,7 +438,7 @@ impl<'a> Banda<'a> {
                         if ra >= rb {
                             continue;
                         }
-                        self.volcar(y);
+                        self.volcar_en(y, ra, rb);
                         let i0_px = y * self.ancho;
                         let dy = self.y0 + y;
                         let fila = &t.colores[(y - v.1) * bw..][..bw];
@@ -415,15 +493,20 @@ impl<'a> Banda<'a> {
         }
         if tinta.extra.is_none() {
             self.cargar(&mut t.esc, lista, g, m, v, g.forma == Forma::General);
-            t.esc.rellenar(v.2 - v.0, v.3 - v.1, g.regla, g.forma != Forma::General, |f, x, c| {
-                self.fila_lisa(v.1 + f, v.0 + x, c, tinta.rgb, tinta.alfa)
+            t.esc.rellenar(v.2 - v.0, v.3 - v.1, g.regla, g.forma != Forma::General, |f, x, c| match c {
+                Trecho::Varios(c) => self.fila_lisa(v.1 + f, v.0 + x, c, tinta.rgb, tinta.alfa),
+                Trecho::Liso(n, c) => self.tramo_liso(v.1 + f, v.0 + x, v.0 + x + n, c, tinta),
             });
             return;
         }
         let mut esc = std::mem::take(&mut t.esc);
         self.cargar(&mut esc, lista, g, m, v, g.forma == Forma::General);
         esc.rellenar(v.2 - v.0, v.3 - v.1, g.regla, g.forma != Forma::General, |f, x, c| {
-            self.fila(t, v.1 + f, v.0 + x, c, tinta)
+            let (y, x) = (v.1 + f, v.0 + x);
+            match c {
+                Trecho::Varios(c) => self.fila(t, y, x, c, tinta),
+                Trecho::Liso(n, c) => self.tramo(t, y, x, x + n, c, tinta),
+            }
         });
         t.esc = esc;
     }
@@ -437,9 +520,7 @@ impl<'a> Banda<'a> {
             }
             let (e0, e1) = self.filas(y);
             if x >= e0 && x < e1 {
-                if self.pend[y].is_some() {
-                    self.volcar(y);
-                }
+                self.volcar_en(y, x, x + 1);
                 let i = y * self.ancho + x;
                 if self.modo != Modo::Normal {
                     self.especial(i, tinta.rgb, m.cubre, tinta.alfa, Mezcla::Normal);
@@ -488,9 +569,7 @@ impl<'a> Banda<'a> {
                 let (x, y) = (x as usize, y as usize);
                 let (e0, e1) = self.filas(y);
                 if x >= e0 && x < e1 {
-                    if self.pend[y].is_some() {
-                        self.volcar(y);
-                    }
+                    self.volcar_en(y, x, x + 1);
                     let i = y * self.ancho + x;
                     if self.modo != Modo::Normal {
                         self.especial(i, tinta.rgb, a.min(1.0), tinta.alfa, Mezcla::Normal);
@@ -526,10 +605,10 @@ impl<'a> Banda<'a> {
         let v = (n.x0, n.y0, n.x1, n.y1);
         let alto = v.3 - v.1;
         // Lo que hay en un píxel de una fila.
-        let en = |lleno: Option<[f32; 3]>, pend: Option<Pend>, fila: &[Px], x: usize| match (lleno, pend) {
-            (Some(c), _) => [c[0], c[1], c[2], 1.0],
-            (_, Some(p)) if x >= p.a as usize && x < p.b as usize => [p.c[0], p.c[1], p.c[2], 1.0],
-            _ => fila[x],
+        let loseta = self.loseta;
+        let en = |lleno: Option<[f32; 3]>, pend: Option<Pend>, fila: &[Px], x: usize| match lleno {
+            Some(c) => [c[0], c[1], c[2], 1.0],
+            None => pend.and_then(|p| p.en(x, loseta)).unwrap_or(fila[x]),
         };
         if n.vivas > 0 {
             let f_ini = n.filas.iter().position(|f| f.0 < f.1).unwrap_or(alto);
@@ -606,7 +685,9 @@ impl<'a> Banda<'a> {
             let Some(n) = self.niveles.pop() else { break };
             let w = n.x1 - n.x0;
             for y in n.y0..n.y1 {
-                self.volcar(y);
+                for &(a, b) in &n.cambios[y - n.y0] {
+                    self.volcar_en(y, a as usize, b as usize);
+                }
                 let f = (y - n.y0) * w;
                 let padre = self.niveles.last();
                 let cambios = n.cambios[y - n.y0].iter().flat_map(|&(a, b)| a as usize..b as usize);
@@ -635,7 +716,7 @@ impl<'a> Banda<'a> {
         );
         let Some((x0, y0, x1, y1)) = self.dentro(&caja) else { return };
         for y in y0..y1 {
-            self.volcar(y);
+            self.volcar_en(y, x0, x1);
         }
         // Los que se pintan más finos, por partes: así su memoria cabe en la caché.
         let paso = if g.fino > 1 { FILAS_FINAS } else { y1 - y0 };
@@ -771,7 +852,7 @@ impl<'a> Banda<'a> {
         if !fina && (lado < CELDA_GRANDE || p.alfa < 1.0 || self.modo != Modo::Normal) {
             // En una banda SS veces más fina, y luego se promedia.
             for y in v.1..v.3 {
-                self.volcar(y);
+                self.volcar_en(y, v.0, v.2);
             }
             let (w, h) = (v.2 - v.0, v.3 - v.1);
             let mut px = vec![[0.0; 4]; w * h * SS * SS];
@@ -867,7 +948,7 @@ impl<'a> Banda<'a> {
             }
         }
         for y in v.1..v.3 {
-            self.volcar(y);
+            self.volcar_en(y, v.0, v.2);
             let (e0, e1) = self.filas(y);
             for x in e0.max(v.0)..e1.min(v.2) {
                 let s = suma[(y - v.1) * w + x - v.0];
@@ -989,6 +1070,44 @@ impl<'a> Banda<'a> {
     }
 
     fn terminar(&mut self, t: &mut Taller) {
+        self.cerrar(t);
+        for y in 0..self.alto {
+            self.volcar(y);
+        }
+    }
+
+    /// Lo mismo, y pasa la banda a bytes: lo que sigue pendiente, sin escribirlo antes.
+    fn terminar_en<const N: usize>(&mut self, t: &mut Taller, sal: &mut [u8]) {
+        self.cerrar(t);
+        let (ancho, lado) = (self.ancho, 1 << self.loseta);
+        for (y, sal) in sal.chunks_exact_mut(ancho * N).enumerate() {
+            let fila = &self.px[y * ancho..][..ancho];
+            let Some(p) = &self.pend[y] else {
+                a_bytes::<N>(fila, sal);
+                continue;
+            };
+            let (a, b) = (p.a as usize, p.b as usize);
+            let mut x = 0;
+            while x < ancho {
+                let ini = x;
+                if p.en(x, self.loseta).is_some() {
+                    while x < b && p.en(x, self.loseta).is_some() {
+                        x = ((x | (lado - 1)) + 1).min(b);
+                    }
+                    lisos::<N>(a_byte(p.c), &mut sal[ini * N..x * N]);
+                } else {
+                    while x < ancho && p.en(x, self.loseta).is_none() {
+                        let fin = (x | (lado - 1)) + 1;
+                        x = if x < a { fin.min(a) } else { fin }.min(ancho);
+                    }
+                    a_bytes::<N>(&fila[ini..x], &mut sal[ini * N..x * N]);
+                }
+            }
+        }
+    }
+
+    /// Deja todo resuelto salvo lo pendiente.
+    fn cerrar(&mut self, t: &mut Taller) {
         self.asentar();
         while !self.niveles.is_empty() {
             self.prof = self.niveles.last().map_or(1, |n| n.prof.max(1));
@@ -1000,8 +1119,19 @@ impl<'a> Banda<'a> {
             }
             self.restaurar(t);
         }
-        for y in 0..self.alto {
-            self.volcar(y);
+    }
+}
+
+/// Escribe en una fila las losetas `cuales` de un tramo.
+fn escribir(fila: &mut [Px], p: &Pend, mut cuales: u64, loseta: u32) {
+    while cuales != 0 {
+        // Las seguidas, de una vez.
+        let i = cuales.trailing_zeros();
+        let n = (cuales >> i).trailing_ones();
+        cuales &= !(!0 >> (64 - n) << i);
+        let (a, b) = ((p.a as usize).max((i as usize) << loseta), (p.b as usize).min(((i + n) as usize) << loseta));
+        if a < b {
+            fila[a..b].fill(p.c);
         }
     }
 }
@@ -1273,17 +1403,75 @@ impl Indice {
 /// Listas que se pintan una detrás de otra, con sus índices: los recortes de una siguen vigentes en la siguiente.
 pub type Listas<'a> = &'a [Arc<(Lista, Indice)>];
 
-/// Los talleres libres: cada hilo reaprovecha la memoria de trabajo de una banda a otra.
+/// Memoria que se reaprovecha: la de trabajo de cada hilo, de una banda a otra, y lo que se conserve de una página
+/// para la siguiente. Estrenarla cuesta más que pintar una página sencilla.
 #[derive(Default)]
-pub struct Talleres(Mutex<Vec<Taller>>);
+pub struct Talleres {
+    libres: Mutex<Vec<Taller>>,
+    listas: Mutex<Vec<Lista>>,
+    /// Los bytes de una página que ya no se usa.
+    lienzo: Mutex<Vec<u8>>,
+}
 
 impl Talleres {
     fn con(&self, f: impl FnOnce(&mut Taller)) {
-        let mut t = self.0.lock().ok().and_then(|mut v| v.pop()).unwrap_or_default();
+        let mut t = self.libres.lock().ok().and_then(|mut v| v.pop()).unwrap_or_default();
         f(&mut t);
-        if let Ok(mut v) = self.0.lock() {
+        if let Ok(mut v) = self.libres.lock() {
             v.push(t);
         }
+    }
+
+    /// Entre páginas: conserva la memoria de unos cuantos hilos, y solo la que gasta una página corriente.
+    pub fn aligerar(&self) {
+        const TOPE: usize = 2 << 20;
+        if let Ok(mut v) = self.libres.lock() {
+            v.retain(|t| t.peso() <= TOPE);
+            v.truncate(32);
+        }
+    }
+
+    /// Listas vacías de otras páginas.
+    pub fn listas(&self) -> Vec<Lista> {
+        self.listas.lock().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default()
+    }
+
+    /// Guarda la memoria de unas listas que ya se han pintado, si no es mucha.
+    pub fn guardar(&self, listas: impl Iterator<Item = Lista>) {
+        const TOPE: usize = 1 << 20;
+        let Ok(mut v) = self.listas.lock() else { return };
+        for mut l in listas.filter(|l| l.reservado() <= TOPE).take(64) {
+            l.vaciar();
+            v.push(Lista { fija: false, funde: false, golpe: false, ..l });
+        }
+        v.truncate(64);
+    }
+
+    /// Guarda los bytes de una página para la próxima.
+    pub fn reciclar(&self, v: Vec<u8>) {
+        if let Ok(mut l) = self.lienzo.lock() {
+            *l = v;
+        }
+    }
+
+    /// `largo` bytes cualesquiera, reciclados si los hay y no sobran muchos.
+    fn lienzo(&self, largo: usize) -> Option<Vec<u8>> {
+        let mut v = self.lienzo.lock().map(|mut l| std::mem::take(&mut *l)).unwrap_or_default();
+        if v.capacity() >= largo && v.capacity() / 4 <= largo {
+            v.resize(largo, 0);
+            return Some(v);
+        }
+        drop(v);
+        // Pedirla a ceros no toca la memoria: la estrena cada hilo con su banda. Antes se mira si la hay.
+        Vec::<u8>::new().try_reserve_exact(largo).ok()?;
+        Some(vec![0u8; largo])
+    }
+}
+
+impl Taller {
+    /// Bytes que ocupa lo que más puede crecer.
+    fn peso(&self) -> usize {
+        self.esc.peso() + self.corte.peso() + self.libres.peso() + (self.px.capacity() + self.colores.capacity()) * size_of::<Px>()
     }
 }
 
@@ -1341,22 +1529,44 @@ fn a_bytes<const N: usize>(px: &[Px], sal: &mut [u8]) {
     }
 }
 
+/// Un píxel sobre blanco, en 24 bits.
+#[inline(always)]
+fn a_byte(p: Px) -> u32 {
+    // Sumar 2^23 deja el entero más cercano en los bits bajos.
+    const DOS23: f32 = 8388608.0;
+    let f = 1.0 - p[3];
+    // Un `map` por paso y comparaciones sueltas (`clamp` cuida los NaN): así sale con instrucciones de cuatro.
+    let v = p.map(|c| c + f);
+    let v = v.map(|c| if c > 0.0 { c } else { 0.0 });
+    let v = v.map(|c| if c < 1.0 { c } else { 1.0 });
+    let v = v.map(|c| c * 255.0 + DOS23);
+    u32::from_le_bytes(v.map(|c| c.to_bits() as u8)) & 0xff_ffff
+}
+
+/// Muchos píxeles del mismo color, dado por [`a_byte`].
+#[inline]
+fn lisos<const N: usize>(c: u32, s: &mut [u8]) {
+    let c = (c | 255 << 24).to_le_bytes();
+    if N == 4 {
+        return s.as_chunks_mut::<4>().0.iter_mut().for_each(|s| *s = c);
+    }
+    let doce: [u8; 12] = std::array::from_fn(|i| c[i % 3]);
+    let (g, r) = s.as_chunks_mut::<12>();
+    g.iter_mut().for_each(|s| *s = doce);
+    r.iter_mut().zip(doce).for_each(|(s, c)| *s = c);
+}
+
 #[inline]
 fn a_bytes_8<const N: usize>(p: &[Px; 8], s: &mut [u8]) {
     if p.iter().all(|p| *p == [0.0; 4]) {
         return s.fill(255);
     }
-    // Sumar 2^23 deja el entero más cercano en los bits bajos.
-    const DOS23: f32 = 8388608.0;
-    let t = p.map(|p| {
-        let f = 1.0 - p[3];
-        // Un `map` por paso y comparaciones sueltas (`clamp` cuida los NaN): así sale con instrucciones de cuatro.
-        let v = p.map(|c| c + f);
-        let v = v.map(|c| if c > 0.0 { c } else { 0.0 });
-        let v = v.map(|c| if c < 1.0 { c } else { 1.0 });
-        let v = v.map(|c| c * 255.0 + DOS23);
-        u32::from_le_bytes(v.map(|c| c.to_bits() as u8)) & 0xff_ffff
-    });
+    // Dentro de una figura son todos iguales: basta con uno.
+    let uno = p[0].map(f32::to_bits);
+    if p.iter().fold(0, |a, p| (0..4).fold(a, |a, i| a | p[i].to_bits() ^ uno[i])) == 0 {
+        return lisos::<N>(a_byte(p[0]), s);
+    }
+    let t = p.map(a_byte);
     if N == 3 {
         // Cuatro píxeles son tres palabras.
         for (s, t) in s.as_chunks_mut::<12>().0.iter_mut().zip(t.as_chunks::<4>().0) {
@@ -1408,9 +1618,8 @@ pub fn pintar_en_bytes<const N: usize>(
 ) -> Option<Vec<u8>> {
     const { assert!(N == 3 || N == 4) };
     let largo = ancho.checked_mul(alto)?.checked_mul(N)?;
-    // Pedirla a ceros no toca la memoria: la estrena cada hilo con su banda. Antes se mira si la hay.
-    Vec::<u8>::new().try_reserve_exact(largo).ok()?;
-    let mut sal = vec![0u8; largo];
+    // Cada banda escribe toda su parte.
+    let mut sal = talleres.lienzo(largo)?;
     if largo == 0 {
         return Some(sal);
     }
@@ -1446,17 +1655,20 @@ pub fn pintar_en_bytes<const N: usize>(
                 t.px = px;
                 return;
             }
-            px.clear();
-            match &capa {
-                Some(c) => px.extend_from_slice(&c.px[i * FILAS * ancho..][..n]),
-                None => px.resize(n, [0.0; 4]),
-            }
-            if pinta {
-                let mut b = Banda::new(x0, y0 + i * FILAS, ancho, n / ancho, &mut px);
-                b.ejecutar_banda(t, listas, i, None);
-                b.terminar(t);
-            }
-            a_bytes::<N>(&px, &mut sal);
+            let (y, alto) = (y0 + i * FILAS, n / ancho);
+            let mut b = match &capa {
+                Some(c) => {
+                    px.clear();
+                    px.extend_from_slice(&c.px[i * FILAS * ancho..][..n]);
+                    Banda::new(x0, y, ancho, alto, &mut px)
+                }
+                None => {
+                    px.resize(px.len().max(n), [0.0; 4]);
+                    Banda::vacia(x0, y, ancho, alto, &mut px[..n])
+                }
+            };
+            b.ejecutar_banda(t, listas, i, None);
+            b.terminar_en::<N>(t, &mut sal);
             t.px = px;
         });
     });
@@ -1473,8 +1685,9 @@ pub fn cobertura_de(t: &crate::Trayecto, ancho: usize, alto: usize, regla: Regla
         for s in l.subs(&g) {
             e.poligono(s.iter().copied(), alto as f64);
         }
-        e.rellenar(ancho, alto, regla, g.forma != Forma::General, |f, x, c| {
-            v[f * ancho + x..][..c.len()].copy_from_slice(c);
+        e.rellenar(ancho, alto, regla, g.forma != Forma::General, |f, x, c| match c {
+            Trecho::Varios(c) => v[f * ancho + x..][..c.len()].copy_from_slice(c),
+            Trecho::Liso(n, c) => v[f * ancho + x..][..n].fill(c),
         });
     }
     v

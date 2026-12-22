@@ -1,6 +1,6 @@
 //! Las rutas rápidas del rasterizador contra el camino general y contra muestreo a lo bruto.
 
-use raster::{Caja, Capa, Lista, Matriz, Op, Pluma, Punto, Regla, Remate, Talleres, Tinta, Trayecto, Union, Indice, cobertura_de, pintar_listas, trazar};
+use raster::{Caja, Capa, Lista, Matriz, Op, Pluma, Punto, Regla, Remate, Talleres, Tinta, Trayecto, Union, Indice, cobertura_de, pintar_en_bytes, pintar_listas, trazar};
 
 struct Azar(u64);
 impl Azar {
@@ -511,4 +511,67 @@ fn muchos_recortes_convexos_igual_que_el_camino_normal() {
         }
     }
     assert!(vistos > 100_000, "{vistos}");
+}
+
+/// Una página de tramos opacos, píxeles sueltos, figuras y recortes. Con `opaco` menor que 1 nada queda pendiente de
+/// escribirse: todo se compone píxel a píxel.
+fn tramos(semilla: u64, (w, h): (usize, usize), opaco: f32, talleres: &Talleres) -> Vec<u8> {
+    let mut r = Azar(semilla * 7919);
+    let mut l = Lista::default();
+    let mut abiertos = 0;
+    for _ in 0..60 {
+        let largo = if r.f(0.0, 1.0) < 0.3 { w as f64 * 1.2 } else { r.f(1.0, 200.0) };
+        let (x, y) = (r.f(-20.0, w as f64), r.f(-9.0, h as f64));
+        let (x1, y1) = (x + largo, y + r.f(0.5, h as f64));
+        let mut t = Trayecto::new();
+        match r.f(0.0, 10.0) as usize {
+            0 => {
+                l.ops.push(Op::Guardar);
+                abiertos += 1;
+                continue;
+            }
+            1 if abiertos > 0 => {
+                l.ops.push(Op::Restaurar);
+                abiertos -= 1;
+                continue;
+            }
+            2 => {
+                t.poligono([(x, y), (x1 + 90.0, y + 3.0), (x1, y1 + 30.0), (x - 30.0, y1)].map(|(x, y)| Punto::new(x, y)));
+                if let Some(g) = l.geo(&t, Regla::NoNulo) {
+                    l.ops.push(Op::Recortar(g));
+                }
+                continue;
+            }
+            3 => t.poligono([(x, y), (x1, y1), (x1, y), (x, y1)].map(|(x, y)| Punto::new(x, y))),
+            4 => t.rectangulo(&Caja::new(x, y, x + 0.7, y + 0.7)),
+            5 => t.rectangulo(&Caja::new(x.floor(), y.floor(), x.floor() + 1.0, y1)),
+            6 => t.poligono([(x, y), (x1, y + 2.0), ((x + x1) / 2.0, y1)].map(|(x, y)| Punto::new(x, y))),
+            _ => t.rectangulo(&Caja::new(x.floor(), y.floor(), x1.floor(), y1.floor())),
+        }
+        let color = [r.f(0.0, 1.0) as f32, r.f(0.0, 1.0) as f32, r.f(0.0, 1.0) as f32];
+        let alfa = if r.f(0.0, 1.0) < 0.8 { opaco } else { 0.4 };
+        if let Some(g) = l.geo(&t, Regla::NoNulo) {
+            l.ops.push(Op::Pintar(g, Tinta::lisa(color, alfa)));
+        }
+    }
+    let i = Indice::new(&l, 0, h);
+    pintar_en_bytes::<3>(None, (0, 0, w, h), &[std::sync::Arc::new((l, i))], talleres, &|n, f| (0..n).for_each(f), false).expect("bytes")
+}
+
+#[test]
+fn lo_pendiente_igual_que_escribirlo_al_momento() {
+    // Los talleres y los bytes de una página, sucios, sirven para la siguiente.
+    let talleres = Talleres::default();
+    for semilla in 1..150 {
+        // Estrecha, justa, y tan ancha que las losetas son más largas.
+        let marco = ([1, 90, 1024, 1025, 3000][semilla as usize % 5], [40, 16, 7][semilla as usize % 3]);
+        let normal = tramos(semilla, marco, 1.0 - f32::EPSILON / 2.0, &Talleres::default());
+        let v = tramos(semilla, marco, 1.0, &talleres);
+        for (i, (a, b)) in v.iter().zip(&normal).enumerate() {
+            let (x, y) = (i / 3 % marco.0, i / 3 / marco.0);
+            assert!(a.abs_diff(*b) <= 1, "semilla {semilla}, {marco:?}, ({x}, {y}): {a} {b}");
+        }
+        talleres.reciclar(v);
+        talleres.aligerar();
+    }
 }

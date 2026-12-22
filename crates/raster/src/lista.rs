@@ -362,6 +362,17 @@ impl Lista {
         self.ops.len() * size_of::<Op>() + self.pts.len() * 16 + self.fines.len() * 4 + (self.discos.len() + self.motas.len()) * 12 + self.dudosos.len() * size_of::<(Geo, OnceLock<i8>)>() + self.anidado
     }
 
+    /// Bytes que tiene reservados, aunque esté vacía.
+    pub fn reservado(&self) -> usize {
+        self.ops.capacity() * size_of::<Op>()
+            + self.pts.capacity() * size_of::<Punto>()
+            + self.fines.capacity() * 4
+            + self.vueltas.capacity()
+            + self.discos.capacity() * 8
+            + self.motas.capacity() * size_of::<Mota>()
+            + self.dudosos.capacity() * size_of::<(Geo, OnceLock<i8>)>()
+    }
+
     pub fn vaciar(&mut self) {
         self.ops.clear();
         self.pts.clear();

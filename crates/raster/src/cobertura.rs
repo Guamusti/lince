@@ -67,6 +67,15 @@ const LINEAS: usize = 8;
 const FASES: [f32; LINEAS] = [0.0625, 0.5625, 0.3125, 0.8125, 0.1875, 0.6875, 0.4375, 0.9375];
 /// Dos alturas más cercanas que esto son la misma.
 const EPS: f64 = 1e-7;
+/// Píxeles seguidos con la misma cobertura a partir de los que se dan juntos.
+const LISO_MIN: usize = 8;
+
+/// Coberturas de unos píxeles seguidos de una fila.
+pub enum Trecho<'a> {
+    Varios(&'a [f32]),
+    /// Cuántos, y la de todos.
+    Liso(usize, f32),
+}
 
 #[derive(Clone, Copy)]
 struct Activa {
@@ -175,6 +184,17 @@ pub(crate) fn sumar(acc: &mut [f64], w: usize, r: &mut (usize, usize), xa: f64, 
 }
 
 impl Escaner {
+    /// Bytes que ocupa.
+    pub(crate) fn peso(&self) -> usize {
+        fn de<T>(v: &Vec<T>) -> usize {
+            v.capacity() * size_of::<T>()
+        }
+        de(&self.aristas) + de(&self.simples) + de(&self.planas) + de(&self.acc) + de(&self.cob) + de(&self.rango)
+            + de(&self.por_fila) + self.por_fila.iter().map(de).sum::<usize>()
+            + de(&self.cortes) + de(&self.activas) + de(&self.trozos) + de(&self.grupos) + de(&self.delta)
+            + self.compactas.iter().map(de).sum::<usize>() + self.enteras.iter().map(de).sum::<usize>()
+    }
+
     pub fn limpiar(&mut self) {
         self.aristas.clear();
         self.simples.clear();
@@ -212,14 +232,14 @@ impl Escaner {
     }
 
     /// Rellena lo acumulado en una ventana de `ancho` × `alto` píxeles y llama a `salida(fila, x
-    /// inicial, coberturas)` por cada fila con algo.
+    /// inicial, coberturas)` por cada trecho con algo, de izquierda a derecha.
     pub fn rellenar(
         &mut self,
         ancho: usize,
         alto: usize,
         regla: Regla,
         convexa: bool,
-        mut salida: impl FnMut(usize, usize, &[f32]),
+        mut salida: impl FnMut(usize, usize, Trecho),
     ) {
         if (self.aristas.is_empty() && self.simples.is_empty()) || ancho == 0 || alto == 0 {
             return;
@@ -273,7 +293,7 @@ impl Escaner {
                 if mixta {
                     juntar(&mut self.acc[f * fila..][..fila], &mut self.cob[..ancho]);
                 }
-                salida(f, 0, &self.cob[..ancho]);
+                salida(f, 0, Trecho::Varios(&self.cob[..ancho]));
             }
             return;
         }
@@ -316,7 +336,7 @@ impl Escaner {
                 if mixta {
                     juntar(&mut self.acc[k * fila..][..fila], &mut self.cob[..ancho]);
                 }
-                salida(f, 0, &self.cob[..ancho]);
+                salida(f, 0, Trecho::Varios(&self.cob[..ancho]));
             }
             self.por_fila[f] = idx;
         }
@@ -608,27 +628,50 @@ fn juntar(acc: &mut [f64], cob: &mut [f32]) {
     acc.fill(0.0);
 }
 
-/// Suma acumulada de una fila; la deja a cero.
+/// Suma acumulada de una fila, por trechos; la deja a cero. Donde no cambia (dentro y fuera del path) no se
+/// escribe píxel a píxel.
 #[inline]
-fn emitir(acc: &mut [f64], cob: &mut [f32], r: (usize, usize), w: usize, salida: impl FnOnce(usize, &[f32])) {
+fn emitir(acc: &mut [f64], cob: &mut [f32], r: (usize, usize), w: usize, mut salida: impl FnMut(usize, Trecho)) {
+    const DE: usize = 8;
     if r.0 >= r.1 {
         return;
     }
+    // El redondeo deja restos de 1e-16: se ignoran.
+    let cubre = |s: f64| if (s.abs() as f32) < 1e-6 { 0.0 } else { (s.abs() as f32).min(1.0) };
+    let ceros = |v: &[f64]| v.iter().fold(0, |a, v| a | v.to_bits() << 1) == 0;
     let mut s = 0.0;
-    for x in r.0..r.1 {
-        s += acc[x];
-        acc[x] = 0.0;
-        // El redondeo deja restos de 1e-16: se ignoran.
-        let c = s.abs() as f32;
-        cob[x] = if c < 1e-6 { 0.0 } else { c.min(1.0) };
+    // Lo que va de `ini` a `x` está en `cob`, por salir.
+    let (mut ini, mut x) = (r.0, r.0);
+    while x < r.1 {
+        let mut y = x;
+        while y + DE <= r.1 && ceros(&acc[y..y + DE]) {
+            y += DE;
+        }
+        if y - x >= LISO_MIN {
+            if ini < x {
+                salida(ini, Trecho::Varios(&cob[ini..x]));
+            }
+            if cubre(s) > 0.0 {
+                salida(x, Trecho::Liso(y - x, cubre(s)));
+            }
+            (ini, x) = (y, y);
+            continue;
+        }
+        cob[x..y].fill(cubre(s));
+        x = (y + DE).min(r.1);
+        for (a, c) in acc[y..x].iter_mut().zip(&mut cob[y..x]) {
+            s += *a;
+            *a = 0.0;
+            *c = cubre(s);
+        }
     }
-    let mut fin = r.1.min(w);
+    // Una celda más allá del borde guarda lo que ya no se ve.
+    let fin = r.1.min(w);
+    if ini < fin {
+        salida(ini, Trecho::Varios(&cob[ini..fin]));
+    }
     // Si queda área abierta a la derecha (lo de más allá del borde no se suma), llega hasta el final.
     if s.abs() > 1e-6 && r.1 < w {
-        cob[r.1..w].fill((s.abs() as f32).min(1.0));
-        fin = w;
-    }
-    if r.0 < fin {
-        salida(r.0, &cob[r.0..fin]);
+        salida(r.1, Trecho::Liso(w - r.1, (s.abs() as f32).min(1.0)));
     }
 }

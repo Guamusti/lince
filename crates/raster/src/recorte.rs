@@ -108,6 +108,13 @@ pub struct Nivel {
 #[derive(Default)]
 pub struct Libres(Vec<(Vec<f32>, Vec<Px>)>);
 
+impl Libres {
+    /// Bytes que ocupa.
+    pub fn peso(&self) -> usize {
+        self.0.iter().map(|(c, f)| c.capacity() * 4 + f.capacity() * size_of::<Px>()).sum()
+    }
+}
+
 /// Añade un tramo a los cambios de una fila.
 fn anotar(v: &mut [(u32, u32); 2], a: usize, b: usize) {
     let n = (a as u32, b as u32);
@@ -155,6 +162,16 @@ struct Lado {
 }
 
 impl Corte {
+    /// Bytes que ocupa.
+    pub fn peso(&self) -> usize {
+        let varios = |v: &[Tramos]| v.iter().flatten().map(|t| t.len() * 8).sum::<usize>();
+        (self.subs.lo.capacity() + self.subs.hi.capacity() + self.pesos.capacity()) * 4
+            + self.subs.mas.capacity() * size_of::<Tramos>() + varios(&self.subs.mas)
+            + self.cruces.capacity() * size_of::<Vec<(f32, i32)>>()
+            + self.cruces.iter().map(|c| c.capacity() * 8).sum::<usize>()
+            + self.lados.capacity() * size_of::<Lado>() + self.cuerdas.capacity() * 16
+    }
+
     /// Corte por un rectángulo, en píxeles de la banda; la ventana empieza en la fila `y0`.
     pub fn rect(&mut self, x: (f64, f64), y: (f64, f64), y0: usize, alto: usize) {
         self.subs.limpiar();
