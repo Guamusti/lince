@@ -80,6 +80,9 @@ struct Banda<'a> {
     fondo: Option<Vec<Px>>,
     /// Un tramo opaco y liso por fila que aún no se ha escrito: si otro lo tapa, no hace falta.
     pend: Vec<Option<Pend>>,
+    /// Un color opaco que tapa todo lo que se ve de la banda y aún no se ha escrito. Mientras lo hay, no hay
+    /// tramos en `pend`.
+    lleno: Option<[f32; 3]>,
     niveles: Vec<Nivel>,
     prof: u32,
     modo: Modo,
@@ -89,7 +92,7 @@ struct Banda<'a> {
 
 impl<'a> Banda<'a> {
     fn new(x0: usize, y0: usize, ancho: usize, alto: usize, px: &'a mut [Px]) -> Self {
-        Banda { x0, y0, ancho, alto, px, fondo: None, pend: vec![None; alto], niveles: vec![], prof: 0, modo: Modo::Normal, fina: false }
+        Banda { x0, y0, ancho, alto, px, fondo: None, pend: vec![None; alto], lleno: None, niveles: vec![], prof: 0, modo: Modo::Normal, fina: false }
     }
 
     /// Ventana en la que se puede pintar.
@@ -118,6 +121,35 @@ impl<'a> Banda<'a> {
     fn volcar(&mut self, y: usize) {
         if let Some(p) = self.pend[y].take() {
             self.px[y * self.ancho..][p.a as usize..p.b as usize].fill([p.c[0], p.c[1], p.c[2], 1.0]);
+        }
+    }
+
+    /// Deja pendiente un color opaco en todo lo que se ve.
+    fn cubrir(&mut self, c: [f32; 3]) {
+        if self.lleno.is_none() {
+            for y in 0..self.alto {
+                if let Some(p) = self.pend[y] {
+                    let (e0, e1) = self.filas(y);
+                    if (p.a as usize) < e0 || p.b as usize > e1 {
+                        self.volcar(y);
+                    }
+                    self.pend[y] = None;
+                }
+            }
+        }
+        self.lleno = Some(c);
+    }
+
+    /// Pasa a `pend` lo que haya dejado [`Banda::cubrir`]. Desde entonces lo visible solo puede haber menguado.
+    #[inline]
+    fn asentar(&mut self) {
+        if let Some(c) = self.lleno.take() {
+            for y in 0..self.alto {
+                let (a, b) = self.filas(y);
+                if a < b {
+                    self.pend[y] = Some(Pend { a: a as u32, b: b as u32, c });
+                }
+            }
         }
     }
 
@@ -242,10 +274,12 @@ impl<'a> Banda<'a> {
         if g.forma != Forma::Rect || m.is_some_and(|m| !((m.b == 0.0 && m.c == 0.0) || (m.a == 0.0 && m.d == 0.0))) {
             return None;
         }
-        let mut c = Caja::VACIA;
-        for k in [0, 2] {
-            let p = lista.pts[g.pt0 as usize + k];
-            c.meter(m.map_or(p, |m| m.aplicar(p)));
+        let mut c = g.caja;
+        if let Some(m) = m {
+            c = Caja::VACIA;
+            for k in [0, 2] {
+                c.meter(m.aplicar(lista.pts[g.pt0 as usize + k]));
+            }
         }
         Some(Caja::new(c.x0 - self.x0 as f64, c.y0 - self.y0 as f64, c.x1 - self.x0 as f64, c.y1 - self.y0 as f64))
     }
@@ -284,7 +318,19 @@ impl<'a> Banda<'a> {
 
     fn pintar(&mut self, t: &mut Taller, lista: &Lista, g: &Geo, m: Option<&Matriz>, tinta: &Tinta) {
         let Some(v) = self.dentro(&self.caja_de(g, m)) else { return };
-        if let Some(r) = self.rect(lista, g, m) {
+        let r = self.rect(lista, g, m);
+        if let Some(r) = &r
+            && tinta.alfa >= 1.0
+            && tinta.extra.is_none()
+            && self.modo == Modo::Normal
+        {
+            let v = self.ventana();
+            if r.contiene(&Caja::new(v.0 as f64, v.1 as f64, v.2 as f64, v.3 as f64)) {
+                return self.cubrir(tinta.rgb);
+            }
+        }
+        self.asentar();
+        if let Some(r) = r {
             let (x0, x1) = (r.x0.max(v.0 as f64), r.x1.min(v.2 as f64));
             if x0 >= x1 {
                 return;
@@ -471,6 +517,7 @@ impl<'a> Banda<'a> {
             return; // no recorta nada
         }
         if self.niveles.last().is_none_or(|n| n.prof != self.prof) {
+            self.asentar();
             let w = self.dentro(caja).unwrap_or((v.0, v.1, v.0, v.1));
             let n = Nivel::new(self.niveles.last(), w, self.prof, &mut t.libres);
             self.niveles.push(n);
@@ -478,6 +525,12 @@ impl<'a> Banda<'a> {
         let Some(mut n) = self.niveles.pop() else { return };
         let v = (n.x0, n.y0, n.x1, n.y1);
         let alto = v.3 - v.1;
+        // Lo que hay en un píxel de una fila.
+        let en = |lleno: Option<[f32; 3]>, pend: Option<Pend>, fila: &[Px], x: usize| match (lleno, pend) {
+            (Some(c), _) => [c[0], c[1], c[2], 1.0],
+            (_, Some(p)) if x >= p.a as usize && x < p.b as usize => [p.c[0], p.c[1], p.c[2], 1.0],
+            _ => fila[x],
+        };
         if n.vivas > 0 {
             let f_ini = n.filas.iter().position(|f| f.0 < f.1).unwrap_or(alto);
             let f_fin = n.filas.iter().rposition(|f| f.0 < f.1).map_or(f_ini, |f| f + 1);
@@ -490,11 +543,7 @@ impl<'a> Banda<'a> {
                 for f in f_ini..f_fin {
                     let y = v.1 + f;
                     let fila = &self.px[y * self.ancho..][..self.ancho];
-                    let pend = self.pend[y];
-                    n.vaciar_fila(f, |x| match pend {
-                        Some(p) if x >= p.a as usize && x < p.b as usize => [p.c[0], p.c[1], p.c[2], 1.0],
-                        _ => fila[x],
-                    });
+                    n.vaciar_fila(f, |x| en(self.lleno, self.pend[y], fila, x));
                     if let Some(p) = &mut self.pend[y]
                         && n.prof == self.prof
                         && p.a as usize >= n.x0
@@ -510,7 +559,8 @@ impl<'a> Banda<'a> {
                 (Some(r), _) => t.corte.rect((r.x0, r.x1), (r.y0, r.y1), v.1, alto),
                 (None, Some((g, _))) if g.forma == Forma::Convexa && m.is_none() => {
                     if let Some(pts) = lista.subs(g).next() {
-                        t.corte.convexa(pts, self.x0 as f64, (self.y0 + v.1) as f64, f_ini, f_fin, alto);
+                        let o = Punto::new(self.x0 as f64, (self.y0 + v.1) as f64);
+                        t.corte.convexa(pts, g.cimas, o, f_ini, &n.filas[f_ini..f_fin], alto);
                     }
                 }
                 (None, Some((g, regla))) => {
@@ -521,13 +571,16 @@ impl<'a> Banda<'a> {
                 _ => {}
             }
             for f in f_ini..f_fin {
+                if !t.corte.toca(f) {
+                    continue;
+                }
                 let y = v.1 + f;
                 let fila = &self.px[y * self.ancho..][..self.ancho];
-                let pend = self.pend[y];
-                n.cortar_fila(f, &t.corte, &mut t.tmp, |x| match pend {
-                    Some(p) if x >= p.a as usize && x < p.b as usize => [p.c[0], p.c[1], p.c[2], 1.0],
-                    _ => fila[x],
-                });
+                let (lleno, pend) = (self.lleno, self.pend[y]);
+                let cambia = n.cortar_fila(f, &t.corte, &mut t.tmp, |x| en(lleno, pend, fila, x));
+                if !cambia {
+                    continue;
+                }
                 // El tramo pendiente solo hace falta donde aún se puede ver.
                 if let Some(p) = &mut self.pend[y]
                     && n.prof == self.prof
@@ -547,6 +600,7 @@ impl<'a> Banda<'a> {
     }
 
     fn restaurar(&mut self, t: &mut Taller) {
+        self.asentar();
         self.prof = self.prof.saturating_sub(1);
         while self.niveles.last().is_some_and(|n| n.prof > self.prof) {
             let Some(n) = self.niveles.pop() else { break };
@@ -864,7 +918,8 @@ impl<'a> Banda<'a> {
             self.modo = if lista.golpe { Modo::Golpe } else { Modo::Normal };
             let pinta = indice.de(k);
             let mut j = 0;
-            for e in &indice.estado {
+            let cuerdas = if m.is_none() { indice.cuerdas_de(k) } else { None };
+            for (s, e) in indice.estado.iter().enumerate() {
                 let i = j;
                 while j < pinta.len() && pinta[j] < *e {
                     j += 1;
@@ -872,26 +927,60 @@ impl<'a> Banda<'a> {
                 if i < j {
                     self.ejecutar(t, lista, Some(&pinta[i..j]), m);
                 }
+                if let Some((a, b)) = cuerdas
+                    && self.cabe(a[s], b[s])
+                {
+                    continue;
+                }
                 self.ejecutar(t, lista, Some(std::slice::from_ref(e)), m);
             }
             self.ejecutar(t, lista, Some(&pinta[j..]), m);
         }
     }
 
+    /// Si un recorte convexo contiene todo lo que se ve de la banda, de [`FILAS`] filas. `a` y `b`: los extremos de
+    /// su corte con la primera y la última línea. Entre las dos contiene al menos lo que hay entre las cuerdas.
+    fn cabe(&self, a: [f32; 2], b: [f32; 2]) -> bool {
+        // Lo que puede errar el redondeo, de sobra.
+        const HOLGURA: f32 = 1.0 / 256.0;
+        let (l0, r0) = (a[0] + HOLGURA, a[1] - HOLGURA);
+        let (lp, rp) = ((b[0] - a[0]) / FILAS as f32, (b[1] - a[1]) / FILAS as f32);
+        // Los que no llegan a las dos líneas llevan infinitos: ni siquiera se mira.
+        if !(lp.is_finite() && rp.is_finite()) {
+            return false;
+        }
+        let o = self.x0 as f32;
+        let dentro = |y: usize, (e0, e1): (usize, usize)| {
+            let (y, e0, e1) = (y as i32 as f32, e0 as i32 as f32 + o, e1 as i32 as f32 + o);
+            let l = |y: f32| l0 + lp * y <= e0;
+            let r = |y: f32| r0 + rp * y >= e1;
+            (e0 >= e1) | (l(y) & l(y + 1.0) & r(y) & r(y + 1.0))
+        };
+        match self.niveles.last() {
+            Some(n) => n.filas.iter().enumerate().fold(true, |s, (f, &e)| s & dentro(n.y0 + f, e)),
+            None => (0..self.alto).all(|y| dentro(y, (0, self.ancho))),
+        }
+    }
+
     /// Ejecuta las operaciones `cuales` (o todas) con una transformación opcional.
     fn ejecutar(&mut self, t: &mut Taller, lista: &Lista, cuales: Option<&[u32]>, m: Option<&Matriz>) {
-        let mut una = |b: &mut Self, op: &Op| match op {
-            Op::Guardar => b.prof += 1,
-            Op::Restaurar => b.restaurar(t),
-            Op::Recortar(g) => {
-                let c = b.caja_de(g, m);
-                b.recortar(t, lista, Some((g, g.regla)), &c, m)
+        let mut una = |b: &mut Self, op: &Op| {
+            if !matches!(op, Op::Guardar | Op::Recortar(_) | Op::Pintar(..)) {
+                b.asentar();
             }
-            Op::Pintar(g, tinta) => b.pintar(t, lista, g, m, tinta),
-            Op::Discos(i, f, r, tinta) => b.discos(&lista.discos[*i as usize..*f as usize], *r, tinta),
-            Op::Motas(i, f, tinta) => b.motas(&lista.motas[*i as usize..*f as usize], tinta),
-            Op::Grupo(g) => b.grupo(t, g),
-            Op::Patron(p) => b.patron(t, lista, p, m),
+            match op {
+                Op::Guardar => b.prof += 1,
+                Op::Restaurar => b.restaurar(t),
+                Op::Recortar(g) => {
+                    let c = b.caja_de(g, m);
+                    b.recortar(t, lista, Some((g, g.regla)), &c, m)
+                }
+                Op::Pintar(g, tinta) => b.pintar(t, lista, g, m, tinta),
+                Op::Discos(i, f, r, tinta) => b.discos(&lista.discos[*i as usize..*f as usize], *r, tinta),
+                Op::Motas(i, f, tinta) => b.motas(&lista.motas[*i as usize..*f as usize], tinta),
+                Op::Grupo(g) => b.grupo(t, g),
+                Op::Patron(p) => b.patron(t, lista, p, m),
+            }
         };
         match cuales {
             Some(v) => v.iter().for_each(|&i| una(self, &lista.ops[i as usize])),
@@ -900,6 +989,7 @@ impl<'a> Banda<'a> {
     }
 
     fn terminar(&mut self, t: &mut Taller) {
+        self.asentar();
         while !self.niveles.is_empty() {
             self.prof = self.niveles.last().map_or(1, |n| n.prof.max(1));
             if self.niveles.last().is_some_and(|n| n.prof == 0) {
@@ -1066,6 +1156,45 @@ fn filas_de(lista: &Lista, op: &Op) -> Option<(f64, f64)> {
     }
 }
 
+/// Las [`Indice::cuerdas`] de una lista en un lienzo de `n` bandas desde la fila `y0`; ninguna si no compensa.
+fn cuerdas(lista: &Lista, estado: &[u32], y0: usize, n: usize) -> Vec<[f32; 2]> {
+    let convexo = |i: u32| match &lista.ops[i as usize] {
+        Op::Recortar(g) if g.forma == Forma::Convexa => Some(g),
+        _ => None,
+    };
+    let cuantos = estado.iter().filter(|&&i| convexo(i).is_some()).count();
+    if cuantos < 32 || cuantos < estado.len() / 2 {
+        return Vec::new();
+    }
+    let ancho = estado.len();
+    let mut v = vec![[f32::INFINITY, f32::NEG_INFINITY]; ancho * (n + 1)];
+    let linea = |k: usize| (y0 + k * FILAS) as f64;
+    for (s, g) in estado.iter().enumerate().filter_map(|(s, &i)| Some((s, convexo(i)?))) {
+        let Some(pts) = lista.subs(g).next() else { continue };
+        let Some(mut p) = pts.last().copied() else { continue };
+        for &q in pts {
+            let (a, b) = if p.y < q.y { (p, q) } else { (q, p) };
+            p = q;
+            // Las líneas de `a.y` a `b.y`; en un lado horizontal no hace falta ninguna: están en los de al lado.
+            let de = |y: f64| ((y - y0 as f64) / FILAS as f64).clamp(-1.0, n as f64 + 1.0);
+            let (i, j) = (de(a.y).ceil().max(0.0) as usize, de(b.y).floor());
+            if a.y == b.y || j < i as f64 {
+                continue;
+            }
+            let m = (b.x - a.x) / (b.y - a.y);
+            for k in i..=(j as usize).min(n) {
+                let x = (a.x + m * (linea(k) - a.y)) as f32;
+                let c = &mut v[k * ancho + s];
+                *c = [c[0].min(x), c[1].max(x)];
+            }
+        }
+    }
+    v
+}
+
+/// Las x entre las que una línea corta cada recorte.
+type Cuerdas = [[f32; 2]];
+
 /// Qué operaciones de una lista tocan cada banda de un lienzo.
 #[derive(Default)]
 pub struct Indice {
@@ -1074,6 +1203,10 @@ pub struct Indice {
     /// Dónde empieza en `ops` cada banda.
     ini: Vec<u32>,
     ops: Vec<u32>,
+    /// Si hay muchos recortes convexos, por cada línea entre bandas y cada operación de estado, las x entre las que
+    /// el recorte la corta. Infinitos si no es un recorte convexo o no llega. Así, una banda sabe cuáles no le
+    /// quitan nada sin ir a buscar sus puntos.
+    cuerdas: Vec<[f32; 2]>,
 }
 
 impl Indice {
@@ -1108,7 +1241,15 @@ impl Indice {
             }
         }
         ini.truncate(n + 1);
-        Indice { estado, ini, ops }
+        let cuerdas = cuerdas(lista, &estado, y0, n);
+        Indice { estado, ini, ops, cuerdas }
+    }
+
+    /// Las cuerdas en la primera y la última línea de una banda, si las hay.
+    fn cuerdas_de(&self, banda: usize) -> Option<(&Cuerdas, &Cuerdas)> {
+        let n = self.estado.len();
+        let v = self.cuerdas.get(banda * n..(banda + 2) * n).filter(|v| !v.is_empty())?;
+        Some(v.split_at(n))
     }
 
     /// Las que pintan en una banda.
@@ -1125,7 +1266,7 @@ impl Indice {
     }
 
     pub fn peso(&self) -> usize {
-        (self.estado.len() + self.ops.len() + self.ini.len()) * 4
+        (self.estado.len() + self.ops.len() + self.ini.len() + 2 * self.cuerdas.len()) * 4
     }
 }
 
@@ -1134,7 +1275,7 @@ pub type Listas<'a> = &'a [Arc<(Lista, Indice)>];
 
 /// Los talleres libres: cada hilo reaprovecha la memoria de trabajo de una banda a otra.
 #[derive(Default)]
-struct Talleres(Mutex<Vec<Taller>>);
+pub struct Talleres(Mutex<Vec<Taller>>);
 
 impl Talleres {
     fn con(&self, f: impl FnOnce(&mut Taller)) {
@@ -1232,13 +1373,12 @@ fn a_bytes_8<const N: usize>(p: &[Px; 8], s: &mut [u8]) {
 }
 
 /// Pinta las listas sobre la capa, por bandas.
-pub fn pintar_listas(capa: &mut Capa, listas: Listas, reparto: Reparto) {
+pub fn pintar_listas(capa: &mut Capa, listas: Listas, talleres: &Talleres, reparto: Reparto) {
     if capa.ancho == 0 || capa.alto == 0 || listas.iter().all(|l| l.0.ops.is_empty()) {
         return;
     }
     let (ancho, x0, y0) = (capa.ancho, capa.x0, capa.y0);
     let trozos: Vec<Mutex<&mut [Px]>> = capa.px.chunks_mut(FILAS * ancho).map(Mutex::new).collect();
-    let talleres = Talleres::default();
     let dudas = Dudas::new(listas);
     reparto(dudas.lotes + trozos.len(), &|i| {
         let Some(i) = i.checked_sub(dudas.lotes) else { return dudas.mirar(i) };
@@ -1262,6 +1402,7 @@ pub fn pintar_en_bytes<const N: usize>(
     capa: Option<Capa>,
     (x0, y0, ancho, alto): (usize, usize, usize, usize),
     listas: Listas,
+    talleres: &Talleres,
     reparto: Reparto,
     sin_costuras: bool,
 ) -> Option<Vec<u8>> {
@@ -1274,7 +1415,6 @@ pub fn pintar_en_bytes<const N: usize>(
         return Some(sal);
     }
     let trozos: Vec<Mutex<&mut [u8]>> = sal.chunks_mut(FILAS * ancho * N).map(Mutex::new).collect();
-    let talleres = Talleres::default();
     // Antes de las bandas, qué paths son simples: si se dejara para cuando hace falta, las bandas vecinas, que
     // suelen necesitar los mismos, se esperarían unas a otras.
     let dudas = Dudas::new(listas);

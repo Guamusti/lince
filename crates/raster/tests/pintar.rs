@@ -1,6 +1,6 @@
 //! Las rutas rápidas del rasterizador contra el camino general y contra muestreo a lo bruto.
 
-use raster::{Caja, Capa, Lista, Matriz, Op, Pluma, Punto, Regla, Remate, Tinta, Trayecto, Union, Indice, cobertura_de, pintar_listas, trazar};
+use raster::{Caja, Capa, Lista, Matriz, Op, Pluma, Punto, Regla, Remate, Talleres, Tinta, Trayecto, Union, Indice, cobertura_de, pintar_listas, trazar};
 
 struct Azar(u64);
 impl Azar {
@@ -204,7 +204,7 @@ fn pintar(l: &mut Lista, w: usize, h: usize) -> Capa {
     let mut c = Capa::new(0, 0, w, h).expect("capa");
     let l = std::mem::take(l);
     let i = Indice::new(&l, 0, h);
-    pintar_listas(&mut c, &[std::sync::Arc::new((l, i))], &|n, f| (0..n).for_each(f));
+    pintar_listas(&mut c, &[std::sync::Arc::new((l, i))], &Talleres::default(), &|n, f| (0..n).for_each(f));
     c
 }
 
@@ -426,4 +426,89 @@ fn inglete_entre_curvas() {
         };
         iguales(&cubre(&corta), &cubre(&larga), 0.25, &format!("caso {caso}"));
     }
+}
+
+/// Un dibujo al azar con muchos recortes convexos, `q`/`Q` y rellenos de todas clases. Con `normal`, lo mismo por el
+/// camino general: los recortes no son convexos y ningún relleno es un rectángulo que lo tape todo.
+fn recortado(semilla: u64, normal: bool, partida: usize) -> Capa {
+    let (w, h) = (90, 130);
+    let mut r = Azar(semilla);
+    let mut listas = vec![Lista::default()];
+    let mut abiertos = 0;
+    for i in 0..400 {
+        if partida > 0 && i % partida == partida - 1 {
+            listas.push(Lista::default());
+        }
+        let l = listas.last_mut().expect("lista");
+        match r.f(0.0, 10.0) as usize {
+            0 | 1 => {
+                l.ops.push(Op::Guardar);
+                abiertos += 1;
+            }
+            2 | 3 if abiertos > 0 => {
+                l.ops.push(Op::Restaurar);
+                abiertos -= 1;
+            }
+            0..=6 => {
+                // Casi todos lo contienen todo, o casi.
+                let k = r.f(3.0, 9.0) as usize;
+                let (cx, cy, radio, giro) = (r.f(35.0, 55.0), r.f(50.0, 80.0), r.f(60.0, 190.0), r.f(0.0, 6.0));
+                let mut t = Trayecto::new();
+                t.poligono((0..k).map(|i| {
+                    let a = giro + i as f64 / k as f64 * std::f64::consts::TAU;
+                    Punto::new(cx + radio * a.cos(), cy + radio * a.sin())
+                }));
+                if normal {
+                    // Una punta sin área: deja de ser un solo polígono.
+                    t.poligono([(1.0, 1.0), (5.0, 9.0), (1.0, 1.0)].map(|(x, y)| Punto::new(x, y)));
+                }
+                if let Some(g) = l.geo(&t, Regla::NoNulo) {
+                    l.ops.push(Op::Recortar(g));
+                }
+            }
+            q => {
+                let mut t = Trayecto::new();
+                if q == 9 {
+                    let (x, y) = (r.f(-5.0, 80.0), r.f(-5.0, 120.0));
+                    t.rectangulo(&Caja::new(x, y, x + r.f(1.0, 40.0), y + r.f(1.0, 40.0)));
+                } else if normal {
+                    t.poligono([(-900.0, -900.0), (2000.0, -900.0), (-900.0, 2000.0)].map(|(x, y)| Punto::new(x, y)));
+                } else {
+                    t.rectangulo(&Caja::new(-1.0, 0.0, 90.0, 131.0));
+                }
+                let color = [r.f(0.0, 1.0) as f32, r.f(0.0, 1.0) as f32, 0.5];
+                let alfa = if r.f(0.0, 1.0) < 0.7 { 1.0 } else { 0.4 };
+                let g = l.geo(&t, Regla::NoNulo).expect("geo");
+                l.ops.push(Op::Pintar(g, Tinta::lisa(color, alfa)));
+            }
+        }
+    }
+    let mut c = Capa::new(0, 0, w, h).expect("capa");
+    let listas: Vec<_> = listas
+        .into_iter()
+        .map(|l| {
+            let i = Indice::new(&l, 0, h);
+            std::sync::Arc::new((l, i))
+        })
+        .collect();
+    pintar_listas(&mut c, &listas, &Talleres::default(), &|n, f| (0..n).for_each(f));
+    c
+}
+
+#[test]
+fn muchos_recortes_convexos_igual_que_el_camino_normal() {
+    let mut vistos = 0;
+    for semilla in 1..60 {
+        let normal = recortado(semilla * 7919, true, 0);
+        vistos += normal.px.iter().filter(|p| p[3] > 0.0).count();
+        // De una vez, y en listas tan cortas que no llegan a los recortes con los que se miran las cuerdas.
+        for partida in [0, 25, 150] {
+            let c = recortado(semilla * 7919, false, partida);
+            for (i, (a, b)) in c.px.iter().zip(&normal.px).enumerate() {
+                let peor = (0..4).map(|k| (a[k] - b[k]).abs()).fold(0.0, f32::max);
+                assert!(peor < 0.02, "semilla {semilla}, partida {partida}, ({}, {}): {a:?} {b:?}", i % 90, i / 90);
+            }
+        }
+    }
+    assert!(vistos > 100_000, "{vistos}");
 }

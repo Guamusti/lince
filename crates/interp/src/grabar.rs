@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use raster::{Capa, Geo, Indice, Lista, Op, Punto, Regla, Reparto, Trayecto, pintar_en_bytes, pintar_listas};
+use raster::{Capa, Geo, Indice, Lista, Op, Punto, Regla, Reparto, Talleres, Trayecto, pintar_en_bytes, pintar_listas};
 use sintaxis::{Error, Resultado};
 
 /// Bytes de lista a partir de los que se pinta lo grabado.
@@ -16,6 +16,8 @@ pub struct Destino {
     peso_previas: usize,
     /// Listas vacías, para reaprovechar su memoria.
     pub libres: Vec<Lista>,
+    /// Memoria de trabajo de los hilos, de un volcado a otro.
+    talleres: Talleres,
     /// Píxeles que ocupa: x0, y0, ancho, alto.
     pub marco: (usize, usize, usize, usize),
     /// Lo ya pintado. Se reserva al primer volcado.
@@ -41,6 +43,7 @@ impl Destino {
             previas: Vec::new(),
             peso_previas: 0,
             libres: Vec::new(),
+            talleres: Talleres::default(),
             marco,
             capa: None,
             tope: TOPE_LISTA,
@@ -155,7 +158,7 @@ impl Destino {
         }
         self.cerrar();
         if let Some(c) = &mut self.capa {
-            pintar_listas(c, &self.previas, reparto);
+            pintar_listas(c, &self.previas, &self.talleres, reparto);
         }
         // Se reaprovecha la memoria de las listas.
         let usadas: Vec<_> = self.previas.drain(..).filter_map(Arc::into_inner).map(|p| Mutex::new(p.0)).collect();
@@ -182,7 +185,7 @@ impl Destino {
             None => Capa::new(x, y, w, h).ok_or_else(sin_memoria)?,
         };
         self.cerrar();
-        pintar_listas(&mut c, &self.previas, reparto);
+        pintar_listas(&mut c, &self.previas, &self.talleres, reparto);
         Ok(c)
     }
 
@@ -190,7 +193,7 @@ impl Destino {
     /// polígonos que comparten un lado no dejen ver el fondo por él.
     pub fn bytes<const N: usize>(mut self, reparto: Reparto, sin_costuras: bool) -> Resultado<Vec<u8>> {
         self.cerrar();
-        pintar_en_bytes::<N>(self.capa, self.marco, &self.previas, reparto, sin_costuras).ok_or_else(sin_memoria)
+        pintar_en_bytes::<N>(self.capa, self.marco, &self.previas, &self.talleres, reparto, sin_costuras).ok_or_else(sin_memoria)
     }
 }
 

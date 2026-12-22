@@ -10,6 +10,9 @@ use crate::{Punto, Px, Regla};
 /// Subfilas por fila de píxeles.
 pub const SUBS: usize = 16;
 
+/// Píxeles hasta los que cada cobertura se saca por su cuenta.
+const CORTO: usize = 12;
+
 type Tramos = Option<Box<[(f32, f32)]>>;
 
 /// Intervalos de una serie de subfilas, en píxeles de la banda. Vacía si `lo >= hi`.
@@ -136,6 +139,19 @@ pub struct Corte {
     /// Filas de píxeles en las que todos los pesos son 1.
     enteras: Vec<bool>,
     cruces: Vec<Vec<(f32, i32)>>,
+    /// Filas que un polígono convexo no toca. Vacía en los demás cortes.
+    quieta: Vec<bool>,
+    lados: Vec<Lado>,
+    cuerdas: Vec<[f64; 2]>,
+}
+
+/// Lado de un polígono, que baja de `y0` a `y1` desde `x0`, avanzando `m` por unidad de y.
+#[derive(Clone, Copy)]
+struct Lado {
+    y0: f64,
+    y1: f64,
+    x0: f64,
+    m: f64,
 }
 
 impl Corte {
@@ -143,6 +159,7 @@ impl Corte {
     pub fn rect(&mut self, x: (f64, f64), y: (f64, f64), y0: usize, alto: usize) {
         self.subs.limpiar();
         self.pesos.clear();
+        self.quieta.clear();
         for s in 0..alto * SUBS {
             let a = y0 as f64 + s as f64 / SUBS as f64;
             let b = a + 1.0 / SUBS as f64;
@@ -156,42 +173,107 @@ impl Corte {
         self.enteras.extend(self.pesos.chunks(SUBS).map(|p| p.iter().all(|&p| p == 1.0)));
     }
 
-    /// Corte por un polígono convexo ya en píxeles, sin construir la lista de aristas.
-    /// Solo rellena las filas vivas `f_ini..f_fin`.
-    pub fn convexa(&mut self, pts: &[Punto], ox: f64, oy: f64, f_ini: usize, f_fin: usize, alto: usize) {
-        let n = alto * SUBS;
+    /// Corte por un polígono convexo ya en píxeles, sin construir la lista de aristas. `cimas`: sus puntos más alto
+    /// y más bajo. De un punto al otro la y no vuelve atrás por ninguno de los dos lados, así que se baja por ellos
+    /// desde la primera fila que hace falta.
+    ///
+    /// Solo mira las filas `f_ini..`, de las que `filas` da los píxeles que quedan dentro. En las que no los toca
+    /// no hace nada, y las apunta para [`Corte::toca`]: entre dos alturas, el lado izquierdo no se sale por la
+    /// derecha de la cuerda que une sus extremos, ni el derecho por la izquierda.
+    pub fn convexa(&mut self, pts: &[Punto], cimas: [u32; 2], o: Punto, f_ini: usize, filas: &[(usize, usize)], alto: usize) {
+        let n = pts.len();
         let k = SUBS as f64;
         self.pesos.clear();
-        self.subs.limpiar();
-        self.subs.lo.resize(n, f32::INFINITY);
-        self.subs.hi.resize(n, f32::NEG_INFINITY);
-        let (s_ini, s_fin) = (f_ini * SUBS, f_fin * SUBS);
-        let (y_min, y_max) = (oy + f_ini as f64, oy + f_fin as f64);
-        let len = pts.len();
-        if len < 2 {
-            return;
+        self.subs.mas.clear();
+        self.subs.lo.resize(alto * SUBS, 0.0);
+        self.subs.hi.resize(alto * SUBS, 0.0);
+        self.quieta.clear();
+        self.quieta.resize(alto, false);
+        self.lados.clear();
+        let (arriba, abajo) = (cimas[0] as usize, cimas[1] as usize);
+        if arriba >= n || abajo >= n {
+            return self.vaciar(f_ini, filas.len());
         }
-        let mut p = pts[len - 1];
-        for &q in pts {
-            if !((p.y <= y_min && q.y <= y_min) || (p.y >= y_max && q.y >= y_max)) && p.y != q.y {
-                let (p0, p1) = if p.y < q.y { (p, q) } else { (q, p) };
-                let y0 = p0.y - oy;
-                let y1 = p1.y - oy;
-                let a = ((y0 * k - 0.5).ceil().max(s_ini as f64) as usize).min(s_fin);
-                let b = ((y1 * k - 0.5).ceil().max(s_ini as f64) as usize).min(s_fin);
-                if a < b {
-                    let m = (p1.x - p0.x) / (p1.y - p0.y);
-                    let paso = m / k;
-                    let x = (p0.x - ox) + m * ((a as f64 + 0.5) / k - y0);
-                    for (i, (lo, hi)) in self.subs.lo[a..b].iter_mut().zip(&mut self.subs.hi[a..b]).enumerate() {
-                        let v = (x + paso * i as f64) as f32;
-                        *lo = lo.min(v);
-                        *hi = hi.max(v);
+        let (y0, y1) = (o.y + f_ini as f64, o.y + (f_ini + filas.len()) as f64);
+        // x de cada lado en lo alto de cada fila, y al final de la última.
+        self.cuerdas.clear();
+        self.cuerdas.resize(filas.len() + 1, [f64::NAN; 2]);
+        for (lado, paso) in [1, n - 1].into_iter().enumerate() {
+            let largo = if lado == 0 { (abajo + n - arriba) % n } else { (arriba + n - abajo) % n };
+            let en = |i: usize| pts[(arriba + if lado == 0 { i } else { n - i }) % n];
+            // El último punto que no pasa de la primera fila.
+            let (mut a, mut b) = (0, largo);
+            while b - a > 1 {
+                let m = (a + b) / 2;
+                if en(m).y <= y0 { a = m } else { b = m }
+            }
+            let mut j = (arriba + a * paso) % n;
+            let mut p = pts[j];
+            for _ in a..largo {
+                if p.y >= y1 {
+                    break;
+                }
+                j += paso;
+                if j >= n {
+                    j -= n;
+                }
+                let q = pts[j];
+                if q.y > p.y && q.y > y0 {
+                    let m = (q.x - p.x) / (q.y - p.y);
+                    let x0 = p.x - o.x;
+                    self.lados.push(Lado { y0: p.y - o.y, y1: q.y - o.y, x0, m });
+                    let c0 = (p.y - y0).ceil().max(0.0) as usize;
+                    let c1 = ((q.y - y0).floor() as usize).min(filas.len());
+                    for (f, c) in self.cuerdas.iter_mut().enumerate().take(c1 + 1).skip(c0) {
+                        c[lado] = x0 + m * (y0 + f as f64 - p.y);
                     }
                 }
+                p = q;
             }
-            p = q;
         }
+        for (f, &(e0, e1)) in filas.iter().enumerate() {
+            let ([a, b], [c, d]) = (self.cuerdas[f], self.cuerdas[f + 1]);
+            // Con un NaN, porque el polígono empieza o acaba en la fila, no se cumple.
+            let cabe = |x: f64, y: f64| x.min(y) <= e0 as f64 && x.max(y) >= e1 as f64;
+            let quieta = a + b + c + d < f64::INFINITY && cabe(a, b) && cabe(c, d);
+            self.quieta[f_ini + f] = quieta || e0 >= e1;
+        }
+        // Las seguidas, de una vez.
+        let mut f = f_ini;
+        let fin = f_ini + filas.len();
+        while f < fin {
+            if self.quieta[f] {
+                f += 1;
+                continue;
+            }
+            let ini = f;
+            while f < fin && !self.quieta[f] {
+                f += 1;
+            }
+            let (sa, sb) = (ini * SUBS, f * SUBS);
+            self.subs.lo[sa..sb].fill(f32::INFINITY);
+            self.subs.hi[sa..sb].fill(f32::NEG_INFINITY);
+            for l in &self.lados {
+                let a = ((l.y0 * k - 0.5).ceil().max(sa as f64) as usize).min(sb);
+                let b = ((l.y1 * k - 0.5).ceil().max(sa as f64) as usize).min(sb);
+                if a < b {
+                    let x = l.x0 + l.m * ((a as f64 + 0.5) / k - l.y0);
+                    extremos(&mut self.subs.lo[a..b], &mut self.subs.hi[a..b], x, l.m / k);
+                }
+            }
+        }
+    }
+
+    /// Un corte que no deja nada en `n` filas.
+    fn vaciar(&mut self, f_ini: usize, n: usize) {
+        self.subs.lo[f_ini * SUBS..][..n * SUBS].fill(f32::INFINITY);
+        self.subs.hi[f_ini * SUBS..][..n * SUBS].fill(f32::NEG_INFINITY);
+    }
+
+    /// Si el corte puede cambiar algo en una fila.
+    #[inline]
+    pub fn toca(&self, f: usize) -> bool {
+        !self.quieta.get(f).is_some_and(|q| *q)
     }
 
     /// Corte por un path: sus aristas, con y relativa a la primera fila de la ventana.
@@ -199,6 +281,7 @@ impl Corte {
         let n = alto * SUBS;
         let k = SUBS as f64;
         self.pesos.clear();
+        self.quieta.clear();
         self.subs.limpiar();
         if convexa {
             self.subs.lo.resize(n, f32::INFINITY);
@@ -221,11 +304,7 @@ impl Corte {
                 continue;
             }
             if convexa {
-                for (i, (lo, hi)) in self.subs.lo[a..b].iter_mut().zip(&mut self.subs.hi[a..b]).enumerate() {
-                    let v = (x + paso * i as f64) as f32;
-                    *lo = lo.min(v);
-                    *hi = hi.max(v);
-                }
+                extremos(&mut self.subs.lo[a..b], &mut self.subs.hi[a..b], x, paso);
             } else {
                 for (i, s) in self.cruces.iter_mut().take(b).skip(a).enumerate() {
                     s.push(((x + paso * i as f64) as f32, e.dir));
@@ -258,6 +337,63 @@ impl Corte {
             }
             self.subs.poner(i, &v);
         }
+    }
+}
+
+#[inline]
+fn menor(a: f32, b: f32) -> f32 {
+    if a < b { a } else { b }
+}
+
+#[inline]
+fn mayor(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+/// Lleva los extremos de unas subfilas seguidas hasta un lado que empieza en `x` y avanza `paso` en cada una.
+#[inline]
+fn extremos(lo: &mut [f32], hi: &mut [f32], x: f64, paso: f64) {
+    let (x, paso) = (x as f32, paso as f32);
+    for (i, (lo, hi)) in lo.iter_mut().zip(hi).enumerate() {
+        let v = x + paso * (i as i32 as f32);
+        *lo = menor(*lo, v);
+        *hi = mayor(*hi, v);
+    }
+}
+
+/// Las subfilas de una fila de píxeles.
+type Fila = [f32; SUBS];
+
+/// Lo mismo que [`cobertura`] para una fila de intervalos simples y pocos píxeles: cada uno por su cuenta.
+fn cobertura_corta(lo: &Fila, hi: &Fila, pesos: &Fila, x0: usize, sal: &mut [f32]) {
+    for (i, c) in sal.iter_mut().enumerate() {
+        let x = (x0 + i + 1) as f32;
+        let mut s: Fila = [0.0; SUBS];
+        for k in 0..SUBS {
+            let a = menor(mayor(x - lo[k], 0.0), 1.0);
+            let b = menor(mayor(x - hi[k], 0.0), 1.0);
+            s[k] = (a - b) * pesos[k];
+        }
+        let mut n = SUBS / 2;
+        while n > 0 {
+            for k in 0..n {
+                s[k] += s[k + n];
+            }
+            n /= 2;
+        }
+        *c = redonda(s[0]);
+    }
+}
+
+/// Quita los restos del redondeo.
+#[inline]
+fn redonda(t: f32) -> f32 {
+    if t < 1e-6 {
+        0.0
+    } else if t > 1.0 - 1e-5 {
+        1.0
+    } else {
+        t
     }
 }
 
@@ -297,13 +433,7 @@ fn cobertura(subs: &Subs, r: std::ops::Range<usize>, pesos: &[f32], x0: usize, s
     let mut t = 0.0;
     for (c, a) in sal.iter_mut().zip(acc.iter()) {
         t += a;
-        *c = if t < 1e-6 {
-            0.0
-        } else if t > 1.0 - 1e-5 {
-            1.0
-        } else {
-            t
-        };
+        *c = redonda(t);
     }
 }
 
@@ -404,47 +534,51 @@ impl Nivel {
     }
 
     /// Fila `f` de la ventana: corta con `corte` y aparta en `fuera` lo que se pierde. `dentro(x)` da
-    /// el contenido actual del píxel `x` de la banda.
-    pub fn cortar_fila(&mut self, f: usize, corte: &Corte, t: &mut Tmp, dentro: impl Fn(usize) -> Px) {
+    /// el contenido actual del píxel `x` de la banda. Da si ha cambiado algo.
+    #[inline]
+    pub fn cortar_fila(&mut self, f: usize, corte: &Corte, t: &mut Tmp, dentro: impl Fn(usize) -> Px) -> bool {
         let (e0, e1) = self.filas[f];
         if e0 >= e1 {
-            return;
+            return false;
         }
         let r = f * SUBS..(f + 1) * SUBS;
         let w = self.x1 - self.x0;
-        let (nlo, nhi) = (&corte.subs.lo[r.clone()], &corte.subs.hi[r.clone()]);
         // Camino rápido: todo intervalos simples y no vacíos; solo cambian los píxeles de los bordes.
         let pesa = !corte.pesos.is_empty() && !corte.enteras[f];
         let mut simple = !pesa && corte.subs.mas.is_empty() && self.subs.mas.is_empty();
         let (mut l0, mut l1, mut r0, mut r1) = (f32::INFINITY, 0.0f32, f32::INFINITY, 0.0f32);
         let (mut lo, mut hi) = (f32::INFINITY, 0.0f32);
         if simple {
-            let (slo, shi) = (&mut self.subs.lo[r.clone()], &mut self.subs.hi[r.clone()]);
-            let mut cambia = false;
-            let mut vacia = false;
+            let fila = |s: &Vec<f32>| s.as_chunks::<SUBS>().0[f];
+            let (nlo, nhi): (Fila, Fila) = (fila(&corte.subs.lo), fila(&corte.subs.hi));
+            let (slo, shi) = (&mut self.subs.lo.as_chunks_mut::<SUBS>().0[f], &mut self.subs.hi.as_chunks_mut::<SUBS>().0[f]);
+            let (mut cambia, mut vacia) = (0u32, 0u32);
             for k in 0..SUBS {
-                cambia |= (nlo[k] > slo[k]) | (nhi[k] < shi[k]);
-                vacia |= nlo[k].max(slo[k]) >= nhi[k].min(shi[k]);
+                cambia |= (nlo[k] > slo[k]) as u32 | (nhi[k] < shi[k]) as u32;
+                vacia |= (mayor(nlo[k], slo[k]) >= menor(nhi[k], shi[k])) as u32;
             }
-            if !cambia {
-                return;
+            if cambia == 0 {
+                return false;
             }
-            simple = !vacia;
+            simple = vacia == 0;
             if simple {
+                const NADA: f32 = f32::INFINITY;
+                let mut v: [Fila; 6] = [[0.0; SUBS]; 6];
+                let [vl0, vl1, vr0, vr1, a, b] = &mut v;
                 for k in 0..SUBS {
-                    let (a, b) = (slo[k].max(nlo[k]), shi[k].min(nhi[k]));
-                    if a > slo[k] {
-                        l0 = l0.min(slo[k]);
-                        l1 = l1.max(a);
-                    }
-                    if b < shi[k] {
-                        r0 = r0.min(b);
-                        r1 = r1.max(shi[k]);
-                    }
-                    (slo[k], shi[k]) = (a, b);
-                    lo = lo.min(a);
-                    hi = hi.max(b);
+                    a[k] = mayor(slo[k], nlo[k]);
+                    b[k] = menor(shi[k], nhi[k]);
+                    let (iz, de) = (a[k] > slo[k], b[k] < shi[k]);
+                    vl0[k] = if iz { slo[k] } else { NADA };
+                    vl1[k] = if iz { a[k] } else { 0.0 };
+                    vr0[k] = if de { b[k] } else { NADA };
+                    vr1[k] = if de { shi[k] } else { 0.0 };
                 }
+                (*slo, *shi) = (*a, *b);
+                let minimo = |v: &Fila| v.iter().fold(NADA, |m, &x| menor(m, x));
+                let maximo = |v: &Fila| v.iter().fold(0.0, |m, &x| mayor(m, x));
+                (l0, l1, r0, r1) = (minimo(vl0), maximo(vl1), minimo(vr0), maximo(vr1));
+                (lo, hi) = (minimo(a), maximo(b));
             }
         }
         if let Some(p) = corte.pesos.get(r.clone()).filter(|_| pesa) {
@@ -461,7 +595,7 @@ impl Nivel {
                 }
             }
         }
-        let (subs, pesos) = (&self.subs, &self.pesos[r.clone()]);
+        let (subs, todos) = (&self.subs, &self.pesos);
         let base = f * w;
         let mut tramo = |a: usize, b: usize| {
             let (a, b) = (a.max(e0), b.min(e1));
@@ -470,7 +604,12 @@ impl Nivel {
             }
             anotar(&mut self.cambios[f], a, b);
             t.nueva.resize(b - a, 0.0);
-            cobertura(subs, r.clone(), pesos, a, &mut t.nueva, &mut t.acc);
+            if simple && b - a <= CORTO {
+                let fila = |s: &[f32]| s.as_chunks::<SUBS>().0[f];
+                cobertura_corta(&fila(&subs.lo), &fila(&subs.hi), &fila(todos), a, &mut t.nueva);
+            } else {
+                cobertura(subs, r.clone(), &todos[r.clone()], a, &mut t.nueva, &mut t.acc);
+            }
             for (x, &n) in (a..b).zip(&t.nueva) {
                 let i = base + x - self.x0;
                 let d = self.c[i] - n;
@@ -504,5 +643,6 @@ impl Nivel {
         if self.filas[f].0 >= self.filas[f].1 {
             self.vivas -= 1;
         }
+        true
     }
 }

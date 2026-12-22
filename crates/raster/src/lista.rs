@@ -82,6 +82,8 @@ pub struct Geo {
     pub regla: Regla,
     pub forma: Forma,
     pub caja: Caja,
+    /// De un polígono convexo, sus puntos más alto y más bajo.
+    pub cimas: [u32; 2],
 }
 
 /// Contenido de un grupo de transparencia.
@@ -225,6 +227,20 @@ pub(crate) fn es_convexo(p: &[Punto]) -> bool {
     cx <= 2 && cy <= 2
 }
 
+/// Los índices de los puntos más alto y más bajo.
+fn cimas(p: &[Punto]) -> [u32; 2] {
+    let (mut a, mut b) = (0, 0);
+    for (i, q) in p.iter().enumerate() {
+        if q.y < p[a].y {
+            a = i;
+        }
+        if q.y > p[b].y {
+            b = i;
+        }
+    }
+    [a as u32, b as u32]
+}
+
 pub(crate) fn es_rect(p: &[Punto]) -> bool {
     let p = if p.len() == 5 && p[0] == p[4] { &p[..4] } else { p };
     p.len() == 4
@@ -244,7 +260,7 @@ impl Lista {
         self.pts.extend_from_slice(&pts);
         self.fines.push(self.pts.len() as u32);
         let forma = if es_rect(&pts) { Forma::Rect } else { Forma::Convexa };
-        Geo { sub0: sub0 as u32, sub1: self.fines.len() as u32, pt0: pt0 as u32, regla, forma, caja }
+        Geo { sub0: sub0 as u32, sub1: self.fines.len() as u32, pt0: pt0 as u32, regla, forma, caja, cimas: cimas(&pts) }
     }
 
     /// Guarda un path. `None` si no tiene área posible o no es finito.
@@ -296,7 +312,8 @@ impl Lista {
         } else {
             Forma::General
         };
-        let g = Geo { sub0: sub0 as u32, sub1: self.fines.len() as u32, pt0: pt0 as u32, regla, forma, caja };
+        let cimas = if forma == Forma::Convexa { cimas(&self.pts[pt0..]) } else { [0; 2] };
+        let g = Geo { sub0: sub0 as u32, sub1: self.fines.len() as u32, pt0: pt0 as u32, regla, forma, caja, cimas };
         if forma == Forma::General && self.vueltas.len() <= sub0 && self.pts.len() - pt0 <= TOPE_SIMPLE {
             self.dudosos.push((g, OnceLock::new()));
         }
