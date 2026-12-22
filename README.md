@@ -65,6 +65,16 @@ de esos idiomas sin fuente incrustada, campos de formulario con valor pero sin a
 `bench/evolucion.html` guarda la historia entera, con las 16 sesiones de la arena. En el corpus de la arena:
 conformidad 33/33, hostiles 26/26 y fuzzing 150/150.
 
+Dentro de Paper Reader (Chrome, 1200 px, primera página de 1121 PDFs), el 22-12-2026: mediana de 6,3 ms frente a
+7,2 de pdf.js 4.10.38; percentil 95, 80 frente a 72. Lince gana en 567 de los 1043 que dibujan los dos.
+
+```sh
+python bench/medir.py lince --iteracion "F11 · nombre"                  # las 16 sesiones de la arena
+node bench/navegador.mjs SALIDA.json --carpeta DIR                      # en el lector
+python bench/resumen_navegador.py SALIDA.json --iteracion "F11 · nombre" --commit SHA
+python bench/grafica.py                                                 # rehace evolucion.html
+```
+
 ## Dependencias
 
 Ninguna. `miniz_oxide` se usa solo en los tests, para fabricar PDFs comprimidos. Prohibidas: hayro, pdf-rs,

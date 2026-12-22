@@ -1,0 +1,59 @@
+[
+ {
+  "iteracion": "F10a · primera versión en el navegador",
+  "commit": "04fb3e9",
+  "fecha": "2026-12-22T11:52",
+  "pdfs": 1133,
+  "comparados": 1040,
+  "respaldo": 41,
+  "gana_lince": 256,
+  "lince": {
+   "mediana": 13.2,
+   "p95": 100.6,
+   "suma": 46321.9
+  },
+  "pdfjs": {
+   "mediana": 6.8,
+   "p95": 72,
+   "suma": 32800.2
+  }
+ },
+ {
+  "iteracion": "F10b · páginas normales rápidas",
+  "commit": "5a8b531",
+  "fecha": "2026-12-22T12:23",
+  "pdfs": 1121,
+  "comparados": 1046,
+  "respaldo": 39,
+  "gana_lince": 565,
+  "lince": {
+   "mediana": 8,
+   "p95": 119.5,
+   "suma": 52720.5
+  },
+  "pdfjs": {
+   "mediana": 8.6,
+   "p95": 113.8,
+   "suma": 41704.6
+  }
+ },
+ {
+  "iteracion": "F10c · prueba de paths en paralelo",
+  "commit": "5acb354",
+  "fecha": "2026-12-22T12:49",
+  "pdfs": 1121,
+  "comparados": 1043,
+  "respaldo": 41,
+  "gana_lince": 567,
+  "lince": {
+   "mediana": 6.3,
+   "p95": 80.4,
+   "suma": 37918.1
+  },
+  "pdfjs": {
+   "mediana": 7.2,
+   "p95": 71.8,
+   "suma": 32864.3
+  }
+ }
+]

@@ -13,8 +13,12 @@ AQUI = os.path.dirname(os.path.abspath(__file__))
 def main():
     with open(os.path.join(AQUI, "historial.json"), encoding="utf8") as f:
         hist = json.load(f)
-    datos = json.dumps(hist, ensure_ascii=False).replace("</", "<\\/")
-    html = PLANTILLA.replace("__DATOS__", datos)
+    nav = []
+    if os.path.exists(os.path.join(AQUI, "historial_navegador.json")):
+        with open(os.path.join(AQUI, "historial_navegador.json"), encoding="utf8") as f:
+            nav = json.load(f)
+    incrustar = lambda x: json.dumps(x, ensure_ascii=False).replace("</", "<\\/")
+    html = PLANTILLA.replace("__DATOS__", incrustar(hist)).replace("__NAVEGADOR__", incrustar(nav))
     sal = os.path.join(AQUI, "evolucion.html")
     with open(sal, "w", encoding="utf8") as f:
         f.write(html)
@@ -103,7 +107,11 @@ header { position: relative; padding-right: 90px; }
 
 <ol class="iter" id="iteraciones"></ol>
 
-<h2>Tiempo por sesión</h2>
+<h2>En el lector: PDFs normales en Chrome</h2>
+<p class="sub" id="navsub"></p>
+<div class="rejilla" id="navegador"></div>
+
+<h2>Tiempo por sesión de la arena</h2>
 <p class="sub">Abrir el PDF y dibujar la página con el lado mayor a 1000 px, en un proceso nuevo (como en la arena). Mediana de hasta 3 vueltas. Escala logarítmica: cada línea de la rejilla es ×10.</p>
 <div class="rejilla" id="tiempos"></div>
 
@@ -118,16 +126,26 @@ header { position: relative; padding-right: 90px; }
 </main>
 
 <script type="application/json" id="datos">__DATOS__</script>
+<script type="application/json" id="datosnav">__NAVEGADOR__</script>
 <script>
 "use strict";
 const hist = JSON.parse(document.getElementById("datos").textContent);
 const lince = hist.filter(e => e.motor === "Lince");
 const refs = hist.filter(e => e.motor !== "Lince");
 const ref = refs[refs.length - 1] || null; // la medida más reciente de pdf.js
+const nav = JSON.parse(document.getElementById("datosnav").textContent);
+// Las medidas del navegador, con la misma forma que las sesiones para usar el mismo gráfico.
+const comoSesiones = (e, m) => Object.assign({}, e, { sesiones: Object.fromEntries(
+  Object.entries(e[m]).map(([k, ms]) => [k, { estado: "ok", total: ms / 1000 }])) });
+const navLince = nav.map(e => comoSesiones(e, "lince"));
+const navRef = nav.length ? comoSesiones(nav[nav.length - 1], "pdfjs") : null;
 const sesiones = [];
 for (const e of hist) for (const s of Object.keys(e.sesiones)) if (!sesiones.includes(s)) sesiones.push(s);
 
 const NOMBRES = {
+  "mediana": "Página típica (mediana)",
+  "p95": "Página pesada (percentil 95)",
+  "suma": "Todas las páginas sumadas",
   "guiones": "guiones",
   "helipuerto": "helipuerto",
   "infinito p1": "infinito, página 1",
@@ -162,6 +180,12 @@ const estadoTxt = r => r.estado === "tope" ? "no termina a tiempo" : "error: " +
     li.appendChild(document.createTextNode(" · " + e.fecha.replace("T", " ")));
     ol.appendChild(li);
   }
+  if (nav.length) {
+    const u = nav[nav.length - 1];
+    document.getElementById("navsub").textContent = `Primera página de ${nf(u.pdfs, 0)} PDFs, a 1200 px, dentro del lector. `
+      + `Cuentan las ${nf(u.comparados, 0)} que dibujan los dos motores; Lince es más rápido en ${nf(u.gana_lince, 0)}. `
+      + `En otras ${nf(u.respaldo, 0)} pasa el turno a pdf.js. La línea de pdf.js es la de la última medida. Escala logarítmica.`;
+  }
   ol.style.listStyle = "none"; ol.style.paddingLeft = "0";
 }
 
@@ -178,7 +202,7 @@ function texto(padre, x, y, t, attrs) {
   return n;
 }
 
-function grafico(contenedor, sid, campo, fmt, titulo) {
+function grafico(contenedor, sid, campo, fmt, titulo, serie = lince, refe = ref) {
   const tarjeta = document.createElement("div");
   tarjeta.className = "tarjeta";
   contenedor.appendChild(tarjeta);
@@ -191,11 +215,11 @@ function grafico(contenedor, sid, campo, fmt, titulo) {
   tarjeta.appendChild(svg);
   const tip = document.createElement("div"); tip.className = "tooltip"; tarjeta.appendChild(tip);
 
-  const pts = lince.map((e, i) => ({ i, e, r: e.sesiones[sid] }));
-  const rref = ref && ref.sesiones[sid];
+  const pts = serie.map((e, i) => ({ i, e, r: e.sesiones[sid] }));
+  const rref = refe && refe.sesiones[sid];
   const vals = pts.filter(p => p.r && p.r.estado === "ok").map(p => p.r[campo]).filter(v => v > 0);
   if (rref && rref.estado === "ok" && rref[campo] > 0) vals.push(rref[campo]);
-  if (rref && rref.estado === "tope") vals.push(campo === "total" ? ref.tope : rref.pico_mb || 1);
+  if (rref && rref.estado === "tope") vals.push(campo === "total" ? refe.tope : rref.pico_mb || 1);
   if (!vals.length) vals.push(1);
   let lo = Math.floor(Math.log10(Math.min(...vals)));
   let hi = Math.ceil(Math.log10(Math.max(...vals)));
@@ -215,15 +239,18 @@ function grafico(contenedor, sid, campo, fmt, titulo) {
   pts.forEach(p => texto(svg, x(p.i), m.t + ph + 18, corto(p.e.iteracion), { "text-anchor": "middle" }));
 
   // Referencia de pdf.js: su valor, o el tope si no terminó (en memoria, lo que llevaba al cortarlo).
-  let notaRef = "";
+  let notaRef = "", juntas = false;
   const refValor = rref ? (rref.estado === "ok" ? rref[campo]
-    : rref.estado === "tope" ? (campo === "total" ? ref.tope : rref.pico_mb) : null) : null;
+    : rref.estado === "tope" ? (campo === "total" ? refe.tope : rref.pico_mb) : null) : null;
   if (refValor > 0) {
     const yy = y(refValor);
     el("line", { x1: m.l, x2: m.l + pw, y1: yy, y2: yy, stroke: "var(--ref)", "stroke-width": 2, "stroke-linecap": "round" }, svg);
     const et = rref.estado === "ok" ? "pdf.js · " + fmt(refValor)
       : campo === "total" ? "pdf.js · no termina en " + fmt(refValor) : "pdf.js · " + fmt(refValor) + " al cortarlo";
-    texto(svg, m.l + pw, yy - 7, et, { "text-anchor": "end", class: "fuerte" });
+    // Si Lince acaba pegado a la referencia, la etiqueta de esta va por debajo y la de Lince por encima.
+    const fin = [...pts].reverse().find(p => p.r && p.r.estado === "ok" && p.r[campo] > 0);
+    juntas = !!fin && Math.abs(y(fin.r[campo]) - yy) < 30;
+    texto(svg, m.l + pw / 2, juntas ? Math.max(yy, y(fin.r[campo])) + 17 : yy - 7, et, { "text-anchor": "middle", class: "fuerte" });
   } else if (rref) {
     notaRef = "pdf.js: " + estadoTxt(rref) + ".";
   }
@@ -261,6 +288,7 @@ function grafico(contenedor, sid, campo, fmt, titulo) {
     let abajo = llegaDeArriba;
     if (refValor > 0 && Math.abs(y(refValor) - (abajo ? yy + 16 : yy - 9)) < 14) abajo = !abajo;
     if (abajo && yy + 16 > m.t + ph - 2) abajo = false;
+    if (juntas) abajo = false;
     const ancla = x(ultimo.i) > m.l + pw * 0.6 ? "end" : "start";
     texto(svg, x(ultimo.i) + (ancla === "end" ? -9 : 9), yy + (abajo ? 17 : -9), "Lince · " + fmt(ultimo.r[campo]),
       { "text-anchor": ancla, class: "fuerte" });
@@ -300,7 +328,7 @@ function grafico(contenedor, sid, campo, fmt, titulo) {
     const t = document.createElement("div"); t.className = "t";
     t.textContent = p.e.iteracion + (p.e.commit ? " · " + p.e.commit : ""); tip.appendChild(t);
     if (p.r && p.r.estado === "ok") {
-      const det = campo === "total"
+      const det = p.r.abrir == null ? "" : campo === "total"
         ? `abrir ${seg(p.r.abrir)} · página ${seg(p.r.pagina)} · tinta ${nf(p.r.tinta ?? 0, 1)} %`
         : `tiempo ${seg(p.r.total)}`;
       fila("var(--lince)", fmt(p.r[campo]), "Lince", det);
@@ -311,7 +339,7 @@ function grafico(contenedor, sid, campo, fmt, titulo) {
         const comp = vs == null ? "" : vs >= 1 ? `Lince ×${nf(vs, vs < 10 ? 1 : 0)} menos` : `Lince ×${nf(1 / vs, 1)} más`;
         fila("var(--ref)", fmt(rref[campo]), "pdf.js", comp);
       } else if (rref.estado === "tope") {
-        fila("var(--ref)", campo === "total" ? "> " + fmt(ref.tope) : "≥ " + fmt(rref.pico_mb), "pdf.js", "no termina en " + seg(ref.tope));
+        fila("var(--ref)", campo === "total" ? "> " + fmt(refe.tope) : "≥ " + fmt(rref.pico_mb), "pdf.js", "no termina en " + seg(refe.tope));
       } else fila("var(--ref)", "—", "pdf.js", estadoTxt(rref));
     }
     tip.style.display = "block";
@@ -326,10 +354,14 @@ function grafico(contenedor, sid, campo, fmt, titulo) {
 }
 
 const fmtS = v => v < 1 ? (v < 0.001 ? nf(v * 1000, 2) + " ms" : nf(v * 1000, 0) + " ms") : nf(v, 0) + " s";
+const fmtNav = v => v < 1 ? nf(v * 1000, v < 0.1 ? 1 : 0) + " ms" : nf(v, 1) + " s";
 const fmtMB = v => v >= 1000 ? nf(v / 1000, v < 10000 ? 1 : 0) + " GB" : nf(v, 0) + " MB";
 function dibujar() {
   const t = document.getElementById("tiempos"), mem = document.getElementById("memoria");
   t.replaceChildren(); mem.replaceChildren();
+  const enNav = document.getElementById("navegador");
+  enNav.replaceChildren();
+  if (navRef) for (const s of Object.keys(navRef.sesiones)) grafico(enNav, s, "total", fmtNav, "Tiempo de dibujo", navLince, navRef);
   for (const s of sesiones) grafico(t, s, "total", fmtS, "Tiempo total (abrir + página)");
   for (const s of sesiones) grafico(mem, s, "pico_mb", fmtMB, "Memoria máxima");
 }
