@@ -41,7 +41,33 @@ fn pdf(contenidos: &[&str]) -> Vec<u8> {
     p.terminar(cat)
 }
 
+/// El mismo contenido con comentarios al azar al final de muchas líneas, para que comprimido pase de 1 MB: entonces se
+/// descomprime por piezas, y cada una se interpreta según sale.
+fn engordar(s: &str) -> String {
+    let mut z = Azar(s.len() as u64);
+    let mut sal = String::with_capacity(s.len() * 3);
+    let quiere = 2_600_000 / s.lines().count().max(1);
+    for l in s.lines() {
+        sal.push_str(l);
+        // Los paths no los llevan en todas partes: tienen que poder cortarse.
+        if z.hasta(3) > 0 {
+            sal.push_str(" %");
+            for _ in 0..(quiere * 3 / 2).div_ceil(8) {
+                let _ = write!(sal, "{:08x}", z.hasta(1 << 31));
+            }
+        }
+        sal.push('\n');
+    }
+    sal
+}
+
 fn iguales(que: &str, contenidos: &[&str]) -> Vec<u8> {
+    let gordos: Vec<String> = contenidos.iter().map(|c| engordar(c)).collect();
+    iguales_tal_cual(&format!("{que} (por piezas)"), &gordos.iter().map(|g| g.as_str()).collect::<Vec<_>>());
+    iguales_tal_cual(que, contenidos)
+}
+
+fn iguales_tal_cual(que: &str, contenidos: &[&str]) -> Vec<u8> {
     let bytes = pdf(contenidos);
     let con = |hilos| {
         let d = Documento::abrir_con(Arc::new(FuenteMemoria(bytes.clone())), Arc::new(Hilos::new(hilos))).expect("abrir");
@@ -144,6 +170,18 @@ fn partido_entre_varios_contenidos() {
     let por = |c: char, n: usize| s[n..].find(c).map_or(n, |k| n + k + 1);
     let (a, b) = (por(' ', 400_000), por('\n', 1_100_000));
     iguales("tres trozos", &[&s[..a], &s[a..b], &s[b..]]);
+}
+
+/// Una tubería que se para antes de pintar nada, porque lo que le llega no hay por dónde cortarlo, no puede perder lo
+/// que ha pintado la anterior.
+#[test]
+fn tuberia_que_no_empieza() {
+    let s = mezcla(13, |_, _, _| {});
+    let (a, b) = s.split_at(s[..500_000].rfind('\n').expect("línea") + 1);
+    let linea = "/P BMC 0 0 1 rg 50 50 9 9 re f EMC\n";
+    let gordos = [engordar(a), engordar(linea), engordar(b)];
+    assert!(gordos[1].len() > 3 << 20 && gordos[1].lines().count() == 1);
+    iguales_tal_cual("sin cortes", &[&gordos[0], &gordos[1], &gordos[2]]);
 }
 
 /// Un solo path con todo dentro, que los trozos tienen que juntar.

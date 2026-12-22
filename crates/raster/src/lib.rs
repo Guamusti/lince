@@ -21,7 +21,7 @@ mod tabla;
 mod trayecto;
 mod trazo;
 
-pub use banda::{Indice, Listas, Reparto, Talleres, cobertura_de, pintar_en_bytes, pintar_listas};
+pub use banda::{Indice, Listas, Obra, Reparto, Talleres, cobertura_de, pintar_en_bytes, pintar_listas};
 pub use cobertura::Regla;
 pub use geom::{Caja, Matriz, Punto};
 pub use lista::{Capa, Celda, Extra, Forma, Geo, Grupo, Lista, Mascara, Mota, Op, Pintor, RellenoPatron, Tinta};

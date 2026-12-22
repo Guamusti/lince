@@ -11,16 +11,16 @@
 //! Lo que no se sabe tratar así (formularios, imágenes, patrones, capas opcionales, sintaxis rara…) corta la
 //! cadena: desde ahí se sigue en secuencia.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
-use filtros::{EnMemoria, ErrorFiltro, Origen};
-use raster::{Indice, Lista, Matriz, Op, Punto, Regla, Reparto, Taller, Tinta, Trayecto, trazar};
+use filtros::{EnMemoria, ErrorFiltro, FlateParalelo, Origen};
+use raster::{Indice, Lista, Matriz, Obra, Op, Punto, Regla, Reparto, Taller, Tinta, Trayecto, trazar};
 use sintaxis::{Documento, Lector, Objeto, Resultado};
 
 use crate::contenido::{Avisos, CLASE, Cabecera, Interprete, Pausa, SUBS_TRAZO, es_regular, numero};
 use crate::estado::Estado;
 use crate::fuente::CacheFuentes;
-use crate::grabar::Destino;
+use crate::grabar::{Destino, TOPE_LISTA, Vigentes};
 use crate::texto::Fuentes;
 
 /// Contenido a partir del que merece la pena.
@@ -49,6 +49,97 @@ struct Corte {
     abierto: bool,
     /// Si además lo que viene sigue el último subpath: su punto actual.
     actual: Option<(f64, f64)>,
+}
+
+/// Sitio delante de cada pieza de [`Interprete::ejecutar_tuberia`] para lo que queda de la anterior.
+const CABEZA_MAXIMA: usize = 256 << 10;
+/// Lo que se le puede acumular a una banda antes de pintarla, en bytes de todas las listas que le faltan.
+const ATRASO: usize = 8 << 20;
+
+/// Lo que sobra de una pieza, desde el último corte, y ese corte.
+type Cola = Arc<(Vec<u8>, Corte)>;
+
+/// Lo que unas piezas dejan a otras en [`Interprete::ejecutar_tuberia`], por su orden.
+struct Relevo {
+    /// Con lo que empieza cada pieza: el final de la anterior, y el corte.
+    colas: Vec<Option<Cola>>,
+    arranques: Vec<Option<Arranque>>,
+    hechos: Vec<Option<(Hecho, (usize, usize))>>,
+    /// La primera pieza que no se ha podido hacer.
+    roto: usize,
+    /// Las que ya han dado su lista para pintar, y lo que dejan.
+    puestas: usize,
+    vigentes: Vigentes,
+    funde: bool,
+}
+
+impl Relevo {
+    /// Pasa a la obra, en orden, las listas de las piezas que ya están. `false` si hay que parar: a la siguiente le
+    /// falta acabar un path de las anteriores, que se pinta entre todos los hilos.
+    fn entregar(&mut self, obra: &Obra) -> bool {
+        while self.puestas < self.roto
+            && let Some(Some((h, _))) = self.hechos.get_mut(self.puestas)
+        {
+            if matches!(h.cabecera, Cabecera::Hecha(..)) {
+                return false;
+            }
+            let (l, i) = (std::mem::take(&mut h.lista), std::mem::take(&mut h.indice));
+            if !l.is_empty() {
+                self.vigentes.pasar(&l, &i);
+                self.funde |= l.funde;
+                obra.poner(Arc::new((l, i)));
+            }
+            self.puestas += 1;
+        }
+        true
+    }
+}
+
+fn poner<T>(v: &mut Vec<Option<T>>, k: usize, x: T) {
+    if v.len() <= k {
+        v.resize_with(k + 1, || None);
+    }
+    v[k] = Some(x);
+}
+
+/// Espera a que `f` dé algo. `None` si ha fallado una pieza de la que depende la `k`.
+fn esperar<T>(paso: &Mutex<Relevo>, hay: &Condvar, k: usize, f: impl Fn(&mut Relevo) -> Option<T>) -> Option<T> {
+    let mut p = paso.lock().ok()?;
+    loop {
+        if p.roto <= k {
+            return None;
+        }
+        if let Some(x) = f(&mut p) {
+            return Some(x);
+        }
+        p = hay.wait(p).ok()?;
+    }
+}
+
+/// Si un hilo entra en pánico, que los demás no lo esperen.
+struct Aviso<'a>(&'a Mutex<Relevo>, &'a Condvar);
+
+impl Drop for Aviso<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.lock().unwrap_or_else(|e| e.into_inner()).roto = 0;
+            self.1.notify_all();
+        }
+    }
+}
+
+/// Un sitio donde cortar cerca del final: mejor si es entre dos paths.
+fn cortar_final(v: &[u8]) -> Option<Corte> {
+    let mut desde = v.len().saturating_sub(1 << 10);
+    let mut peor = None;
+    while let Some(c) = buscar(v, desde) {
+        if !c.abierto {
+            return Some(c);
+        }
+        desde = c.pos;
+        peor = Some(c);
+    }
+    peor.or_else(|| [8 << 10, BUSCA].iter().find_map(|n| buscar(v, v.len().saturating_sub(*n))))
 }
 
 /// Uno por parámetro. Los colores tienen dos: el espacio (o el color de una vez) y el color en ese espacio.
@@ -394,7 +485,7 @@ fn recorrer(v: &[u8], ini: &Corte, fin: usize) -> Option<Resumen> {
                         fijo(nivel, 15);
                         nums > 0 && !v[op_ini..o].contains(&b'/')
                     }
-                    b"ri" | b"i" => true,
+                    b"ri" | b"i" | b"MP" | b"DP" | b"BX" | b"EX" => true,
                     b"BMC" => {
                         marcas.1 += 1;
                         true
@@ -507,6 +598,19 @@ impl<'a> Comun<'a> {
     }
 }
 
+impl<'a> Interprete<'a> {
+    fn comun(&self) -> Comun<'a> {
+        Comun {
+            doc: self.doc,
+            fuentes: self.fuentes.cache(),
+            ocultos: self.ocultos.clone(),
+            recursos: self.recursos.clone(),
+            base: self.base,
+            marco: self.destino.marco,
+        }
+    }
+}
+
 impl Interprete<'_> {
     /// Ejecuta un texto en memoria.
     fn ejecutar_texto(&mut self, v: &[u8]) -> Resultado<()> {
@@ -528,8 +632,19 @@ impl Interprete<'_> {
         let mut path: Vec<(Trayecto, bool)> = Vec::new();
         let mut acabado = false;
         let mut vueltas = VUELTAS;
+        let mut tuberia = true;
         loop {
             while n < LOTE && !acabado {
+                if tuberia && let Some(f) = origen.en_paralelo() {
+                    if n - corte.pos > CABEZA_MAXIMA {
+                        // Primero, lo que ya se tiene.
+                        break;
+                    }
+                    buf.truncate(n);
+                    tuberia = self.ejecutar_tuberia(f, &mut buf, &mut corte, &mut path)?;
+                    n = buf.len();
+                    continue;
+                }
                 // Si hay un error, lo verá quien siga en secuencia.
                 match origen.anexar(&mut buf, n, n.clamp(64 << 10, LOTE)) {
                     Ok(k) if k > 0 => n += k,
@@ -579,10 +694,15 @@ impl Interprete<'_> {
         }
     }
 
+    /// Si el estado vigente deja interpretar por trozos.
+    fn se_trocea(&self) -> bool {
+        !(self.oculta || self.sin_color || self.q_perdidos > 0 || self.estado.texto.recorta())
+    }
+
     /// Ejecuta por trozos lo que pueda de `v` desde un corte, y lo deja donde haya llegado. Da si compensa volver a
     /// intentarlo cuando haya más.
     fn ejecutar_trozos(&mut self, v: &[u8], corte: &mut Corte, path: &mut Vec<(Trayecto, bool)>) -> Resultado<bool> {
-        if self.oculta || self.sin_color || self.q_perdidos > 0 || self.estado.texto.recorta() {
+        if !self.se_trocea() {
             return Ok(false);
         }
         let por = ((v.len() - corte.pos) / 64).clamp(TROZO.0, TROZO.1);
@@ -604,14 +724,7 @@ impl Interprete<'_> {
         if resumenes.is_empty() || largo > (cortes[resumenes.len()].pos - corte.pos) / 4 {
             return Ok(false);
         }
-        let comun = Comun {
-            doc: self.doc,
-            fuentes: self.fuentes.cache(),
-            ocultos: self.ocultos.clone(),
-            recursos: self.recursos.clone(),
-            base: self.base,
-            marco: self.destino.marco,
-        };
+        let comun = self.comun();
         // El estado con el que empieza cada trozo.
         let mut a = Arranque { estado: self.estado.clone(), pila: self.pila.clone(), grabado: self.grabado };
         let mut arranques = Vec::with_capacity(resumenes.len());
@@ -644,26 +757,156 @@ impl Interprete<'_> {
             for (k, h) in hechos.into_iter().enumerate() {
                 // Si pesaba demasiado o ha fallado, que lo diga el camino normal.
                 let Some(h) = h.into_inner().ok().flatten() else { return Ok(false) };
-                let sigue = cortes[i0 + k].actual.is_some();
-                if let Cabecera::Hecha(t, relleno, trazo, e) = h.cabecera {
-                    path.push((t, sigue));
-                    self.pintar_unido(std::mem::take(path), relleno, trazo, *e)?;
-                    path.push((h.cola, false));
-                } else {
-                    path.push((h.cola, sigue));
-                }
-                path.retain(|p| !p.0.is_empty());
-                self.destino.anexar(h.lista, h.indice, self.reparto)?;
-                (self.estado, self.pila, self.grabado) = (h.fin.estado, h.fin.pila, h.fin.grabado);
-                self.avisos.extend(h.avisos);
-                let (cierra, abre) = resumenes[i0 + k].marcas;
-                self.marcas.truncate(self.marcas.len().saturating_sub(cierra));
-                self.marcas.resize(self.marcas.len() + abre, false);
+                self.poner_hecho(h, cortes[i0 + k].actual.is_some(), resumenes[i0 + k].marcas, path)?;
                 *corte = cortes[i0 + k + 1];
             }
             i0 += n;
         }
         Ok(buenos == trozos)
+    }
+
+    /// Pone en la página lo que ha dado un trozo. `sigue`: si continúa el último subpath del anterior.
+    fn poner_hecho(
+        &mut self,
+        h: Hecho,
+        sigue: bool,
+        (cierra, abre): (usize, usize),
+        path: &mut Vec<(Trayecto, bool)>,
+    ) -> Resultado<()> {
+        if let Cabecera::Hecha(t, relleno, trazo, e) = h.cabecera {
+            path.push((t, sigue));
+            self.pintar_unido(std::mem::take(path), relleno, trazo, *e)?;
+            path.push((h.cola, false));
+        } else {
+            path.push((h.cola, sigue));
+        }
+        path.retain(|p| !p.0.is_empty());
+        self.destino.anexar(h.lista, h.indice, self.reparto)?;
+        (self.estado, self.pila, self.grabado) = (h.fin.estado, h.fin.pila, h.fin.grabado);
+        self.avisos.extend(h.avisos);
+        self.marcas.truncate(self.marcas.len().saturating_sub(cierra));
+        self.marcas.resize(self.marcas.len() + abre, false);
+        Ok(())
+    }
+
+    /// Como [`Self::ejecutar_trozos`], pero sin esperar a tener el contenido: cada hilo descomprime una pieza, busca
+    /// dónde cortarla y la interpreta mientras aún la tiene en la caché. `buf` lleva lo que quedaba por
+    /// ejecutar, desde el corte, y al volver lo que queda. Da si se puede seguir así.
+    fn ejecutar_tuberia(
+        &mut self,
+        fuente: &mut FlateParalelo,
+        buf: &mut Vec<u8>,
+        corte: &mut Corte,
+        path: &mut Vec<(Trayecto, bool)>,
+    ) -> Resultado<bool> {
+        if !self.se_trocea() {
+            return Ok(false);
+        }
+        let comun = self.comun();
+        let a = Arranque { estado: self.estado.clone(), pila: self.pila.clone(), grabado: self.grabado };
+        let cabeza = BUSCA.max(buf.len() - corte.pos);
+        let espera = self.fusion_fina && self.destino.capa.is_none();
+        let Some((mut capa, habia, previas)) = self.destino.ceder() else { return Ok(false) };
+        let talleres = self.destino.talleres();
+        let mut obra = Obra::new(&mut capa, &talleres, espera);
+        let mut vigentes = Vigentes::default();
+        for l in previas {
+            vigentes.pasar(&l.0, &l.1);
+            obra.poner(l);
+        }
+        let paso = Mutex::new(Relevo {
+            colas: vec![Some(Arc::new((std::mem::take(buf), *corte)))],
+            arranques: vec![Some(a)],
+            hechos: vec![],
+            roto: usize::MAX,
+            puestas: 0,
+            vigentes,
+            funde: false,
+        });
+        let hay = Condvar::new();
+        let libres = Mutex::new(std::mem::take(&mut self.destino.libres));
+        let libre = |l: Lista| {
+            if let Ok(mut v) = libres.lock() {
+                v.push(l);
+            }
+        };
+        let piezas = fuente.tuberia(cabeza, &|k, datos| {
+            let _aviso = Aviso(&paso, &hay);
+            // Lo que falla en `k` lo hará el camino normal, desde el principio de la pieza.
+            let romper = |k: usize| {
+                if let Ok(mut p) = paso.lock() {
+                    p.roto = p.roto.min(k);
+                }
+                hay.notify_all();
+                false
+            };
+            let Some(fin) = cortar_final(&datos[cabeza..]) else { return romper(k) };
+            let resto = datos[cabeza + fin.pos..].to_vec();
+            if let Ok(mut p) = paso.lock() {
+                poner(&mut p.colas, k + 1, Arc::new((resto, Corte { pos: 0, ..fin })));
+            }
+            hay.notify_all();
+            let Some(cola) = esperar(&paso, &hay, k, |p| p.colas.get(k)?.clone()) else { return false };
+            let (previo, corte) = (&cola.0[cola.1.pos..], Corte { pos: 0, ..cola.1 });
+            let Some(ini) = cabeza.checked_sub(previo.len()) else { return romper(k) };
+            datos[ini..cabeza].copy_from_slice(previo);
+            let v = &datos[ini..cabeza + fin.pos];
+            let Some(r) = recorrer(v, &corte, v.len()) else { return romper(k) };
+            // Si el resumen es casi todo, no hay nada que ganar.
+            if r.niveles.iter().map(|n| n.0.len()).sum::<usize>() > v.len() / 4 {
+                return romper(k);
+            }
+            let Some(a) = esperar(&paso, &hay, k, |p| p.arranques.get_mut(k)?.take()) else { return false };
+            if a.pila.len() > TOPE_PILA {
+                return romper(k);
+            }
+            let mut guia = comun.interprete(a.clone(), Lista::default());
+            if guia.resumen(&r) {
+                let a = Arranque { estado: guia.estado, pila: guia.pila, grabado: guia.grabado };
+                if let Ok(mut p) = paso.lock() {
+                    poner(&mut p.arranques, k + 1, a);
+                }
+                hay.notify_all();
+            } else {
+                romper(k + 1);
+            }
+            let lista = libres.lock().ok().and_then(|mut l| l.pop()).unwrap_or_default();
+            let Some(h) = comun.trozo(a, &corte, v, lista) else { return romper(k) };
+            // Mejor ahora, que la tiene en la caché, que cuando la pidan varias bandas a la vez.
+            (0..h.lista.dudosos()).for_each(|i| _ = h.lista.resolver(i));
+            let mut seguir = true;
+            if let Ok(mut p) = paso.lock() {
+                poner(&mut p.hechos, k, (h, r.marcas));
+                seguir = p.entregar(&obra);
+            }
+            obra.avanzar(k, ATRASO, &libre);
+            if obra.vivo() > TOPE_LISTA {
+                obra.avanzar(k, 0, &libre);
+            }
+            seguir && obra.vivo() < 4 * TOPE_LISTA
+        });
+        let p = paso.into_inner().unwrap_or_else(|e| e.into_inner());
+        let sin_pintar = obra.intacta();
+        if sin_pintar.is_none() {
+            obra.acabar(self.reparto, &libre);
+        }
+        self.destino.libres = libres.into_inner().unwrap_or_default();
+        let capa = (habia || sin_pintar.is_none()).then_some(capa);
+        self.destino.retomar(capa, sin_pintar, &p.vigentes, p.funde);
+        let mut n = 0;
+        for h in p.hechos.into_iter().take(p.roto) {
+            let Some((h, marcas)) = h else { break };
+            let sigue = p.colas[n].as_ref().is_some_and(|c| c.1.actual.is_some());
+            self.poner_hecho(h, sigue, marcas, path)?;
+            n += 1;
+        }
+        if n < piezas {
+            fuente.volver(n);
+        }
+        if let Some(c) = p.colas.into_iter().nth(n).flatten() {
+            (*buf, *corte) = Arc::unwrap_or_clone(c);
+        }
+        Ok(n == piezas && n > 0)
     }
 
     /// Ejecuta el resumen de un trozo. `false` si no se puede seguir.

@@ -30,6 +30,18 @@ fn pocos_puntos(l: &Lista, g: &Geo) -> bool {
     g.sub1 == g.sub0 + 1 && l.fines[g.sub0 as usize] as usize - g.pt0 as usize <= PUNTOS
 }
 
+/// Va mirando listas y dice si, vengan las que vengan detrás, [`hay_costuras`] dará que no. `pinturas`: las
+/// operaciones que lleva vistas.
+pub(crate) fn descarta(pinturas: &mut usize, l: &Lista) -> bool {
+    *pinturas += l.ops.len();
+    let lisa = |o: &Op| match o {
+        Op::Guardar | Op::Restaurar | Op::Recortar(_) => true,
+        Op::Pintar(_, t) => t.extra.is_none(),
+        _ => false,
+    };
+    *pinturas > TOPE_PINTURAS || !l.ops.iter().all(lisa)
+}
+
 /// Si unas listas de colores lisos tienen bastantes lados compartidos.
 pub(crate) fn hay_costuras(listas: Listas) -> bool {
     let ops = || listas.iter().flat_map(|l| l.0.ops.iter().map(move |o| (&l.0, o)));

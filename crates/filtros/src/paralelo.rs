@@ -8,7 +8,8 @@
 //! exactamente el de decodificar en secuencia. Si no compensa (bloques enormes, o de los que no se
 //! reconocen, o salida desmesurada), se sigue en secuencia.
 
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 
 use crate::inflador::{Inflador, MARGEN, Paso, RESGUARDO, VENTANA};
 use crate::{ErrorFiltro, Flate, Origen, alargar};
@@ -21,6 +22,8 @@ pub type Repartir = Arc<dyn Fn(usize, &(dyn Fn(usize) + Sync)) + Send + Sync>;
 /// Entrada de cada trozo.
 const TROZO: usize = 1 << 19;
 const TROZO_MINIMO: usize = 1 << 17;
+/// Entrada de cada trozo en [`FlateParalelo::tuberia`]: que lo que sale quepa en la caché de un hilo.
+const PIEZA: usize = 1 << 18;
 /// Lo que se lee de más de cada vez para acabar el último bloque.
 const EXTRA: usize = 1 << 17;
 /// Sitio para la salida de un trozo con el que se empieza.
@@ -57,6 +60,8 @@ struct Trozo {
     fin: u64,
     como: Como,
     inf: Inflador,
+    /// Donde se completa en [`FlateParalelo::tuberia`].
+    sal: Vec<u8>,
 }
 
 impl Trozo {
@@ -72,6 +77,7 @@ impl Trozo {
             fin: 0,
             como: Como::Nada,
             inf: Inflador::new(),
+            sal: vec![],
         }
     }
 
@@ -244,6 +250,33 @@ fn buscar(e: &[u8], desde: usize, hasta: usize) -> Option<usize> {
     (desde..hasta).find(|&b| parece_bloque(e, b))
 }
 
+/// Lo que pasa de un trozo al siguiente en [`FlateParalelo::tuberia`].
+struct Turno {
+    /// A qué trozo le toca.
+    toca: usize,
+    bit: u64,
+    ventana: Vec<u8>,
+    /// El bit y la ventana con los que ha empezado cada pieza.
+    previos: Vec<(u64, Vec<u8>)>,
+    /// Trozos que ha habido que repetir porque no empezaban donde acababa el anterior.
+    rehechos: usize,
+    /// No sale ninguna pieza más.
+    parado: bool,
+    acabado: bool,
+}
+
+/// Si un hilo entra en pánico, que los demás no lo esperen.
+struct Aviso<'a>(&'a Mutex<Turno>, &'a Condvar);
+
+impl Drop for Aviso<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.lock().unwrap_or_else(|e| e.into_inner()).parado = true;
+            self.1.notify_all();
+        }
+    }
+}
+
 /// Un stream Flate grande que se descomprime por tandas de trozos en paralelo.
 pub struct FlateParalelo {
     leer: LeerEn,
@@ -259,6 +292,8 @@ pub struct FlateParalelo {
     acabado: bool,
     /// Tandas seguidas que no han compensado.
     malas: u32,
+    /// Dónde empieza cada pieza de la última [`Self::tuberia`].
+    previos: Vec<(u64, Vec<u8>)>,
     serie: Option<Flate<Resto>>,
 }
 
@@ -295,8 +330,125 @@ impl FlateParalelo {
             pos: 0,
             acabado: false,
             malas: 0,
+            previos: vec![],
             serie: None,
         })
+    }
+
+    /// Si se puede llamar a [`Self::tuberia`].
+    pub fn listo(&self) -> bool {
+        self.pos == self.sal.len() && self.serie.is_none() && !self.acabado
+    }
+
+    /// Descomprime piezas seguidas y las pasa a `f` según salen, cada una en el hilo que la ha descomprimido y con sus
+    /// bytes aún en la caché: su orden y un búfer con `cabeza` bytes libres delante. Los que comparten el resultado
+    /// se esperan unos a otros solo para pasarse la ventana. Cuando `f` da `false` no se empiezan más piezas. Da
+    /// cuántas ha habido: puede no ser ninguna, y entonces hay que leer de la otra manera.
+    pub fn tuberia(&mut self, cabeza: usize, f: &(dyn Fn(usize, &mut [u8]) -> bool + Sync)) -> usize {
+        self.previos.clear();
+        if !self.listo() {
+            return 0;
+        }
+        let base = self.bit / 8;
+        let quedan = self.largo.saturating_sub(base) as usize;
+        let por = (quedan / (4 * self.hilos)).clamp(TROZO_MINIMO, PIEZA);
+        let n = quedan.div_ceil(por).max(1);
+        while self.trozos.len() < self.hilos {
+            self.trozos.push(Mutex::new(Trozo::new()));
+        }
+        let turno = Mutex::new(Turno {
+            toca: 0,
+            bit: self.bit,
+            ventana: self.ventana.clone(),
+            previos: vec![],
+            rehechos: 0,
+            parado: false,
+            acabado: false,
+        });
+        let hay = Condvar::new();
+        let (siguiente, basta) = (AtomicUsize::new(0), AtomicBool::new(false));
+        let (leer, largo, bit, ventana, trozos) = (&self.leer, self.largo, self.bit, &self.ventana, &self.trozos);
+        (self.repartir)(self.hilos, &|h| {
+            let Ok(mut t) = trozos[h].lock() else { return };
+            let _aviso = Aviso(&turno, &hay);
+            let mut tabla: Vec<u8> = (0..=255).collect();
+            tabla.resize(256 + VENTANA, 0);
+            // Quien toma una pieza la acaba: las siguientes la esperan.
+            while !basta.load(Ordering::Relaxed) {
+                let k = siguiente.fetch_add(1, Ordering::Relaxed);
+                if k >= n {
+                    break;
+                }
+                let ini = base + (k * por) as u64;
+                let fin = (ini + por as u64).min(largo);
+                if k == 0 {
+                    t.decodificar(leer, bit, fin, largo, Some(ventana));
+                } else {
+                    t.decodificar(leer, ini * 8, fin, largo, None);
+                }
+                let Ok(mut c) = turno.lock() else { return };
+                while c.toca != k && !c.parado {
+                    let Ok(d) = hay.wait(c) else { return };
+                    c = d;
+                }
+                if c.parado {
+                    break;
+                }
+                c.toca += 1;
+                if k > 0 && (t.como == Como::Nada || t.ini != c.bit) {
+                    if c.bit >= fin * 8 {
+                        // Un bloque más largo que un trozo se salta los que caen dentro.
+                        hay.notify_all();
+                        continue;
+                    }
+                    c.rehechos += 1;
+                    if c.rehechos > 4 && c.rehechos * 4 > k {
+                        // No se reconocen los bloques: no compensa.
+                        c.parado = true;
+                        hay.notify_all();
+                        break;
+                    }
+                    t.decodificar(leer, c.bit, fin, largo, Some(&c.ventana));
+                }
+                if matches!(t.como, Como::Nada | Como::Desmesurado) {
+                    c.parado = true;
+                    hay.notify_all();
+                    break;
+                }
+                let orden = c.previos.len();
+                let v = std::mem::take(&mut c.ventana);
+                tabla[256..256 + VENTANA - v.len()].fill(0);
+                tabla[256 + VENTANA - v.len()..].copy_from_slice(&v);
+                t.ventana(&tabla, &mut c.ventana);
+                let antes = c.bit;
+                c.previos.push((antes, v));
+                c.bit = t.fin;
+                if t.como == Como::Fin {
+                    (c.acabado, c.parado) = (true, true);
+                }
+                drop(c);
+                hay.notify_all();
+                let largo = cabeza + t.salida();
+                let mut sal = std::mem::take(&mut t.sal);
+                alargar(&mut sal, 0, largo);
+                t.completar(&tabla, &mut sal[cabeza..largo]);
+                if !f(orden, &mut sal[..largo]) {
+                    basta.store(true, Ordering::Relaxed);
+                }
+                t.sal = sal;
+            }
+        });
+        let c = turno.into_inner().unwrap_or_else(|e| e.into_inner());
+        (self.bit, self.ventana, self.previos, self.acabado) = (c.bit, c.ventana, c.previos, c.acabado);
+        self.previos.len()
+    }
+
+    /// Vuelve al principio de una pieza de la última [`Self::tuberia`].
+    pub fn volver(&mut self, pieza: usize) {
+        if let Some((bit, ventana)) = self.previos.get_mut(pieza) {
+            (self.bit, self.ventana, self.acabado) = (*bit, std::mem::take(ventana), false);
+            self.previos.clear();
+        }
     }
 
     /// Descomprime otra tanda en `sal` a partir de `desde`, y da cuántos bytes ha puesto.
@@ -400,6 +552,10 @@ impl Origen for FlateParalelo {
         self.serie.is_none() && !self.acabado
     }
 
+    fn en_paralelo(&mut self) -> Option<&mut FlateParalelo> {
+        self.listo().then_some(self)
+    }
+
     /// Una tanda entera, directamente en `buf`.
     fn anexar(&mut self, buf: &mut Vec<u8>, n: usize, quiere: usize) -> Result<usize, ErrorFiltro> {
         while self.pos == self.sal.len() && self.serie.is_none() && !self.acabado {
@@ -433,7 +589,7 @@ mod tests {
     use super::*;
     use crate::leer_todo;
 
-    fn paralelo(d: Vec<u8>) -> Vec<u8> {
+    fn abrir(d: Vec<u8>) -> FlateParalelo {
         let largo = d.len() as u64;
         let leer: LeerEn = Arc::new(move |p, b| {
             let r = &d[(p as usize).min(d.len())..];
@@ -446,7 +602,36 @@ mod tests {
                 (0..n).for_each(|i| _ = s.spawn(move || f(i)));
             });
         });
-        leer_todo(&mut FlateParalelo::new(leer, largo, repartir, 4).expect("zlib"), usize::MAX).expect("paralelo")
+        FlateParalelo::new(leer, largo, repartir, 4).expect("zlib")
+    }
+
+    fn paralelo(d: Vec<u8>) -> Vec<u8> {
+        leer_todo(&mut abrir(d), usize::MAX).expect("paralelo")
+    }
+
+    /// Lo que da la tubería, dejándolo y volviendo atrás en la pieza `para` de cada vuelta, y al final en secuencia.
+    /// También cuántas piezas han valido.
+    fn por_tuberia(d: Vec<u8>, para: usize, vueltas: usize) -> (Vec<u8>, usize) {
+        const CABEZA: usize = 100;
+        let mut f = abrir(d);
+        let (mut sal, mut valen) = (vec![], 0);
+        for _ in 0..vueltas {
+            let hechas = Mutex::new(std::collections::BTreeMap::new());
+            let n = f.tuberia(CABEZA, &|k, v| {
+                v[..CABEZA].fill(b'#');
+                hechas.lock().expect("hechas").insert(k, v[CABEZA..].to_vec());
+                k < para
+            });
+            let hechas = hechas.into_inner().expect("hechas");
+            assert!(hechas.keys().copied().eq(0..n));
+            hechas.into_values().take(para).for_each(|v| sal.extend(v));
+            valen += n.min(para);
+            if n > para {
+                f.volver(para);
+            }
+        }
+        sal.extend(leer_todo(&mut f, usize::MAX).expect("resto"));
+        (sal, valen)
     }
 
     fn texto(n: usize) -> Vec<u8> {
@@ -472,6 +657,21 @@ mod tests {
     }
 
     #[test]
+    fn tuberia_igual_que_en_secuencia() {
+        let t = texto(12 << 20);
+        let c = miniz_oxide::deflate::compress_to_vec_zlib(&t, 6);
+        for (para, vueltas) in [(usize::MAX, 1), (0, 1), (3, 1), (2, 4)] {
+            let (sal, valen) = por_tuberia(c.clone(), para, vueltas);
+            assert!(sal == t, "para en {para}");
+            assert!(valen >= para.min(8).min(vueltas * para.min(8)), "para en {para}: {valen}");
+        }
+        // Cortado, hasta donde llegue la secuencia.
+        let c = c[..c.len() * 2 / 3].to_vec();
+        let s = leer_todo(&mut Flate::new(crate::EnMemoria::new(&c)), usize::MAX).expect("serie");
+        assert!(por_tuberia(c, usize::MAX, 1).0 == s);
+    }
+
+    #[test]
     fn sin_bloques_que_reconocer() {
         // Bloques fijos (nivel 1 de miniz), crudos (nivel 0) y una bomba: se sigue en secuencia.
         let mut azar = texto(3 << 20);
@@ -482,7 +682,8 @@ mod tests {
         });
         for (t, nivel) in [(azar, 0), (vec![7; 300 << 20], 6), (texto(4 << 20), 1)] {
             let c = miniz_oxide::deflate::compress_to_vec_zlib(&t, nivel);
-            assert!(paralelo(c) == t, "nivel {nivel}");
+            assert!(paralelo(c.clone()) == t, "nivel {nivel}");
+            assert!(por_tuberia(c, usize::MAX, 1).0 == t, "nivel {nivel}, tubería");
         }
     }
 }

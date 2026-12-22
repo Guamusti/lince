@@ -4,7 +4,7 @@ use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
-use filtros::{ErrorFiltro, Origen, Propio, leer_todo};
+use filtros::{ErrorFiltro, FlateParalelo, Origen, Propio, leer_todo};
 use raster::{
     Caja, Extra, Matriz, Mezcla, Op, Pluma, Punto, Regla, Remate, Reparto, Taller, Tinta, Trayecto, Union, trazar,
 };
@@ -86,6 +86,10 @@ impl Origen for Contenidos<'_> {
         let mut k = 0;
         while k < quiere {
             if let Some(o) = self.actual.as_mut() {
+                // Uno grande que empieza ahora se puede leer mejor de otra manera.
+                if k > 0 && o.en_paralelo().is_some() {
+                    break;
+                }
                 match o.anexar(buf, n + k, quiere - k) {
                     Ok(l) if l > 0 => {
                         k += l;
@@ -108,6 +112,13 @@ impl Origen for Contenidos<'_> {
             }
         }
         Ok(k)
+    }
+
+    fn en_paralelo(&mut self) -> Option<&mut FlateParalelo> {
+        if self.siguiente == 0 {
+            self.abrir_siguiente();
+        }
+        self.actual.as_mut()?.en_paralelo()
     }
 }
 

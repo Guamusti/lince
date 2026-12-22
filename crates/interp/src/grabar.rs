@@ -6,13 +6,62 @@ use raster::{Capa, Geo, Indice, Lista, Op, Punto, Regla, Reparto, Talleres, Tray
 use sintaxis::{Error, Resultado};
 
 /// Bytes de lista a partir de los que se pinta lo grabado.
-const TOPE_LISTA: usize = 96 << 20;
+pub const TOPE_LISTA: usize = 96 << 20;
+
+/// Una lista terminada y qué toca cada banda.
+pub type Cerrada = Arc<(Lista, Indice)>;
+
+/// Los recortes puestos al final de unas listas que ya no se guardan; `None` es un `Guardar`.
+#[derive(Default)]
+pub struct Vigentes(Vec<Option<(Trayecto, Regla)>>);
+
+impl Vigentes {
+    /// Pasa una lista más.
+    pub fn pasar(&mut self, l: &Lista, i: &Indice) {
+        let mut suyos: Vec<Option<Geo>> = Vec::new();
+        for op in i.estado().iter().map(|&i| &l.ops[i as usize]) {
+            match op {
+                Op::Guardar => suyos.push(None),
+                Op::Recortar(g) => suyos.push(Some(*g)),
+                Op::Restaurar => {
+                    let aqui = loop {
+                        match suyos.pop() {
+                            Some(None) => break true,
+                            Some(_) => {}
+                            None => break false,
+                        }
+                    };
+                    if !aqui {
+                        while let Some(Some(_)) = self.0.pop() {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.0.extend(suyos.into_iter().map(|g| {
+            g.map(|g| {
+                let mut t = Trayecto::new();
+                l.subs(&g).for_each(|s| t.poligono(s.iter().copied()));
+                (t, g.regla)
+            })
+        }));
+    }
+
+    fn grabar(&self, l: &mut Lista) {
+        for v in &self.0 {
+            match v {
+                None => l.ops.push(Op::Guardar),
+                Some((t, regla)) => _ = grabar_recorte(l, t, *regla),
+            }
+        }
+    }
+}
 
 /// Dónde se pinta: la página, un grupo o una celda.
 pub struct Destino {
     pub lista: Lista,
     /// Listas ya cerradas, que van antes. Fuera de una página entera, solo mientras se pinta.
-    previas: Vec<Arc<(Lista, Indice)>>,
+    previas: Vec<Cerrada>,
     peso_previas: usize,
     /// Listas vacías, para reaprovechar su memoria.
     pub libres: Vec<Lista>,
@@ -72,23 +121,52 @@ impl Destino {
         }
     }
 
-    fn poner(&mut self, l: Arc<(Lista, Indice)>) {
+    fn poner(&mut self, l: Cerrada) {
         self.peso_previas += l.0.peso() + l.1.peso();
         self.lista.funde |= l.0.funde;
         self.previas.push(l);
     }
 
+    /// Entrega lo grabado y lo pintado, para que siga una [`raster::Obra`], y si había algo pintado. `None` si no hay
+    /// memoria para la capa.
+    pub fn ceder(&mut self) -> Option<(Capa, bool, Vec<Cerrada>)> {
+        let (x, y, w, h) = self.marco;
+        let habia = self.capa.is_some();
+        let capa = self.capa.take().or_else(|| Capa::new(x, y, w, h))?;
+        self.cerrar();
+        self.peso_previas = 0;
+        Some((capa, habia, std::mem::take(&mut self.previas)))
+    }
+
+    /// Sigue desde donde la haya dejado la obra: con las listas que no ha llegado a pintar, o con lo pintado y los
+    /// recortes vigentes. `capa` es `None` si sigue sin nada pintado. `funde`: si hay modos de fusión en lo que ha
+    /// pintado.
+    pub fn retomar(&mut self, capa: Option<Capa>, listas: Option<Vec<Cerrada>>, vigentes: &Vigentes, funde: bool) {
+        self.lista.funde |= funde;
+        self.capa = capa;
+        match listas {
+            Some(l) => l.into_iter().for_each(|l| self.poner(l)),
+            None => vigentes.grabar(&mut self.lista),
+        }
+    }
+
+    pub fn talleres(&self) -> Arc<Talleres> {
+        self.talleres.clone()
+    }
+
     /// Añade una lista hecha aparte, ya mirada, y pinta si se junta demasiado.
     pub fn anexar(&mut self, l: Lista, i: Indice, reparto: Reparto) -> Resultado<()> {
         if l.is_empty() {
-            self.libres.push(l);
+            if l.reservado() > 0 {
+                self.libres.push(l);
+            }
             return Ok(());
         }
         self.compartir(Arc::new((l, i)), reparto)
     }
 
     /// Añade una lista que puede estar en más sitios.
-    pub fn compartir(&mut self, l: Arc<(Lista, Indice)>, reparto: Reparto) -> Resultado<()> {
+    pub fn compartir(&mut self, l: Cerrada, reparto: Reparto) -> Resultado<()> {
         self.cerrar();
         self.poner(l);
         if self.peso_previas < self.tope { Ok(()) } else { self.volcar(reparto) }

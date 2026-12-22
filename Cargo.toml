@@ -34,6 +34,10 @@ unsafe_code = "deny"
 [workspace.lints.clippy]
 unwrap_used = "warn"
 
+# Las pruebas dibujan mucho: sin optimizar nada tardan minutos.
+[profile.dev]
+opt-level = 1
+
 [profile.release]
 lto = "fat"
 codegen-units = 1

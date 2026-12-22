@@ -79,11 +79,19 @@ pub trait Origen {
     fn reparte(&self) -> bool {
         false
     }
+
+    /// El inflador en paralelo, si lo que sigue sale directamente de uno.
+    fn en_paralelo(&mut self) -> Option<&mut FlateParalelo> {
+        None
+    }
 }
 
 impl<O: Origen + ?Sized> Origen for Box<O> {
     fn reparte(&self) -> bool {
         (**self).reparte()
+    }
+    fn en_paralelo(&mut self) -> Option<&mut FlateParalelo> {
+        (**self).en_paralelo()
     }
     fn leer(&mut self, buf: &mut [u8]) -> Result<usize, ErrorFiltro> {
         (**self).leer(buf)
@@ -96,6 +104,9 @@ impl<O: Origen + ?Sized> Origen for Box<O> {
 impl<O: Origen + ?Sized> Origen for &mut O {
     fn reparte(&self) -> bool {
         (**self).reparte()
+    }
+    fn en_paralelo(&mut self) -> Option<&mut FlateParalelo> {
+        (**self).en_paralelo()
     }
     fn leer(&mut self, buf: &mut [u8]) -> Result<usize, ErrorFiltro> {
         (**self).leer(buf)

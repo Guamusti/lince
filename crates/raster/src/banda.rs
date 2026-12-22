@@ -1,9 +1,10 @@
 //! Pinta una lista de dibujo en una banda de filas, y reparte las bandas entre los hilos.
 
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::cobertura::{Escaner, Trecho};
-use crate::costuras::hay_costuras;
+use crate::costuras::{descarta, hay_costuras};
 use crate::lista::{Mota, Capa, Celda, EnTabla, Extra, Forma, Geo, Grupo, Lista, Op, RellenoPatron, Tinta};
 use crate::mezcla::{Mezcla, Px, componer, normal};
 use crate::recorte::{Corte, Libres, Nivel, Tmp};
@@ -1603,6 +1604,149 @@ pub fn pintar_listas(capa: &mut Capa, listas: Listas, talleres: &Talleres, repar
             b.terminar(t);
         });
     });
+}
+
+type Cerrada = Arc<(Lista, Indice)>;
+
+/// Una banda que se va pintando, y cuántas listas lleva.
+struct Viva<'a> {
+    banda: Banda<'a>,
+    listas: usize,
+}
+
+/// Lo que llega a una [`Obra`]. Todo por orden de llegada.
+#[derive(Default)]
+struct Cola {
+    /// Las listas, mientras le falten a alguna banda.
+    listas: Vec<Option<Cerrada>>,
+    /// Cuántas bandas no la han pintado.
+    faltan: Vec<usize>,
+    /// Lo que pesan todas hasta cada una.
+    hasta: Vec<usize>,
+    /// Las operaciones de las que llegaron antes de abrir.
+    pinturas: usize,
+}
+
+/// Pinta sobre una capa listas que van llegando, sin esperar a que estén todas: cada banda va por donde va. Así el
+/// trabajo de pintar rellena los huecos de quien las hace, y su memoria se vuelve a usar mientras aún está en la caché.
+pub struct Obra<'a> {
+    bandas: Vec<Mutex<Viva<'a>>>,
+    /// Lo que pesan las listas que lleva pintadas cada banda, y las que han llegado.
+    pintado: Vec<AtomicUsize>,
+    llegado: AtomicUsize,
+    /// Lo que pesan las que aún le faltan a alguna.
+    vivo: AtomicUsize,
+    cola: Mutex<Cola>,
+    /// Si ya se puede pintar.
+    abierta: AtomicBool,
+    talleres: &'a Talleres,
+}
+
+impl<'a> Obra<'a> {
+    /// `espera`: no pintar hasta estar seguros de que [`pintar_en_bytes`] no vería costuras en estas listas.
+    pub fn new(capa: &'a mut Capa, talleres: &'a Talleres, espera: bool) -> Self {
+        let (ancho, x0, y0) = (capa.ancho.max(1), capa.x0, capa.y0);
+        let banda = |(i, px): (usize, &'a mut [Px])| {
+            let banda = Banda::new(x0, y0 + i * FILAS, ancho, px.len() / ancho, px);
+            Mutex::new(Viva { banda, listas: 0 })
+        };
+        let bandas: Vec<_> = capa.px.chunks_mut(FILAS * ancho).enumerate().map(banda).collect();
+        Obra {
+            pintado: bandas.iter().map(|_| AtomicUsize::new(0)).collect(),
+            bandas,
+            llegado: AtomicUsize::new(0),
+            vivo: AtomicUsize::new(0),
+            cola: Mutex::default(),
+            abierta: AtomicBool::new(!espera),
+            talleres,
+        }
+    }
+
+    /// Añade una lista encima de las que ya hay. Quien la llame desde varios hilos pone el orden.
+    pub fn poner(&self, l: Cerrada) {
+        let peso = l.0.peso() + l.1.peso();
+        let Ok(mut c) = self.cola.lock() else { return };
+        if !self.abierta.load(Ordering::Relaxed) && descarta(&mut c.pinturas, &l.0) {
+            self.abierta.store(true, Ordering::Relaxed);
+        }
+        let total = c.hasta.last().copied().unwrap_or(0) + peso;
+        c.listas.push(Some(l));
+        c.faltan.push(self.bandas.len());
+        c.hasta.push(total);
+        self.vivo.fetch_add(peso, Ordering::Relaxed);
+        self.llegado.store(total, Ordering::Release);
+    }
+
+    /// Lo que pesan las listas que aún hay que guardar.
+    pub fn vivo(&self) -> usize {
+        self.vivo.load(Ordering::Relaxed)
+    }
+
+    /// Pinta las bandas a las que les falta más de `peso`, menos las que ya tenga otro hilo, y pasa a `libre` las
+    /// listas que no hacen falta más. `por`: por qué banda se empieza a mirar.
+    pub fn avanzar(&self, por: usize, peso: usize, libre: &dyn Fn(Lista)) {
+        if !self.abierta.load(Ordering::Relaxed) {
+            return;
+        }
+        let n = self.bandas.len();
+        for i in (0..n).map(|k| (por + k) % n) {
+            if self.llegado.load(Ordering::Acquire) > self.pintado[i].load(Ordering::Relaxed) + peso
+                && let Ok(mut v) = self.bandas[i].try_lock()
+            {
+                self.pintar(i, &mut v, libre);
+            }
+        }
+    }
+
+    /// Pinta en una banda todo lo que haya llegado.
+    fn pintar(&self, i: usize, v: &mut Viva<'a>, libre: &dyn Fn(Lista)) {
+        let ini = v.listas;
+        let (listas, total) = {
+            let Ok(c) = self.cola.lock() else { return };
+            // Ninguna de estas se ha soltado: a esta banda le faltan.
+            (c.listas[ini..].iter().flatten().cloned().collect::<Vec<_>>(), c.hasta.last().copied().unwrap_or(0))
+        };
+        if listas.iter().any(|l| !l.1.de(i).is_empty() || !l.1.estado.is_empty()) {
+            self.talleres.con(|t| v.banda.ejecutar_banda(t, &listas, i, None));
+        }
+        v.listas = ini + listas.len();
+        self.pintado[i].store(total, Ordering::Relaxed);
+        let mut sueltas = listas;
+        if let Ok(mut c) = self.cola.lock() {
+            let c = &mut *c;
+            for k in ini..v.listas {
+                c.faltan[k] -= 1;
+                if c.faltan[k] == 0 {
+                    let peso = c.hasta[k] - k.checked_sub(1).map_or(0, |k| c.hasta[k]);
+                    self.vivo.fetch_sub(peso, Ordering::Relaxed);
+                    sueltas.extend(c.listas[k].take());
+                }
+            }
+        }
+        // La última copia que se suelte es la que se aprovecha.
+        for mut l in sueltas.into_iter().filter_map(Arc::into_inner).map(|l| l.0) {
+            l.vaciar();
+            libre(l);
+        }
+    }
+
+    /// Si no se ha pintado nada aún, devuelve las listas; si no, `None`.
+    pub fn intacta(&mut self) -> Option<Vec<Cerrada>> {
+        if self.pintado.iter().any(|p| p.load(Ordering::Relaxed) > 0) {
+            return None;
+        }
+        Some(std::mem::take(&mut self.cola.get_mut().ok()?.listas).into_iter().flatten().collect())
+    }
+
+    /// Pinta lo que quede. Los recortes vigentes se cierran.
+    pub fn acabar(self, reparto: Reparto, libre: &(dyn Fn(Lista) + Sync)) {
+        reparto(self.bandas.len(), &|i| {
+            if let Ok(mut v) = self.bandas[i].lock() {
+                self.pintar(i, &mut v, libre);
+                self.talleres.con(|t| v.banda.terminar(t));
+            }
+        });
+    }
 }
 
 /// Pinta las listas, encima de `capa` si ya hay algo, y da bytes sobre blanco: RGB con `N` = 3 y RGBA opaco
