@@ -93,5 +93,24 @@
    "p95": 70.4,
    "suma": 70198.7
   }
+ },
+ {
+  "iteracion": "F14 · tubería, obra única y máscaras directas",
+  "commit": "bf49621",
+  "fecha": "2026-12-23T00:08",
+  "pdfs": 1133,
+  "comparados": 1046,
+  "respaldo": 40,
+  "gana_lince": 686,
+  "lince": {
+   "mediana": 5.1,
+   "p95": 75.6,
+   "suma": 31761.7
+  },
+  "pdfjs": {
+   "mediana": 6.7,
+   "p95": 68.9,
+   "suma": 71376.3
+  }
  }
 ]

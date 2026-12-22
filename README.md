@@ -59,7 +59,9 @@ RUSTFLAGS="-C target-feature=+simd128" cargo build --profile web -p lince-wasm -
   - Guiones de menos de 0,05 píxeles: se integran como la fracción pintada del trazo.
   - Un formulario con mucho dibujo que se repite en otra página se guarda ya traducido, y solo vale si el sitio, el
     estado, las capas y los recursos son los mismos.
-  - Un contenido enorme se interpreta en trozos a la vez; si uno depende de algo que no sabe, se sigue en secuencia.
+  - Un contenido enorme se descomprime, se interpreta en trozos y se pinta a la vez; si un trozo depende de algo que no
+    sabe, se sigue en secuencia desde ahí, sobre lo ya pintado.
+  - Una máscara suave sencilla se pinta directamente como factores, por bandas, sin guardar su grupo entero.
   - Recortes convexos: si las cuerdas de sus bordes demuestran que no quitan nada de una banda, no se tocan sus puntos.
     Un relleno opaco que lo tapa todo se apunta como color, y solo se escribe si hace falta.
   - Mallas: del último triángulo al primero, saltando los grupos cuyas losas ya están llenas.
@@ -81,16 +83,16 @@ de esos idiomas sin fuente incrustada, campos de formulario con valor pero sin a
 `bench/evolucion.html` guarda la historia entera, con las 16 sesiones de la arena. En el corpus de la arena:
 conformidad 56/56, hostiles 29/29 y fuzzing 150/150.
 
-Las 16 sesiones suman 5,4 s en un i5-14600KF con 20 hilos (7,2 s antes de F13).
+Las 16 sesiones suman 4,5 s en un i5-14600KF con 20 hilos (5,4 s en F13 y 7,2 s antes).
 
-Dentro de Paper Reader (Chrome, 1200 px, primera página de 1133 PDFs), el 22-12-2026: mediana de 5,5 ms frente a
-6,8 de pdf.js 4.10.38; percentil 95, 78 frente a 70. Lince gana en 665 de los 1047 que dibujan los dos.
+Dentro de Paper Reader (Chrome, 1200 px, primera página de 1133 PDFs), el 23-12-2026: mediana de 5,1 ms frente a
+6,7 de pdf.js 4.10.38; percentil 95, 76 frente a 69. Lince gana en 686 de los 1046 que dibujan los dos.
 
 ```sh
 python bench/arena.py                                                   # notas como las de la web, con las referencias
-python bench/medir.py lince --iteracion "F13 · nombre"                  # las 16 sesiones de la arena
+python bench/medir.py lince --iteracion "F14 · nombre"                  # las 16 sesiones de la arena
 node bench/navegador.mjs SALIDA.json --carpeta DIR                      # en el lector
-python bench/resumen_navegador.py SALIDA.json --iteracion "F13 · nombre" --commit SHA
+python bench/resumen_navegador.py SALIDA.json --iteracion "F14 · nombre" --commit SHA
 python bench/grafica.py                                                 # rehace evolucion.html
 ```
 
