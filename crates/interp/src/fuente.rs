@@ -1,10 +1,10 @@
 //! Diccionarios de fuente: qué glifo y qué avance tiene cada código (ISO 32000-1, 9.6 y 9.7).
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
-use fuentes::{CMap, Codificacion, Contorno, Estilo, Programa, estandar, unicode_de, unicode_de_glifo};
-use raster::Matriz;
+use fuentes::{CMap, Codificacion, Contorno, Estilo, Programa, Seg, estandar, unicode_de, unicode_de_glifo};
+use raster::{Matriz, Punto, Regla, Trayecto, cobertura_de};
 use sintaxis::{Dic, Documento, Objeto, Ref};
 
 use crate::color::{entero, numeros};
@@ -20,7 +20,53 @@ pub struct Glifo {
     pub c: Contorno,
     /// x0, y0, x1, y1 de los puntos de control.
     pub caja: [f64; 4],
+    area: OnceLock<f64>,
 }
+
+impl Glifo {
+    /// Área de lo que pinta (regla no nula), en unidades de texto al cuadrado.
+    pub fn area(&self) -> f64 {
+        *self.area.get_or_init(|| {
+            // La cobertura es exacta: la suma en cualquier rejilla es el área. La rejilla solo fija
+            // la tolerancia de las curvas.
+            const N: usize = 128;
+            let [x0, y0, x1, y1] = self.caja;
+            let (w, h) = (x1 - x0, y1 - y0);
+            if !(w > 0.0 && h > 0.0) {
+                return 0.0;
+            }
+            let (sx, sy) = (N as f64 / w, N as f64 / h);
+            let mut t = Trayecto::new();
+            contornear(&mut t, self, &Matriz::new(sx, 0.0, 0.0, sy, -x0 * sx, -y0 * sy));
+            t.terminar();
+            let v = cobertura_de(&t, N, N, Regla::NoNulo);
+            v.iter().map(|&c| c as f64).sum::<f64>() / (sx * sy)
+        })
+    }
+}
+
+/// Añade a un path un glifo colocado con `m`.
+pub fn contornear(t: &mut Trayecto, g: &Glifo, m: &Matriz) {
+    let p = |x: f64, y: f64| m.aplicar(Punto::new(x, y));
+    let mut abierto = false;
+    for s in &g.c.segs {
+        match *s {
+            Seg::Mover([x, y]) => {
+                if abierto {
+                    t.cerrar();
+                }
+                t.mover(p(x, y));
+                abierto = true;
+            }
+            Seg::Linea([x, y]) => t.linea(p(x, y)),
+            Seg::Curva([a, b, c, d, x, y]) => t.curva(p(a, b), p(c, d), p(x, y)),
+        }
+    }
+    if abierto {
+        t.cerrar();
+    }
+}
+
 
 /// Un código de una cadena, con lo que hace falta para ponerlo en la página.
 pub struct Letra {
@@ -232,7 +278,7 @@ impl Fuente {
         let g = m.entry(g).or_insert_with(|| {
             let c = p.contorno(g);
             let caja = c.caja().unwrap_or([0.0; 4]);
-            Arc::new(Glifo { c, caja })
+            Arc::new(Glifo { c, caja, area: OnceLock::new() })
         });
         Some(g.clone())
     }

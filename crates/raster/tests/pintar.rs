@@ -122,7 +122,7 @@ fn pluma(grosor: f64, remate: Remate, union: Union) -> Pluma {
 
 fn area_trazo(t: &Trayecto, m: &Matriz, p: &Pluma, lado: usize) -> f64 {
     let mut s = Trayecto::new();
-    let k = trazar(t, 0..t.subs.len(), m, p, &Caja::new(0.0, 0.0, lado as f64, lado as f64), &mut s);
+    let k = trazar(t, 0..t.subs.len(), m, p, &Caja::new(0.0, 0.0, lado as f64, lado as f64), &mut Default::default(), &mut s);
     cobertura_de(&s, lado, lado, Regla::NoNulo).iter().map(|&c| c as f64).sum::<f64>() * k
 }
 
@@ -192,7 +192,7 @@ fn guiones_en_rectangulo_cerrado_doblan_la_esquina() {
     p.guiones = vec![4.0, 6.0];
     p.fase = 2.0; // medio guion a cada lado de cada esquina
     let mut s = Trayecto::new();
-    trazar(&t, 0..1, &Matriz::IDENTIDAD, &p, &Caja::TODO, &mut s);
+    trazar(&t, 0..1, &Matriz::IDENTIDAD, &p, &Caja::TODO, &mut Default::default(), &mut s);
     let c = cobertura_de(&s, 40, 40, Regla::NoNulo);
     for (x, y) in [(9, 9), (30, 9), (30, 30), (9, 30)] {
         assert!((c[y * 40 + x] - 1.0).abs() < 1e-4, "esquina {x},{y}: {}", c[y * 40 + x]);
@@ -283,6 +283,33 @@ fn discos_igual_que_poligonos() {
         let q = cobertura_de(&circulo(x, y, ra), 8, 8, Regla::NoNulo);
         for (p, k) in c.px.iter().zip(&q) {
             assert!((p[3] - k).abs() < 1e-3, "{x} {y} {ra}: {} {k}", p[3]);
+        }
+    }
+}
+
+/// Formas de lados rectos dentro de una fila: los lados horizontales cruzan huecos en x donde no hay
+/// ningún otro lado.
+#[test]
+fn escalones_dentro_de_una_fila() {
+    let mut a = Azar(7);
+    for caso in 0..50 {
+        let mut t = Trayecto::new();
+        for _ in 0..1 + caso % 3 {
+            // Un peine: baja y sube a alturas al azar.
+            let (mut x, base) = (a.f(0.0, 2.0), a.f(0.0, 3.0));
+            let mut p = vec![(x, base)];
+            for _ in 0..4 {
+                let y = a.f(0.0, 3.0);
+                p.push((x, y));
+                x += a.f(0.05, 1.5);
+                p.push((x, y));
+            }
+            p.push((x, base));
+            t.poligono(p.iter().map(|&(x, y)| Punto::new(x, y)));
+        }
+        for regla in [Regla::NoNulo, Regla::ParImpar] {
+            let bruto = a_lo_bruto(&t, 9, 3, regla, 64);
+            iguales(&cobertura_de(&t, 9, 3, regla), &bruto, 0.05, &format!("peine {caso}"));
         }
     }
 }

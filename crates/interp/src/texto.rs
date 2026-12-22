@@ -2,12 +2,11 @@
 
 use std::sync::Arc;
 
-use fuentes::Seg;
-use raster::{Caja, Matriz, Punto, Regla, Trayecto};
+use raster::{Caja, Matriz, Regla, Trayecto};
 use sintaxis::{Objeto, Resultado};
 
 use crate::contenido::Interprete;
-use crate::fuente::{CacheFuentes, Dibujo, Fuente, Glifo};
+use crate::fuente::{CacheFuentes, Dibujo, Fuente, contornear};
 
 #[derive(Clone)]
 pub struct EstadoTexto {
@@ -53,27 +52,65 @@ struct Objetivo {
 pub struct Fuentes {
     cache: CacheFuentes,
     t: Objetivo,
+    escrito: Escrito,
 }
 
-/// Añade a un path un glifo colocado con `m`.
-fn contornear(t: &mut Trayecto, g: &Glifo, m: &Matriz) {
-    let p = |x: f64, y: f64| m.aplicar(Punto::new(x, y));
-    let mut abierto = false;
-    for s in &g.c.segs {
-        match *s {
-            Seg::Mover([x, y]) => {
-                if abierto {
-                    t.cerrar();
-                }
-                t.mover(p(x, y));
-                abierto = true;
-            }
-            Seg::Linea([x, y]) => t.linea(p(x, y)),
-            Seg::Curva([a, b, c, d, x, y]) => t.curva(p(a, b), p(c, d), p(x, y)),
-        }
+/// Lo que lleva pintado un operador de texto.
+#[derive(Default)]
+struct Escrito {
+    t: Trayecto,
+    /// Los glifos que caben en un píxel van aquí: su caja y su área. De ellos solo cuenta el área.
+    motas: Vec<(Caja, f64)>,
+    /// Si se pueden apartar motas, y la caja de todo lo escrito mientras se pueda.
+    motear: bool,
+    caja: Option<Caja>,
+    /// Dos letras se montan: sus áreas no se suman, y hay que repetir el operador sin motas.
+    montadas: bool,
+}
+
+/// Si una caja cae en un solo píxel.
+fn en_un_pixel(c: &Caja) -> bool {
+    c.x1 <= c.x0.floor() + 1.0 && c.y1 <= c.y0.floor() + 1.0
+}
+
+/// Un rectángulo con esa área dentro de la caja.
+fn con_area(c: &Caja, area: f64) -> Caja {
+    let k = (area / (c.ancho() * c.alto())).clamp(0.0, 1.0).sqrt();
+    let (x, y) = ((c.x0 + c.x1) * 0.5, (c.y0 + c.y1) * 0.5);
+    let (w, h) = (c.ancho() * k * 0.5, c.alto() * k * 0.5);
+    Caja::new(x - w, y - h, x + w, y + h)
+}
+
+impl Escrito {
+    /// Deja todo como nuevo, sin soltar la memoria.
+    fn limpiar(&mut self, motear: bool) {
+        self.t.vaciar();
+        self.motas.clear();
+        (self.motear, self.caja, self.montadas) = (motear, None, false);
     }
-    if abierto {
-        t.cerrar();
+
+    /// Apunta la caja de otro glifo. `false` si se monta con lo anterior.
+    fn suelta(&mut self, c: &Caja) -> bool {
+        let Some(a) = &mut self.caja else {
+            self.caja = Some(*c);
+            return true;
+        };
+        let libre = c.x0 >= a.x1 || c.x1 <= a.x0 || c.y0 >= a.y1 || c.y1 <= a.y0;
+        *a = a.unir(c);
+        libre
+    }
+
+    /// Pasa las motas al path: rectángulos de la misma área en el mismo píxel, que cubren lo mismo.
+    fn posar(&mut self) {
+        let Some((c, area)) = self.motas.iter().copied().reduce(|a, b| (a.0.unir(&b.0), a.1 + b.1)) else { return };
+        if en_un_pixel(&c) {
+            self.t.rectangulo(&con_area(&c, area));
+        } else {
+            for (c, area) in &self.motas {
+                self.t.rectangulo(&con_area(c, *area));
+            }
+        }
+        self.motas.clear();
     }
 }
 
@@ -149,36 +186,34 @@ impl Interprete<'_> {
         let Some(o) = self.ops.objs.pop() else { return Ok(()) };
         let Some(f) = self.estado.texto.fuente.clone() else { return Ok(()) };
         // Todo lo de un operador es un solo path: las letras que se montan no se pintan dos veces.
-        let mut t = Trayecto::new();
-        match &o {
-            Objeto::Cadena(s) => self.cadena(&f, s, ver, &mut t)?,
-            Objeto::Array(a) => {
-                for x in a {
-                    match x {
-                        Objeto::Cadena(s) => self.cadena(&f, s, ver, &mut t)?,
-                        x => {
-                            if let Some(v) = x.como_numero().filter(|v| v.is_finite()) {
-                                let e = &self.estado.texto;
-                                let d = -v / 1000.0 * e.tam;
-                                let (dx, dy) = if f.vertical() { (0.0, d) } else { (d * e.ancho, 0.0) };
-                                self.fuentes.t.avanzar(dx, dy);
-                            }
-                        }
-                    }
-                }
-            }
-            _ => {}
+        // Una celda se repetirá a otra escala, y ahí no se sabe qué cabe en un píxel.
+        let motear = self.estado.texto.modo == 0 && self.estado.recto && !self.destino.celda;
+        let mut s = std::mem::take(&mut self.fuentes.escrito);
+        s.limpiar(motear);
+        let tm = self.fuentes.t.tm;
+        self.escribir(&f, &o, ver, &mut s)?;
+        if s.montadas {
+            self.fuentes.t.tm = tm;
+            s.limpiar(false);
+            self.escribir(&f, &o, ver, &mut s)?;
         }
+        s.posar();
+        let r = self.pintar_texto(&mut s.t);
+        self.fuentes.escrito = s;
+        r
+    }
+
+    fn pintar_texto(&mut self, t: &mut Trayecto) -> Resultado<()> {
         if t.is_empty() {
             return Ok(());
         }
         t.terminar();
         let modo = self.estado.texto.modo;
         if matches!(modo, 0 | 2 | 4 | 6) {
-            self.rellenar_path(&t, Regla::NoNulo)?;
+            self.rellenar_path(t, Regla::NoNulo)?;
         }
         if matches!(modo, 1 | 2 | 5 | 6) {
-            self.trazar_path(&t)?;
+            self.trazar_path(t)?;
         }
         if modo >= 4 {
             let r = self.fuentes.t.recorte.get_or_insert_with(Trayecto::new);
@@ -189,7 +224,33 @@ impl Interprete<'_> {
         Ok(())
     }
 
-    fn cadena(&mut self, f: &Arc<Fuente>, s: &[u8], ver: bool, t: &mut Trayecto) -> Resultado<()> {
+    fn escribir(&mut self, f: &Arc<Fuente>, o: &Objeto, ver: bool, t: &mut Escrito) -> Resultado<()> {
+        match o {
+            Objeto::Cadena(s) => self.cadena(f, s, ver, t)?,
+            Objeto::Array(a) => {
+                for x in a {
+                    match x {
+                        Objeto::Cadena(s) => self.cadena(f, s, ver, t)?,
+                        x => {
+                            if let Some(v) = x.como_numero().filter(|v| v.is_finite()) {
+                                let e = &self.estado.texto;
+                                let d = -v / 1000.0 * e.tam;
+                                let (dx, dy) = if f.vertical() { (0.0, d) } else { (d * e.ancho, 0.0) };
+                                self.fuentes.t.avanzar(dx, dy);
+                            }
+                        }
+                    }
+                    if t.montadas {
+                        break;
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn cadena(&mut self, f: &Arc<Fuente>, s: &[u8], ver: bool, t: &mut Escrito) -> Resultado<()> {
         let e = &self.estado.texto;
         let (tam, letra, palabra, ancho, sube, modo) = (e.tam, e.letra, e.palabra, e.ancho, e.sube, e.modo);
         let ctm = self.estado.ctm;
@@ -209,7 +270,15 @@ impl Interprete<'_> {
                         let [x0, y0, x1, y1] = g.caja;
                         let caja = Caja::new(x0, y0, x1, y1).por(&m);
                         if m.es_finita() && (!recorta || caja.toca(&self.estado.visible)) {
-                            contornear(t, &g, &m);
+                            if t.motear && !t.suelta(&caja) {
+                                t.montadas = true;
+                                return Ok(());
+                            }
+                            if t.motear && en_un_pixel(&caja) && self.estado.visible.contiene(&caja) {
+                                t.motas.push((caja, g.area() * (m.a * m.d - m.b * m.c).abs()));
+                            } else {
+                                contornear(&mut t.t, &g, &m);
+                            }
                         }
                     }
                 }

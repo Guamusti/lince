@@ -12,7 +12,7 @@ use raster::{
 use sintaxis::{Cabecera, Dic, Documento, Flujo, Nombre, Objeto, Ref, Resultado};
 
 use crate::color::{Espacio, booleano, cargar_funcion, entero, numeros};
-use crate::contenido::{Contenidos, Interprete};
+use crate::contenido::{Guardados, Interprete};
 use crate::estado::Estado;
 use crate::grabar::Destino;
 use crate::imagen::{self, Eje, Imagen};
@@ -39,6 +39,7 @@ type Marco = (usize, usize, usize, usize);
 /// Lo ya cargado de los recursos, por objeto.
 #[derive(Default)]
 pub struct Cache {
+    contenidos: Guardados,
     espacios: HashMap<Ref, Option<Arc<Espacio>>>,
     sombreados: HashMap<Ref, Option<Arc<Sombreado>>>,
     patrones: HashMap<Ref, Option<Arc<Patron>>>,
@@ -422,7 +423,10 @@ impl<'a> Interprete<'a> {
         let recorte = self.recorte.take();
         let ops = std::mem::take(&mut self.ops);
         self.nivel += 1;
-        let r = self.ejecutar_origen(Contenidos::new(self.doc, vec![f.clone()])).map(|_| ());
+        let r = {
+            let g = self.cache.contenidos.abrir(self.doc, f);
+            self.ejecutar_guardado(g)
+        };
         let r = r.and_then(|()| self.cerrar_pila(0));
         let r = match r {
             Ok(()) if self.grabado => self.destino.op(Op::Restaurar, self.reparto),

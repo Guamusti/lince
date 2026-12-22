@@ -185,7 +185,7 @@ fn es_convexo(p: &[Punto]) -> bool {
     cx <= 2 && cy <= 2
 }
 
-fn es_rect(p: &[Punto]) -> bool {
+pub(crate) fn es_rect(p: &[Punto]) -> bool {
     let p = if p.len() == 5 && p[0] == p[4] { &p[..4] } else { p };
     p.len() == 4
         && ((p[0].x == p[1].x && p[1].y == p[2].y && p[2].x == p[3].x && p[3].y == p[0].y)

@@ -31,7 +31,7 @@ impl Destino {
     #[inline]
     pub fn op(&mut self, op: Op, reparto: Reparto) -> Resultado<()> {
         self.lista.ops.push(op);
-        if self.lista.ops.len().is_multiple_of(256) || self.lista.pts.len() > self.tope / 32 {
+        if self.lista.ops.len().is_multiple_of(256) || self.lista.pts.len() * 32 > self.tope || self.lista.anidado > 4 * self.tope {
             self.revisar(reparto)?;
         }
         Ok(())

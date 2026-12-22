@@ -74,8 +74,13 @@ impl Trayecto {
             return;
         };
         // Fórmula de Wang: n segmentos bastan para un error ≤ TOLERANCIA.
-        let dd = |a: Punto, b: Punto, c: Punto| ((a.x - 2.0 * b.x + c.x).powi(2) + (a.y - 2.0 * b.y + c.y).powi(2)).sqrt();
-        let m = dd(p0, p1, p2).max(dd(p1, p2, p3));
+        let dd = |a: Punto, b: Punto, c: Punto| (a.x - 2.0 * b.x + c.x).powi(2) + (a.y - 2.0 * b.y + c.y).powi(2);
+        let m2 = dd(p0, p1, p2).max(dd(p1, p2, p3));
+        if 0.75 * 0.75 * m2 <= TOLERANCIA * TOLERANCIA {
+            self.puntos.push(p3); // un solo segmento
+            return;
+        }
+        let m = m2.sqrt();
         let n = (0.75 * m / TOLERANCIA).sqrt().ceil();
         let n = if n.is_finite() { n.clamp(1.0, TOPE_SEGMENTOS) as usize } else { 1 };
         if n > 1 {
@@ -142,6 +147,12 @@ impl Trayecto {
             abierto: self.abierto,
             suaves: self.suaves.clone(),
         }
+    }
+
+    /// Si es un solo rectángulo alineado con los ejes.
+    pub fn es_rectangulo(&self) -> bool {
+        let mut utiles = self.subs.iter().filter(|s| s.1 - s.0 > 1);
+        matches!((utiles.next(), utiles.next()), (Some(&(i, f, _)), None) if crate::lista::es_rect(&self.puntos[i..f]))
     }
 
     pub fn caja(&self) -> Caja {

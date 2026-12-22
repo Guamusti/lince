@@ -40,6 +40,16 @@ const PERIODO_MIN: f64 = 0.05;
 /// Guiones que se dibujan uno a uno como mucho en un path; con más, se integran.
 const TOPE_GUIONES: f64 = 2e6;
 
+/// Memoria de trabajo que se reaprovecha de un trazo al siguiente.
+#[derive(Default)]
+pub struct Taller {
+    izq: Vec<Punto>,
+    der: Vec<Punto>,
+    pieza: Vec<Punto>,
+    pts: Vec<Punto>,
+    idx: Vec<usize>,
+}
+
 struct Trazador<'a> {
     /// Medio grosor, en el espacio en que se traza.
     r: f64,
@@ -49,8 +59,9 @@ struct Trazador<'a> {
     /// Si hay que devolver los puntos al dispositivo.
     vuelta: Option<Matriz>,
     visible: Caja,
-    izq: Vec<Punto>,
-    der: Vec<Punto>,
+    izq: &'a mut Vec<Punto>,
+    der: &'a mut Vec<Punto>,
+    pieza: &'a mut Vec<Punto>,
     sal: &'a mut Trayecto,
 }
 
@@ -59,33 +70,33 @@ fn mas(a: Punto, b: Punto, k: f64) -> Punto {
 }
 
 impl Trazador<'_> {
-    fn emitir(&mut self, pts: impl IntoIterator<Item = Punto>) {
+    /// Saca el polígono que hay en `pieza` y la vacía.
+    fn emitir(&mut self) {
         let v = self.vuelta;
-        self.sal.poligono(pts.into_iter().map(|p| v.map_or(p, |m| m.aplicar(p))));
+        self.sal.poligono(self.pieza.drain(..).map(|p| v.map_or(p, |m| m.aplicar(p))));
     }
 
     /// Arco de centro `c` del vector `a` al `b` (ambos de longitud `r`), en el sentido `giro`. El
-    /// polígono tiene la misma área que el sector.
-    fn arco(&self, c: Punto, a: Punto, angulo: f64, pts: &mut Vec<Punto>) {
+    /// polígono tiene la misma área que el sector. Va a `pieza`.
+    fn arco(&mut self, c: Punto, a: Punto, angulo: f64) {
         let r_px = self.r * self.esc;
         let paso = if r_px > TOL { 2.0 * (1.0 - TOL / r_px).clamp(-1.0, 1.0).acos() } else { 1.6 };
         let n = (angulo.abs() / paso.min(0.8)).ceil().clamp(2.0, 512.0);
         let d = angulo / n;
         let k = (d / d.sin()).sqrt();
+        let (s, co) = d.sin_cos();
+        let mut q = a;
         for i in 0..=n as usize {
-            let (s, co) = (d * i as f64).sin_cos();
-            let q = Punto::new(a.x * co - a.y * s, a.x * s + a.y * co);
-            pts.push(mas(c, q, if i == 0 || i == n as usize { 1.0 } else { k }));
+            self.pieza.push(mas(c, q, if i == 0 || i == n as usize { 1.0 } else { k }));
+            q = Punto::new(q.x * co - q.y * s, q.x * s + q.y * co);
         }
     }
 
     fn cortar_tira(&mut self) {
         if self.izq.len() >= 2 {
-            let izq = std::mem::take(&mut self.izq);
-            let der = std::mem::take(&mut self.der);
-            self.emitir(izq.iter().copied().chain(der.iter().rev().copied()));
-            self.izq = izq;
-            self.der = der;
+            let v = self.vuelta;
+            let p = self.izq.iter().chain(self.der.iter().rev());
+            self.sal.poligono(p.map(|&p| v.map_or(p, |m| m.aplicar(p))));
         }
         self.izq.clear();
         self.der.clear();
@@ -94,9 +105,8 @@ impl Trazador<'_> {
     fn remate(&mut self, p: Punto, dir: Punto) {
         if self.pluma.remate == Remate::Redondo {
             let n = Punto::new(dir.y * self.r, -dir.x * self.r);
-            let mut v = Vec::new();
-            self.arco(p, n, std::f64::consts::PI, &mut v);
-            self.emitir(v);
+            self.arco(p, n, std::f64::consts::PI);
+            self.emitir();
         }
     }
 
@@ -111,24 +121,24 @@ impl Trazador<'_> {
         let s = if cruz > 0.0 { 1.0 } else { -1.0 };
         let n1 = Punto::new(u.y * self.r * s, -u.x * self.r * s);
         let n2 = Punto::new(v.y * self.r * s, -v.x * self.r * s);
-        let mut w = vec![p];
+        self.pieza.push(p);
         let redonda = suave || self.pluma.union == Union::Redonda;
         if redonda {
-            self.arco(p, n1, cruz.atan2(punto), &mut w);
+            self.arco(p, n1, cruz.atan2(punto));
         } else {
-            w.push(mas(p, n1, 1.0));
+            self.pieza.push(mas(p, n1, 1.0));
             // 1/sen(φ/2) con φ el ángulo interior: cos del medio giro.
             let c = ((1.0 + punto) * 0.5).max(0.0).sqrt();
             if self.pluma.union == Union::Inglete && c > 1e-9 && 1.0 / c <= self.pluma.limite_inglete {
                 let m = Punto::new(n1.x + n2.x, n1.y + n2.y);
-                w.push(mas(p, m, 0.5 / (c * c)));
+                self.pieza.push(mas(p, m, 0.5 / (c * c)));
             }
-            w.push(mas(p, n2, 1.0));
+            self.pieza.push(mas(p, n2, 1.0));
         }
         if s < 0.0 {
-            w.reverse();
+            self.pieza.reverse();
         }
-        self.emitir(w);
+        self.emitir();
     }
 
     /// Un subpath: `pts` sin repetidos seguidos.
@@ -137,10 +147,9 @@ impl Trazador<'_> {
         if n == 1 {
             // Degenerado: solo se ve con remate redondo, y es un círculo (ISO 32000-1, 8.5.3.2).
             if self.pluma.remate == Remate::Redondo {
-                let mut v = Vec::new();
-                self.arco(pts[0], Punto::new(self.r, 0.0), std::f64::consts::TAU, &mut v);
-                v.pop();
-                self.emitir(v);
+                self.arco(pts[0], Punto::new(self.r, 0.0), std::f64::consts::TAU);
+                self.pieza.pop();
+                self.emitir();
             }
             return;
         }
@@ -356,7 +365,15 @@ impl Trazador<'_> {
 /// los polígonos a `sal`. Lo que cae fuera de `visible` se puede omitir. Devuelve la fracción de
 /// tinta por la que hay que multiplicar la opacidad (menor que 1 con guiones integrados).
 /// `subs` son los subpaths que se trazan: un path enorme se puede trazar por trozos.
-pub fn trazar(t: &Trayecto, subs: std::ops::Range<usize>, m: &Matriz, pluma: &Pluma, visible: &Caja, sal: &mut Trayecto) -> f64 {
+pub fn trazar(
+    t: &Trayecto,
+    subs: std::ops::Range<usize>,
+    m: &Matriz,
+    pluma: &Pluma,
+    visible: &Caja,
+    taller: &mut Taller,
+    sal: &mut Trayecto,
+) -> f64 {
     let escala = m.escala_max();
     if !escala.is_finite() || t.subs[subs.clone()].iter().any(|&(i, f, _)| t.puntos[i..f].iter().any(|p| !p.es_finito())) {
         return 0.0;
@@ -405,9 +422,11 @@ pub fn trazar(t: &Trayecto, subs: std::ops::Range<usize>, m: &Matriz, pluma: &Pl
         }
     }
     let pl = Pluma { fase: pluma.fase * k, guiones: vec![], ..pluma.clone() };
-    let mut tz = Trazador { r, esc, pluma: &pl, vuelta, visible, izq: vec![], der: vec![], sal };
-    let mut pts: Vec<Punto> = Vec::new();
-    let mut idx: Vec<usize> = Vec::new();
+    let Taller { izq, der, pieza, pts, idx } = taller;
+    izq.clear();
+    der.clear();
+    pieza.clear();
+    let mut tz = Trazador { r, esc, pluma: &pl, vuelta, visible, izq, der, pieza, sal };
     for &(ini, fin, cerrado) in &t.subs[subs] {
         pts.clear();
         idx.clear();
@@ -429,7 +448,7 @@ pub fn trazar(t: &Trayecto, subs: std::ops::Range<usize>, m: &Matriz, pluma: &Pl
             cerrado = false;
         }
         let mut c = Caja::VACIA;
-        for &p in &pts {
+        for &p in pts.iter() {
             c.meter(p);
         }
         if !c.crecer(r * pl.limite_inglete.clamp(1.5, 1e4)).toca(&visible) {
@@ -437,9 +456,9 @@ pub fn trazar(t: &Trayecto, subs: std::ops::Range<usize>, m: &Matriz, pluma: &Pl
         }
         let s = |i: usize| t.suave(idx[i]);
         if usa_guiones {
-            tz.guiones(&pts, &s, cerrado, &g, periodo);
+            tz.guiones(pts, &s, cerrado, &g, periodo);
         } else {
-            tz.sub(&pts, &s, cerrado);
+            tz.sub(pts, &s, cerrado);
         }
     }
     factor

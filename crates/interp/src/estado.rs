@@ -44,6 +44,8 @@ pub struct Estado {
     pub texto: EstadoTexto,
     /// Caja que contiene el recorte vigente, en píxeles.
     pub visible: Caja,
+    /// Si el recorte vigente es exactamente `visible`: lo que cabe dentro no lo nota.
+    pub recto: bool,
 }
 
 impl Estado {
@@ -66,6 +68,7 @@ impl Estado {
             }),
             texto: EstadoTexto::default(),
             visible,
+            recto: true,
         }
     }
 

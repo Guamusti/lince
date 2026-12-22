@@ -23,4 +23,4 @@ pub use geom::{Caja, Matriz, Punto};
 pub use lista::{Capa, Celda, Extra, Forma, Geo, Grupo, Lista, Mascara, Op, Pintor, RellenoPatron, Tinta};
 pub use mezcla::{Mezcla, Px, lum};
 pub use trayecto::Trayecto;
-pub use trazo::{Pluma, Remate, Union, trazar};
+pub use trazo::{Pluma, Remate, Taller, Union, trazar};

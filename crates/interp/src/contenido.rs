@@ -1,11 +1,11 @@
 //! Bucle del intérprete sobre los content streams, leídos en streaming.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use filtros::{ErrorFiltro, Origen, Propio, leer_todo};
 use raster::{
-    Caja, Capa, Extra, Matriz, Mezcla, Op, Pluma, Punto, Regla, Remate, Reparto, Tinta, Trayecto, Union, trazar,
+    Caja, Capa, Extra, Matriz, Mezcla, Op, Pluma, Punto, Regla, Remate, Reparto, Taller, Tinta, Trayecto, Union, trazar,
 };
 use sintaxis::{Dic, Documento, Flujo, Lector, Lexer, Nombre, Objeto, Pagina, Parser, Ref, Resultado, Token};
 
@@ -70,6 +70,72 @@ impl Origen for Contenidos<'_> {
                 Err(_) => self.roto = true,
             }
         }
+    }
+}
+
+/// Contenidos cortos que se guardan descomprimidos, y cuántos bytes en total: un formulario se puede
+/// ejecutar miles de veces.
+const CONTENIDO_CORTO: usize = 128 << 10;
+const TOPE_CONTENIDOS: usize = 32 << 20;
+
+/// Un content stream guardado, o el principio de uno que no cabe y lo que le sigue.
+pub struct Guardado<'a> {
+    datos: Arc<Vec<u8>>,
+    pos: usize,
+    resto: Option<Contenidos<'a>>,
+}
+
+impl Origen for Guardado<'_> {
+    fn leer(&mut self, buf: &mut [u8]) -> Result<usize, ErrorFiltro> {
+        let n = buf.len().min(self.datos.len() - self.pos);
+        if n == 0 {
+            return self.resto.as_mut().map_or(Ok(0), |r| r.leer(buf));
+        }
+        buf[..n].copy_from_slice(&self.datos[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(n)
+    }
+}
+
+/// Contenidos ya descomprimidos, por objeto.
+#[derive(Default)]
+pub struct Guardados {
+    v: HashMap<Ref, Arc<Vec<u8>>>,
+    peso: usize,
+}
+
+impl Guardados {
+    pub fn abrir<'a>(&mut self, doc: &'a Documento, f: &Flujo) -> Guardado<'a> {
+        if let Some(d) = f.objeto.and_then(|r| self.v.get(&r)) {
+            return Guardado { datos: d.clone(), pos: 0, resto: None };
+        }
+        let mut c = Contenidos::new(doc, vec![f.clone()]);
+        let mut d = vec![0; 4 << 10];
+        let mut n = 0;
+        let acaba = loop {
+            if n == d.len() {
+                if n >= CONTENIDO_CORTO {
+                    break false;
+                }
+                d.resize(n * 2, 0);
+            }
+            match c.leer(&mut d[n..]) {
+                Ok(0) => break true,
+                Ok(k) => n += k,
+                Err(_) => break false,
+            }
+        };
+        d.truncate(n);
+        d.shrink_to_fit();
+        let datos = Arc::new(d);
+        if !acaba {
+            return Guardado { datos, pos: 0, resto: Some(c) };
+        }
+        if let Some(r) = f.objeto.filter(|_| self.peso + n <= TOPE_CONTENIDOS) {
+            self.peso += n + 64;
+            self.v.insert(r, datos.clone());
+        }
+        Guardado { datos, pos: 0, resto: None }
     }
 }
 
@@ -148,6 +214,8 @@ pub struct Interprete<'a> {
     pub sin_color: bool,
     pub cache: Cache,
     pub fuentes: Fuentes,
+    /// Memoria de los trazos, que se reaprovecha.
+    taller: (Taller, Trayecto),
     pub ocultos: Arc<Ocultos>,
     /// Contenido marcado abierto: si cada uno esconde lo que lleva dentro.
     marcas: Vec<bool>,
@@ -175,6 +243,7 @@ impl<'a> Interprete<'a> {
             sin_color: false,
             cache: Cache::default(),
             fuentes: Fuentes::default(),
+            taller: Default::default(),
             ocultos: Arc::new(Ocultos::cargar(doc)),
             marcas: Vec::new(),
             avisos: Avisos::new(),
@@ -221,6 +290,7 @@ impl<'a> Interprete<'a> {
         }
         grabar_recorte(&mut self.destino.lista, t, regla);
         self.estado.visible = self.estado.visible.cortar(&t.caja());
+        self.estado.recto &= t.es_rectangulo();
         if self.destino.lista.ops.len().is_multiple_of(256) {
             self.destino.revisar(self.reparto)?;
         }
@@ -310,16 +380,18 @@ impl<'a> Interprete<'a> {
         // Un path opaco con muchísimos subpaths se puede trazar por trozos: la unión es la misma.
         let paso = if simple { SUBS_TRAZO } else { usize::MAX };
         let mut i = 0;
-        let mut poli = Trayecto::new();
+        let (mut taller, mut poli) = std::mem::take(&mut self.taller);
         while i < t.subs.len() {
             let f = i.saturating_add(paso).min(t.subs.len());
             poli.vaciar();
-            let k = trazar(t, i..f, &self.estado.ctm, &self.estado.pluma, &self.estado.visible, &mut poli);
+            let k = trazar(t, i..f, &self.estado.ctm, &self.estado.pluma, &self.estado.visible, &mut taller, &mut poli);
             if k > 0.0 {
                 self.pintar_color(&poli, Regla::NoNulo, true, k as f32)?;
             }
             i = f;
         }
+        poli.vaciar();
+        self.taller = (taller, poli);
         Ok(())
     }
 
@@ -571,9 +643,25 @@ impl<'a> Interprete<'a> {
         Ok(())
     }
 
-    /// Ejecuta un content stream hasta el final o hasta el primer error de sintaxis.
+    pub fn ejecutar_guardado(&mut self, g: Guardado) -> Resultado<()> {
+        // Un contenido corto y entero no necesita el búfer grande.
+        let lector = match &g.resto {
+            None => {
+                let tam = (g.datos.len() + 1).min(64 << 10);
+                Lector::con_capacidad(g, 0, tam)
+            }
+            Some(_) => Lector::new(g, 0),
+        };
+        self.ejecutar_lector(lector).map(|_| ())
+    }
+
     pub fn ejecutar_origen<O: Origen>(&mut self, origen: O) -> Resultado<O> {
-        let mut p = Parser::new(Lexer::new(Lector::new(origen, 0)), false);
+        self.ejecutar_lector(Lector::new(origen, 0))
+    }
+
+    /// Ejecuta un content stream hasta el final o hasta el primer error de sintaxis.
+    fn ejecutar_lector<O: Origen>(&mut self, lector: Lector<O>) -> Resultado<O> {
+        let mut p = Parser::new(Lexer::new(lector), false);
         loop {
             if !p.hay_vista() {
                 let n = self.ventana(p.lexer.lector.ventana())?;
