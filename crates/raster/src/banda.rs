@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use crate::cobertura::Escaner;
 use crate::lista::{Capa, Celda, EnTabla, Extra, Forma, Geo, Grupo, Lista, Op, RellenoPatron, Tinta};
 use crate::mezcla::{Px, componer, normal};
-use crate::recorte::{Corte, Nivel, Tmp};
+use crate::recorte::{Corte, Libres, Nivel, Tmp};
 use crate::tabla::{Rejilla, Tabla, Tabulado};
 use crate::{Caja, Matriz, Punto, Regla};
 
@@ -38,6 +38,7 @@ const LADO_MEDIA: usize = 240;
 pub struct Taller {
     esc: Escaner,
     corte: Corte,
+    libres: Libres,
     tmp: Tmp,
     colores: Vec<Px>,
     /// Los píxeles de la banda, si no son de una capa.
@@ -321,7 +322,7 @@ impl<'a> Banda<'a> {
         }
         if self.niveles.last().is_none_or(|n| n.prof != self.prof) {
             let w = self.dentro(caja).unwrap_or((v.0, v.1, v.0, v.1));
-            let n = Nivel::new(self.niveles.last(), w, self.prof);
+            let n = Nivel::new(self.niveles.last(), w, self.prof, &mut t.libres);
             self.niveles.push(n);
         }
         let Some(mut n) = self.niveles.pop() else { return };
@@ -363,7 +364,7 @@ impl<'a> Banda<'a> {
         self.niveles.push(n);
     }
 
-    fn restaurar(&mut self) {
+    fn restaurar(&mut self, t: &mut Taller) {
         self.prof = self.prof.saturating_sub(1);
         while self.niveles.last().is_some_and(|n| n.prof > self.prof) {
             let Some(n) = self.niveles.pop() else { break };
@@ -372,7 +373,8 @@ impl<'a> Banda<'a> {
                 self.volcar(y);
                 let f = (y - n.y0) * w;
                 let padre = self.niveles.last();
-                for x in 0..w {
+                let cambios = n.cambios[y - n.y0].iter().flat_map(|&(a, b)| a as usize..b as usize);
+                for x in cambios.map(|x| x - n.x0) {
                     let c = n.c[f + x];
                     let cp = padre.map_or(1.0, |p| p.c[(y - p.y0) * (p.x1 - p.x0) + x + n.x0 - p.x0]);
                     if c != cp && cp > 1e-6 {
@@ -384,6 +386,7 @@ impl<'a> Banda<'a> {
                     }
                 }
             }
+            n.soltar(self.niveles.is_empty(), &mut t.libres);
         }
     }
 
@@ -426,7 +429,7 @@ impl<'a> Banda<'a> {
                 b.fondo = Some(f);
             }
             b.ejecutar(t, &g.lista, None, None);
-            b.terminar();
+            b.terminar(t);
         }
         for y in 0..h {
             let (e0, e1) = self.filas(y0 + y);
@@ -502,7 +505,7 @@ impl<'a> Banda<'a> {
             let aqui = Matriz::new(k, 0.0, 0.0, k, -k * ventana.x0, -k * ventana.y0);
             let m2 = m.map_or(aqui, |m| aqui.tras(m));
             b.patron(t, lista, &RellenoPatron { geo: p.geo, celda: p.celda.clone(), m: p.m, alfa: 1.0 }, Some(&m2));
-            b.terminar();
+            b.terminar(t);
             for y in 0..h {
                 let (e0, e1) = self.filas(v.1 + y);
                 for x in e0.max(v.0)..e1.min(v.2) {
@@ -527,7 +530,7 @@ impl<'a> Banda<'a> {
         self.prof += 1;
         self.recortar(t, lista, Some((&p.geo, p.geo.regla)), &caja, m);
         self.celdas(t, &p.celda, &mc, r);
-        self.restaurar();
+        self.restaurar(t);
     }
 
     /// Dibuja una a una las celdas de un rango.
@@ -554,7 +557,7 @@ impl<'a> Banda<'a> {
                         self.prof += 1;
                         self.recortar(t, &l, Some((&g, Regla::NoNulo)), &c, Some(&mm));
                         self.ejecutar(t, &celda.lista, None, Some(&mm));
-                        self.restaurar();
+                        self.restaurar(t);
                     }
                 } else {
                     self.ejecutar(t, &celda.lista, None, Some(&mm));
@@ -567,7 +570,7 @@ impl<'a> Banda<'a> {
     fn ejecutar(&mut self, t: &mut Taller, lista: &Lista, cuales: Option<&[u32]>, m: Option<&Matriz>) {
         let mut una = |b: &mut Self, op: &Op| match op {
             Op::Guardar => b.prof += 1,
-            Op::Restaurar => b.restaurar(),
+            Op::Restaurar => b.restaurar(t),
             Op::Recortar(g) => {
                 let c = b.caja_de(g, m);
                 b.recortar(t, lista, Some((g, g.regla)), &c, m)
@@ -583,7 +586,7 @@ impl<'a> Banda<'a> {
         }
     }
 
-    fn terminar(&mut self) {
+    fn terminar(&mut self, t: &mut Taller) {
         while !self.niveles.is_empty() {
             self.prof = self.niveles.last().map_or(1, |n| n.prof.max(1));
             if self.niveles.last().is_some_and(|n| n.prof == 0) {
@@ -592,7 +595,7 @@ impl<'a> Banda<'a> {
                     n.prof = 1;
                 }
             }
-            self.restaurar();
+            self.restaurar(t);
         }
         for y in 0..self.alto {
             self.volcar(y);
@@ -644,7 +647,7 @@ fn tabulado(t: &mut Taller, c: &Celda, mc: &Matriz, alfa: f32) -> Option<Tinta> 
         let mut b = Banda::new(0, 0, w, h, &mut px);
         b.fina = true;
         b.celdas(t, c, &rejilla.m, r);
-        b.terminar();
+        b.terminar(t);
         Tabla::new(&rejilla, &px, mc).map(Arc::new)
     });
     let pintor = Tabulado { tabla: tabla.clone()?, m: rejilla.m.tras(&mc.inversa()?) };
@@ -686,7 +689,7 @@ pub fn media(t: &mut Taller, c: &Arc<Celda>) -> Px {
         let m = Matriz::new(ex, 0.0, 0.0, ey, -b.x0 * ex, -b.y0 * ey);
         let mut banda = Banda::new(0, 0, n, n, &mut px);
         banda.ejecutar(t, &c.lista, None, Some(&m));
-        banda.terminar();
+        banda.terminar(t);
         for p in &px {
             for k in 0..4 {
                 s[k] += p[k] as f64;
@@ -770,7 +773,7 @@ pub fn pintar_lista(capa: &mut Capa, lista: &Lista, reparto: Reparto) {
         talleres.con(|t| {
             let mut b = Banda::new(x0, y0 + i * FILAS, ancho, alto, &mut px);
             b.ejecutar(t, lista, Some(cuales), None);
-            b.terminar();
+            b.terminar(t);
         });
     });
 }
@@ -813,7 +816,7 @@ pub fn pintar_en_bytes<const N: usize>(
             if *pinta {
                 let mut b = Banda::new(x0, y0 + i * FILAS, ancho, n / ancho, &mut px);
                 b.ejecutar(t, lista, Some(cuales), None);
-                b.terminar();
+                b.terminar(t);
             }
             for (s, p) in sal.as_chunks_mut::<N>().0.iter_mut().zip(&px) {
                 let f = 1.0 - p[3];

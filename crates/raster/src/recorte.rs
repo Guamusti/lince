@@ -96,6 +96,35 @@ pub struct Nivel {
     pub vivas: usize,
     /// Píxeles con algo dentro, por fila.
     pub filas: Vec<(usize, usize)>,
+    /// Dónde ha cambiado `c` desde que se creó el nivel: hasta dos tramos por fila, sin solaparse, en
+    /// píxeles de la banda. Fuera de ellos `fuera` está a cero.
+    pub cambios: Vec<[(u32, u32); 2]>,
+}
+
+/// Memoria de niveles acabados: `c`, toda a unos, y `fuera`, toda a ceros.
+#[derive(Default)]
+pub struct Libres(Vec<(Vec<f32>, Vec<Px>)>);
+
+/// Añade un tramo a los cambios de una fila.
+fn anotar(v: &mut [(u32, u32); 2], a: usize, b: usize) {
+    let n = (a as u32, b as u32);
+    let vacio = |t: (u32, u32)| t.0 >= t.1;
+    let unir = |p: (u32, u32), q: (u32, u32)| (p.0.min(q.0), p.1.max(q.1));
+    if vacio(v[0]) {
+        v[0] = n;
+    } else if n.0 <= v[0].1 && n.1 >= v[0].0 {
+        v[0] = unir(v[0], n);
+    } else if vacio(v[1]) {
+        v[1] = n;
+    } else {
+        // Se junta con el que menos crezca.
+        let crece = |p: (u32, u32)| unir(p, n).1 - unir(p, n).0 - (p.1 - p.0);
+        let k = (crece(v[1]) < crece(v[0])) as usize;
+        v[k] = unir(v[k], n);
+    }
+    if !vacio(v[1]) && v[1].0 <= v[0].1 && v[1].1 >= v[0].0 {
+        *v = [unir(v[0], v[1]), (0, 0)];
+    }
 }
 
 /// La forma nueva con la que se corta, por subfilas de la ventana.
@@ -104,6 +133,8 @@ pub struct Corte {
     pub subs: Subs,
     /// Factor del peso de cada subfila (rectángulos: borde superior e inferior exactos).
     pub pesos: Vec<f32>,
+    /// Filas de píxeles en las que todos los pesos son 1.
+    enteras: Vec<bool>,
     cruces: Vec<Vec<(f32, i32)>>,
 }
 
@@ -121,6 +152,8 @@ impl Corte {
             self.subs.lo.push(lo);
             self.subs.hi.push(hi);
         }
+        self.enteras.clear();
+        self.enteras.extend(self.pesos.chunks(SUBS).map(|p| p.iter().all(|&p| p == 1.0)));
     }
 
     /// Corte por un path: sus aristas, con y relativa a la primera fila de la ventana.
@@ -245,22 +278,27 @@ pub struct Tmp {
 
 impl Nivel {
     /// Un nivel nuevo sobre la ventana, dentro de `padre` (o de la banda entera).
-    pub fn new(padre: Option<&Nivel>, v: (usize, usize, usize, usize), prof: u32) -> Nivel {
+    pub fn new(padre: Option<&Nivel>, v: (usize, usize, usize, usize), prof: u32, libres: &mut Libres) -> Nivel {
         let (x0, y0, x1, y1) = v;
         let (w, h) = (x1 - x0, y1 - y0);
-        let (mut c, mut subs, mut pesos, mut filas);
+        let (mut subs, mut pesos, mut filas);
+        let (mut c, mut fuera) = libres.0.pop().unwrap_or_default();
+        // Siempre crecen: así lo que ya había sigue a unos y a ceros.
+        if fuera.len() < w * h {
+            c.resize(w * h, 1.0);
+            fuera.resize(w * h, [0.0; 4]);
+        }
         match padre {
             None => {
-                c = vec![1.0; w * h];
                 subs = Subs { lo: vec![x0 as f32; h * SUBS], hi: vec![x1 as f32; h * SUBS], mas: vec![] };
                 pesos = vec![1.0 / SUBS as f32; h * SUBS];
                 filas = vec![(x0, x1); h];
             }
             Some(p) => {
-                (c, subs, pesos, filas) = (Vec::with_capacity(w * h), Subs::default(), Vec::new(), Vec::with_capacity(h));
-                for y in y0..y1 {
+                (subs, pesos, filas) = (Subs::default(), Vec::new(), Vec::with_capacity(h));
+                for (f, y) in (y0..y1).enumerate() {
                     let i = (y - p.y0) * (p.x1 - p.x0) + x0 - p.x0;
-                    c.extend_from_slice(&p.c[i..i + w]);
+                    c[f * w..][..w].copy_from_slice(&p.c[i..i + w]);
                     let (a, b) = p.filas[y - p.y0];
                     filas.push((a.max(x0), b.min(x1)));
                 }
@@ -274,7 +312,24 @@ impl Nivel {
             }
         }
         let vivas = filas.iter().filter(|f| f.0 < f.1).count();
-        Nivel { x0, x1, y0, y1, prof, vivas, c, fuera: vec![[0.0; 4]; w * h], subs, pesos, filas }
+        Nivel { x0, x1, y0, y1, prof, vivas, c, fuera, subs, pesos, filas, cambios: vec![[(0, 0); 2]; h] }
+    }
+
+    /// Devuelve la memoria. `raiz`: si no tenía padre, y solo hay que rehacer lo que cambió.
+    pub fn soltar(mut self, raiz: bool, libres: &mut Libres) {
+        let w = self.x1 - self.x0;
+        for (f, v) in self.cambios.iter().enumerate() {
+            for &(a, b) in v.iter().filter(|t| t.0 < t.1) {
+                let r = f * w + a as usize - self.x0..f * w + b as usize - self.x0;
+                self.fuera[r.clone()].fill([0.0; 4]);
+                self.c[r].fill(1.0);
+            }
+        }
+        if !raiz {
+            let n = w * (self.y1 - self.y0);
+            self.c[..n].fill(1.0);
+        }
+        libres.0.push((self.c, self.fuera));
     }
 
     /// Fila `f` de la ventana: corta con `corte` y aparta en `fuera` lo que se pierde. `dentro(x)` da
@@ -288,7 +343,8 @@ impl Nivel {
         let w = self.x1 - self.x0;
         let (nlo, nhi) = (&corte.subs.lo[r.clone()], &corte.subs.hi[r.clone()]);
         // Camino rápido: todo intervalos simples y no vacíos; solo cambian los píxeles de los bordes.
-        let mut simple = corte.pesos.is_empty() && corte.subs.mas.is_empty() && self.subs.mas.is_empty();
+        let pesa = !corte.pesos.is_empty() && !corte.enteras[f];
+        let mut simple = !pesa && corte.subs.mas.is_empty() && self.subs.mas.is_empty();
         let (mut l0, mut l1, mut r0, mut r1) = (f32::INFINITY, 0.0f32, f32::INFINITY, 0.0f32);
         let (mut lo, mut hi) = (f32::INFINITY, 0.0f32);
         if simple {
@@ -320,7 +376,7 @@ impl Nivel {
                 }
             }
         }
-        if let Some(p) = corte.pesos.get(r.clone()) {
+        if let Some(p) = corte.pesos.get(r.clone()).filter(|_| pesa) {
             for (a, b) in self.pesos[r.clone()].iter_mut().zip(p) {
                 *a *= b;
             }
@@ -341,6 +397,7 @@ impl Nivel {
             if a >= b {
                 return;
             }
+            anotar(&mut self.cambios[f], a, b);
             t.nueva.resize(b - a, 0.0);
             cobertura(subs, r.clone(), pesos, a, &mut t.nueva, &mut t.acc);
             for (x, &n) in (a..b).zip(&t.nueva) {
