@@ -11,8 +11,8 @@
 //!   hijos es su `/Count` y que no se repite ningún nodo; si algo no cuadra, o el tope se
 //!   agota, se usa el camino normal.
 
-use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -518,7 +518,7 @@ struct Paso<'a> {
     cuenta: Option<usize>,
     hereda: bool,
     planos: Option<Hijos<'a>>,
-    ficha: Option<Cow<'a, Ficha>>,
+    ficha: Option<Prestada<'a>>,
 }
 
 fn paso<'a>(doc: &Documento, nodo: &Objeto, arbol: Option<&'a Arbol>) -> Resultado<Option<Paso<'a>>> {
@@ -554,16 +554,58 @@ const TOPE_NIVELES_RAPIDO: usize = 12;
 /// Nodos sin ficha que se resuelven uno a uno antes de sacar las de todo el documento.
 const TOPE_FALTAN: usize = 256;
 
+/// Una ficha sacada en paralelo con las demás o suelta.
+enum Prestada<'a> {
+    De(&'a Ficha),
+    Suelta(Arc<Ficha>),
+}
+
+impl Deref for Prestada<'_> {
+    type Target = Ficha;
+
+    fn deref(&self) -> &Ficha {
+        match self {
+            Prestada::De(f) => f,
+            Prestada::Suelta(f) => f,
+        }
+    }
+}
+
+/// Fichas sacadas una a una, sin las de todo el árbol, para las páginas que se pidan después: al bajar a una
+/// página se miran todos sus hermanos, que suelen ser las siguientes.
+#[derive(Default)]
+pub(crate) struct Sueltas(Mutex<HashMap<u32, Option<Arc<Ficha>>>>);
+
+/// Las que se guardan; con más, se empieza de nuevo.
+const TOPE_SUELTAS: usize = 1 << 14;
+
 /// La ficha de un nodo: de las ya sacadas si la hay; si no, resolviéndolo. `None` si no es un
 /// diccionario.
-fn ficha<'a>(doc: &Documento, nodo: &Objeto, fichas: Option<&'a Fichas>) -> Resultado<Option<Cow<'a, Ficha>>> {
+fn ficha<'a>(doc: &Documento, nodo: &Objeto, fichas: Option<&'a Fichas>) -> Resultado<Option<Prestada<'a>>> {
     if let (Objeto::Ref(r), Some(f)) = (nodo, fichas)
         && let Some(fi) = f.get(&r.num)
     {
-        return Ok(Some(Cow::Borrowed(fi)));
+        return Ok(Some(Prestada::De(fi)));
     }
-    let v = doc.resolver_con(nodo, Cache::No)?;
-    Ok(v.como_dic().map(|d| Cow::Owned(Ficha::de(d))))
+    let sueltas = || doc.sueltas.0.lock().map_err(|_| error!("caché envenenada"));
+    let num = match nodo {
+        Objeto::Ref(r) if fichas.is_none() => Some(r.num),
+        _ => None,
+    };
+    if let Some(n) = num
+        && let Some(f) = sueltas()?.get(&n)
+    {
+        return Ok(f.clone().map(Prestada::Suelta));
+    }
+    let f = doc.resolver_con(nodo, Cache::No)?.como_dic().map(|d| Arc::new(Ficha::de(d)));
+    if let Some(n) = num {
+        let mut s = sueltas()?;
+        if s.len() >= TOPE_SUELTAS {
+            s.clear();
+        }
+        s.insert(n, f.clone());
+    }
+    Ok(f.map(Prestada::Suelta))
 }
 
 /// Lo heredable de un nodo, aplicado sobre lo heredado hasta él. Solo se copia si cambia algo.
@@ -670,9 +712,9 @@ pub(crate) enum Busqueda {
 fn con_ficha<'a>(
     doc: &Documento,
     fichas: Option<&'a Fichas>,
-    ya: Option<Cow<'a, Ficha>>,
+    ya: Option<Prestada<'a>>,
     nodo: &Objeto,
-) -> Resultado<Option<Cow<'a, Ficha>>> {
+) -> Resultado<Option<Prestada<'a>>> {
     match ya {
         Some(f) => Ok(Some(f)),
         None => ficha(doc, nodo, fichas),

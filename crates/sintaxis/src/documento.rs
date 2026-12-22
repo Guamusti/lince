@@ -56,6 +56,7 @@ pub struct Documento {
     arbol_entero: OnceLock<Option<Arbol>>,
     /// La última página buscada sin índice (se suele pedir su tamaño y luego dibujarla).
     ultima: Mutex<Option<(usize, Pagina)>>,
+    pub(crate) sueltas: paginas::Sueltas,
     ejecutor: Arc<dyn Ejecutor>,
     pub topes: Topes,
 }
@@ -285,6 +286,7 @@ impl Documento {
             arbol: OnceLock::new(),
             arbol_entero: OnceLock::new(),
             ultima: Mutex::new(None),
+            sueltas: Default::default(),
             ejecutor: Arc::new(Secuencial),
             topes: Topes::default(),
         };
