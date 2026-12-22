@@ -58,7 +58,7 @@ impl Destino {
     fn cerrar(&mut self) {
         if !self.lista.is_empty() {
             let i = Indice::new(&self.lista, self.marco.1, self.marco.3);
-            let nueva = Lista { fija: self.lista.fija, funde: self.lista.funde, ..self.libres.pop().unwrap_or_default() };
+            let nueva = Lista { fija: self.lista.fija, funde: self.lista.funde, golpe: self.lista.golpe, ..self.libres.pop().unwrap_or_default() };
             let l = std::mem::replace(&mut self.lista, nueva);
             self.poner(Arc::new((l, i)));
         }
@@ -135,7 +135,7 @@ impl Destino {
             self.tope *= 2;
             return Ok(());
         }
-        let mut nueva = Lista { fija: self.lista.fija, funde: self.lista.funde, ..Lista::default() };
+        let mut nueva = Lista { fija: self.lista.fija, funde: self.lista.funde, golpe: self.lista.golpe, ..Lista::default() };
         let mut t = Trayecto::new();
         for v in &vigentes {
             match v {
@@ -166,7 +166,7 @@ impl Destino {
         });
         self.libres.extend(usadas.into_iter().filter_map(|l| l.into_inner().ok()));
         self.peso_previas = 0;
-        self.lista = Lista { fija: self.lista.fija, funde: self.lista.funde, ..self.libres.pop().unwrap_or_default() };
+        self.lista = Lista { fija: self.lista.fija, funde: self.lista.funde, golpe: self.lista.golpe, ..self.libres.pop().unwrap_or_default() };
         self.lista.ops.append(&mut nueva.ops);
         self.lista.pts.append(&mut nueva.pts);
         self.lista.fines.append(&mut nueva.fines);

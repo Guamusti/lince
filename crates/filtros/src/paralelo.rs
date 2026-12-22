@@ -19,7 +19,7 @@ pub type LeerEn = Arc<dyn Fn(u64, &mut [u8]) -> usize + Send + Sync>;
 pub type Repartir = Arc<dyn Fn(usize, &(dyn Fn(usize) + Sync)) + Send + Sync>;
 
 /// Entrada de cada trozo.
-const TROZO: usize = 1 << 18;
+const TROZO: usize = 1 << 19;
 const TROZO_MINIMO: usize = 1 << 17;
 /// Lo que se lee de más de cada vez para acabar el último bloque.
 const EXTRA: usize = 1 << 17;
@@ -290,7 +290,7 @@ impl FlateParalelo {
         let base = self.bit / 8;
         let quedan = self.largo.saturating_sub(base) as usize;
         let por = (quedan / (2 * self.hilos)).clamp(TROZO_MINIMO, TROZO);
-        let n = quedan.div_ceil(por).clamp(1, 2 * self.hilos);
+        let n = quedan.div_ceil(por).clamp(1, 3 * self.hilos);
         while self.trozos.len() < n {
             self.trozos.push(Mutex::new(Trozo::new()));
         }

@@ -498,10 +498,13 @@ impl<'a> Interprete<'a> {
                 let aislado = booleano(doc, g, b"I");
                 // Un grupo opaco sin fusiones dentro es lo mismo que pintarlo sin agrupar.
                 let sin_fondo = clave.and_then(|r| self.cache.funden.get(&r)) == Some(&false);
-                if normal && (sin_fondo || !aislado) {
+                // En un knockout cada pintura borra a las anteriores, y dentro de otro cuenta como una sola.
+                let golpe = booleano(doc, g, b"K");
+                let suelto = !golpe && !self.destino.lista.golpe;
+                if normal && suelto && (sin_fondo || !aislado) {
                     self.directo(f, ctm, &bbox)
                 } else {
-                    self.agrupado(f, clave, ctm, &bbox, &visible, aislado)
+                    self.agrupado(f, clave, ctm, &bbox, &visible, (aislado, golpe))
                 }
             }
         };
@@ -545,12 +548,13 @@ impl<'a> Interprete<'a> {
         ctm: Matriz,
         bbox: &Caja,
         visible: &Caja,
-        aislado: bool,
+        (aislado, golpe): (bool, bool),
     ) -> Resultado<()> {
         if self.atado() {
             return Ok(());
         }
-        if aislado && *bbox != Caja::TODO && let Some(r) = clave && self.desde_textura(f, r, ctm, bbox)? {
+        let suelto = !golpe && !self.destino.lista.golpe;
+        if aislado && suelto && *bbox != Caja::TODO && let Some(r) = clave && self.desde_textura(f, r, ctm, bbox)? {
             return Ok(());
         }
         let Some(marco) = enteros(visible, self.destino.marco) else { return Ok(()) };
@@ -558,7 +562,10 @@ impl<'a> Interprete<'a> {
         let mut e = Estado::limpio(&self.estado);
         e.visible = caja_de(marco);
         let (alfa, mezcla) = (self.estado.alfa_relleno, self.estado.mezcla);
-        let (d, r) = self.aparte(marco, e, |s| s.directo(f, ctm, bbox))?;
+        let (d, r) = self.aparte(marco, e, |s| {
+            s.destino.lista.golpe = golpe;
+            s.directo(f, ctm, bbox)
+        })?;
         r?;
         if let Some(r) = clave {
             let funde = d.lista.funde || self.cache.funden.get(&r) == Some(&true);

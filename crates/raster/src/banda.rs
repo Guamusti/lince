@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::cobertura::Escaner;
 use crate::lista::{Mota, Capa, Celda, EnTabla, Extra, Forma, Geo, Grupo, Lista, Op, RellenoPatron, Tinta};
-use crate::mezcla::{Px, componer, normal};
+use crate::mezcla::{Mezcla, Px, componer, normal};
 use crate::recorte::{Corte, Libres, Nivel, Tmp};
 use crate::tabla::{Rejilla, Tabla, Tabulado};
 use crate::{Caja, Matriz, Punto, Regla};
@@ -54,6 +54,16 @@ struct Pend {
     c: [f32; 3],
 }
 
+/// Cómo se compone cada pintura con las anteriores.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Modo {
+    Normal,
+    /// Grupo *knockout*: se compone con lo que había al empezar el grupo y, donde cubre, borra lo anterior.
+    Golpe,
+    /// Solo se quiere saber qué se cubre, sin contar opacidades.
+    Forma,
+}
+
 struct Banda<'a> {
     /// Origen en píxeles del dispositivo.
     x0: usize,
@@ -67,13 +77,14 @@ struct Banda<'a> {
     pend: Vec<Option<Pend>>,
     niveles: Vec<Nivel>,
     prof: u32,
+    modo: Modo,
     /// Ya sobremuestreada.
     fina: bool,
 }
 
 impl<'a> Banda<'a> {
     fn new(x0: usize, y0: usize, ancho: usize, alto: usize, px: &'a mut [Px]) -> Self {
-        Banda { x0, y0, ancho, alto, px, fondo: None, pend: vec![None; alto], niveles: vec![], prof: 0, fina: false }
+        Banda { x0, y0, ancho, alto, px, fondo: None, pend: vec![None; alto], niveles: vec![], prof: 0, modo: Modo::Normal, fina: false }
     }
 
     /// Ventana en la que se puede pintar.
@@ -103,6 +114,18 @@ impl<'a> Banda<'a> {
         if let Some(p) = self.pend[y].take() {
             self.px[y * self.ancho..][p.a as usize..p.b as usize].fill([p.c[0], p.c[1], p.c[2], 1.0]);
         }
+    }
+
+    /// Compone en un píxel de un grupo especial algo que lo cubre en parte (`f`) con opacidad `a`.
+    #[cold]
+    fn especial(&mut self, i: usize, c: [f32; 3], f: f32, a: f32, mezcla: Mezcla) {
+        let p = &mut self.px[i];
+        if self.modo == Modo::Forma {
+            return normal(p, [0.0; 3], f);
+        }
+        let mut s = [0.0; 4];
+        componer(&mut s, c, a, mezcla, self.fondo.as_ref().map(|v| v[i]));
+        *p = std::array::from_fn(|k| p[k] + (s[k] - p[k]) * f);
     }
 
     /// Un tramo de cobertura constante.
@@ -140,6 +163,9 @@ impl<'a> Banda<'a> {
         }
         self.volcar(y);
         let i0 = y * self.ancho;
+        if self.modo != Modo::Normal {
+            return (a..b).for_each(|i| self.especial(i0 + i, rgb, cob[i - x], alfa, Mezcla::Normal));
+        }
         for (p, &c) in self.px[i0 + a..i0 + b].iter_mut().zip(&cob[a - x..b - x]) {
             if c > 0.0 {
                 normal(p, rgb, c * alfa);
@@ -163,6 +189,9 @@ impl<'a> Banda<'a> {
     fn colorear(&mut self, t: &mut Taller, y: usize, a: usize, b: usize, cob: impl Fn(usize) -> f32, tinta: &Tinta) {
         let i0 = y * self.ancho;
         let Some(ex) = tinta.extra.as_deref() else {
+            if self.modo != Modo::Normal {
+                return (a..b).for_each(|x| self.especial(i0 + x, tinta.rgb, cob(x), tinta.alfa, Mezcla::Normal));
+            }
             for (x, p) in self.px[i0 + a..i0 + b].iter_mut().enumerate() {
                 let c = cob(a + x);
                 if c > 0.0 {
@@ -179,6 +208,13 @@ impl<'a> Banda<'a> {
         }
         for x in a..b {
             let q = t.colores[x - a];
+            if self.modo != Modo::Normal {
+                if q[3] > 0.0 {
+                    let m = ex.mascara.as_ref().map_or(1.0, |m| m.en(dx + x, dy));
+                    self.especial(i0 + x, [q[0], q[1], q[2]], cob(x), tinta.alfa * q[3] * m, ex.mezcla);
+                }
+                continue;
+            }
             let mut al = cob(x) * tinta.alfa * q[3];
             if al <= 0.0 {
                 continue;
@@ -253,6 +289,7 @@ impl<'a> Banda<'a> {
             if let Some(ex) = tinta.extra.as_deref()
                 && let Some(p) = &ex.pintor
                 && v.3 > v.1 + 1
+                && self.modo == Modo::Normal
             {
                 let (a0, a1) = (i0, (x1.ceil() as usize).min(v.2));
                 if a0 < a1 {
@@ -352,7 +389,12 @@ impl<'a> Banda<'a> {
                 if self.pend[y].is_some() {
                     self.volcar(y);
                 }
-                normal(&mut self.px[y * self.ancho + x], tinta.rgb, m.cubre * tinta.alfa);
+                let i = y * self.ancho + x;
+                if self.modo != Modo::Normal {
+                    self.especial(i, tinta.rgb, m.cubre, tinta.alfa, Mezcla::Normal);
+                    continue;
+                }
+                normal(&mut self.px[i], tinta.rgb, m.cubre * tinta.alfa);
             }
         }
     }
@@ -398,7 +440,12 @@ impl<'a> Banda<'a> {
                     if self.pend[y].is_some() {
                         self.volcar(y);
                     }
-                    normal(&mut self.px[y * self.ancho + x], tinta.rgb, a.min(1.0) * tinta.alfa);
+                    let i = y * self.ancho + x;
+                    if self.modo != Modo::Normal {
+                        self.especial(i, tinta.rgb, a.min(1.0), tinta.alfa, Mezcla::Normal);
+                        continue;
+                    }
+                    normal(&mut self.px[i], tinta.rgb, a.min(1.0) * tinta.alfa);
                 }
             }
         }
@@ -545,11 +592,21 @@ impl<'a> Banda<'a> {
         }
         {
             let mut b = Banda::new(self.x0 + x0, self.y0 + y0, w, h, &mut px);
+            b.modo = match self.modo {
+                Modo::Forma => Modo::Forma,
+                _ if g.lista.golpe => Modo::Golpe,
+                _ => Modo::Normal,
+            };
             if !g.aislado && g.lista.funde {
                 let mut f = Vec::with_capacity(w * h);
                 for y in y0..y1 {
                     let i = y * self.ancho;
                     match &self.fondo {
+                        // Dentro de un grupo knockout lo de debajo es lo que había al empezarlo.
+                        d if self.modo == Modo::Golpe => match d {
+                            None => f.resize(f.len() + w, [0.0; 4]),
+                            Some(d) => f.extend_from_slice(&d[i + x0..i + x1]),
+                        },
                         None => f.extend_from_slice(&self.px[i + x0..i + x1]),
                         Some(d) => f.extend(self.px[i + x0..i + x1].iter().zip(&d[i + x0..i + x1]).map(|(p, q)| {
                             std::array::from_fn::<f32, 4, _>(|k| p[k] + q[k] * (1.0 - p[3]))
@@ -558,6 +615,15 @@ impl<'a> Banda<'a> {
                 }
                 b.fondo = Some(f);
             }
+            b.ejecutar(t, &g.lista, None, None);
+            b.terminar(t);
+        }
+        // Qué parte de cada píxel cubre el grupo, si importa.
+        let mut forma = vec![];
+        if self.modo == Modo::Golpe {
+            forma.extend(px.iter().map(|p| [0.0, 0.0, 0.0, if g.capa.is_some() && p[3] > 0.0 { 1.0 } else { 0.0 }]));
+            let mut b = Banda::new(self.x0 + x0, self.y0 + y0, w, h, &mut forma);
+            b.modo = Modo::Forma;
             b.ejecutar(t, &g.lista, None, None);
             b.terminar(t);
         }
@@ -574,6 +640,11 @@ impl<'a> Banda<'a> {
                 }
                 let i = (y0 + y) * self.ancho + x;
                 let k = 1.0 / q[3];
+                if self.modo != Modo::Normal {
+                    let f = forma.get(y * w + x - x0).map_or(q[3], |f| f[3]).max(q[3]).min(1.0);
+                    self.especial(i, [q[0] * k, q[1] * k, q[2] * k], f, (q[3] / f).min(1.0) * a, g.mezcla);
+                    continue;
+                }
                 componer(&mut self.px[i], [q[0] * k, q[1] * k, q[2] * k], q[3] * a, g.mezcla, self.fondo.as_ref().map(|f| f[i]));
             }
         }
@@ -622,7 +693,7 @@ impl<'a> Banda<'a> {
             self.pintar(t, lista, &p.geo, m, &ti);
             return;
         }
-        if !fina && (lado < CELDA_GRANDE || p.alfa < 1.0) {
+        if !fina && (lado < CELDA_GRANDE || p.alfa < 1.0 || self.modo != Modo::Normal) {
             // En una banda SS veces más fina, y luego se promedia.
             for y in v.1..v.3 {
                 self.volcar(y);
@@ -650,7 +721,13 @@ impl<'a> Banda<'a> {
                     }
                     if s[3] > 0.0 {
                         let k = 1.0 / s[3];
-                        let a = s[3] / (SS * SS) as f32 * p.alfa;
+                        let f = s[3] / (SS * SS) as f32;
+                        if self.modo != Modo::Normal {
+                            let i = (v.1 + y) * self.ancho + x;
+                            self.especial(i, [s[0] * k, s[1] * k, s[2] * k], f, p.alfa, Mezcla::Normal);
+                            continue;
+                        }
+                        let a = f * p.alfa;
                         normal(&mut self.px[(v.1 + y) * self.ancho + x], [s[0] * k, s[1] * k, s[2] * k], a);
                     }
                 }
@@ -763,6 +840,7 @@ impl<'a> Banda<'a> {
     /// Ejecuta en orden las operaciones que tocan la banda `k` del lienzo.
     fn ejecutar_banda(&mut self, t: &mut Taller, listas: Listas, k: usize) {
         for (lista, indice) in listas.iter().map(|l| &**l) {
+            self.modo = if lista.golpe { Modo::Golpe } else { Modo::Normal };
             let pinta = indice.de(k);
             let mut j = 0;
             for e in &indice.estado {

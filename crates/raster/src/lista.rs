@@ -160,6 +160,8 @@ pub struct Lista {
     pub fija: bool,
     /// Si algún modo de fusión no es Normal.
     pub funde: bool,
+    /// Lista de un grupo *knockout*: cada pintura sustituye a las anteriores en vez de componerse con ellas.
+    pub golpe: bool,
     /// Bytes de lo que cuelga de las operaciones (listas y capas de los grupos).
     pub anidado: usize,
     /// Paths que quizá sean simples: el primero de sus `fines`, en orden, y sus vueltas cuando se miran.
