@@ -13,6 +13,12 @@ pub enum Texeles {
     Reales(Vec<Px>),
 }
 
+#[inline(always)]
+fn de_bytes(t: [u8; 4]) -> Px {
+    let [r, g, b, a] = t.map(|v| v as f32 * (1.0 / 255.0));
+    [r * a, g * a, b * a, a]
+}
+
 pub struct Nivel {
     pub ancho: usize,
     pub alto: usize,
@@ -25,10 +31,7 @@ impl Nivel {
     fn en(&self, x: usize, y: usize) -> Px {
         let i = y * self.ancho + x;
         match &self.t {
-            Texeles::Bytes(v) => {
-                let [r, g, b, a] = v[i].map(|v| v as f32 * (1.0 / 255.0));
-                [r * a, g * a, b * a, a]
-            }
+            Texeles::Bytes(v) => de_bytes(v[i]),
             Texeles::Reales(v) => v[i],
         }
     }
@@ -175,9 +178,24 @@ impl Pintor for Colocada {
 impl Colocada {
     /// Del nivel en el que un píxel pisa entre 0,75 y 1,5 texeles.
     fn bilineal(&self, x0: usize, y: usize, sal: &mut [Px]) {
+        // Con el tipo de los texeles ya sabido en cada bucle.
+        let n = &self.t.niveles[self.nivel_suave()];
+        match &n.t {
+            Texeles::Bytes(t) => self.interpolar(x0, y, sal, |i| de_bytes(t[i])),
+            Texeles::Reales(t) => self.interpolar(x0, y, sal, |i| t[i]),
+        }
+    }
+
+    fn nivel_suave(&self) -> usize {
         let m = &self.inv;
         let lado = m.a.hypot(m.b).max(m.c.hypot(m.d));
-        let k = ((lado / 1.5).log2().ceil().max(0.0) as usize).min(self.t.niveles.len() - 1);
+        ((lado / 1.5).log2().ceil().max(0.0) as usize).min(self.t.niveles.len() - 1)
+    }
+
+    #[inline(always)]
+    fn interpolar(&self, x0: usize, y: usize, sal: &mut [Px], en: impl Fn(usize) -> Px) {
+        let m = &self.inv;
+        let k = self.nivel_suave();
         let n = &self.t.niveles[k];
         let e = 1.0 / (1u64 << k) as f64;
         let (w, h) = (n.ancho as f64 - 1.0, n.alto as f64 - 1.0);
@@ -190,7 +208,8 @@ impl Colocada {
             let (a, b) = (u as usize, v as usize);
             let (fu, fv) = ((u - a as f64) as f32, (v - b as f64) as f32);
             let (c, d) = ((a + 1).min(n.ancho - 1), (b + 1).min(n.alto - 1));
-            let q = [n.en(a, b), n.en(c, b), n.en(a, d), n.en(c, d)];
+            let (b, d) = (b * n.ancho, d * n.ancho);
+            let q = [en(b + a), en(b + c), en(d + a), en(d + c)];
             let r = std::array::from_fn(|k| {
                 let (x, y) = (q[0][k] + (q[1][k] - q[0][k]) * fu, q[2][k] + (q[3][k] - q[2][k]) * fu);
                 x + (y - x) * fv

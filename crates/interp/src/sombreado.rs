@@ -1,6 +1,7 @@
 //! Sombreados (ISO 32000-1, 8.7.4.5) como pintores: un color por píxel.
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use funciones::Funcion;
 use raster::{Caja, Capa, Matriz, Pintor, Punto, Px, Reparto};
@@ -104,7 +105,7 @@ impl Sombreado {
         let m = if let Clase::Funcion(_, n) = &self.clase { m.tras(n) } else { *m };
         let inv = m.inversa()?;
         let fondo = self.fondo.filter(|_| con_fondo);
-        Some(Arc::new(Continuo { s: self.clone(), inv, fondo, capa }))
+        Some(Arc::new(Continuo { s: self.clone(), inv, fondo, capa, hechos: AtomicUsize::new(0), tabla: OnceLock::new() }))
     }
 }
 
@@ -114,6 +115,70 @@ struct Continuo {
     inv: Matriz,
     fondo: Option<[f32; 3]>,
     capa: Option<Capa>,
+    /// Píxeles calculados hasta que se hace la tabla.
+    hechos: AtomicUsize,
+    tabla: OnceLock<Option<Tabla>>,
+}
+
+/// Los colores de un sombreado axial o radial a lo largo de t, para no evaluar su función en cada píxel. Entre dos
+/// entradas se interpola solo donde se ha comprobado que el error no pasa de [`ERROR_TABLA`].
+struct Tabla {
+    /// El color al principio de cada intervalo, con un 1 si se puede interpolar en él, y lo que cambia a lo largo.
+    v: Vec<(Px, Px)>,
+    ini: f64,
+    por: f64,
+}
+
+const PASOS_TABLA: usize = 1024;
+/// Un cuarto de nivel de 8 bits.
+const ERROR_TABLA: f64 = 1.0 / 1024.0;
+/// Píxeles a partir de los que compensa.
+const MINIMO_TABLA: usize = 4096;
+
+impl Tabla {
+    fn new(s: &Sombreado) -> Option<Tabla> {
+        let (Clase::Axial(_, [a, b], _) | Clase::Radial(_, [a, b], _)) = s.clase else { return None };
+        let f = s.funcion.as_ref().filter(|_| b > a && s.espacio.es_lineal())?;
+        let cortes = f.trozos_curvos(a)?;
+        // Los extremos de los intervalos y, en medio, sus mitades.
+        let n = 2 * PASOS_TABLA + 1;
+        let paso = (b - a) / (2 * PASOS_TABLA) as f64;
+        let t: Vec<f64> = (0..n).map(|i| if i + 1 < n { a + paso * i as f64 } else { b }).collect();
+        let (mut c, mut px) = (Vec::new(), vec![[0.0; 4]; n]);
+        f.evaluar(n, &[t], &mut c);
+        s.espacio.rgb_lote(&c, &mut px);
+        // En la última entrada solo cae el final.
+        let mut v: Vec<(Px, Px)> = (0..=PASOS_TABLA)
+            .map(|i| {
+                let p = px[2 * i];
+                let q = if i < PASOS_TABLA { px[2 * i + 2] } else { p };
+                let vale = i == PASOS_TABLA
+                    || c.iter().all(|c| ((c[2 * i] + c[2 * i + 2]) / 2.0 - c[2 * i + 1]).abs() <= ERROR_TABLA / 2.0);
+                ([p[0], p[1], p[2], vale as u8 as f32], [q[0] - p[0], q[1] - p[1], q[2] - p[2], 0.0])
+            })
+            .collect();
+        let por = PASOS_TABLA as f64 / (b - a);
+        for x in cortes {
+            // Por si el redondeo lo deja al otro lado, también los de al lado.
+            let i = ((x - a) * por).floor().clamp(-2.0, PASOS_TABLA as f64 + 1.0) as i64;
+            for (j, v) in v.iter_mut().enumerate() {
+                if (j as i64 - i).abs() <= 1 {
+                    v.0[3] = 0.0;
+                }
+            }
+        }
+        Some(Tabla { v, ini: a, por })
+    }
+
+    /// El color en `t`; con alfa 0 si ahí no se puede interpolar.
+    #[inline(always)]
+    fn color(&self, t: f64) -> Px {
+        let x = ((t - self.ini) * self.por) as f32;
+        let i = x as usize;
+        let Some((a, d)) = self.v.get(i) else { return [0.0; 4] };
+        let f = x - i as f32;
+        std::array::from_fn(|k| a[k] + d[k] * f)
+    }
 }
 
 impl Pintor for Continuo {
@@ -165,32 +230,59 @@ impl Continuo {
 
     fn calcular(&self, x0: usize, y0: usize, ancho: usize, alto: usize, sal: &mut [Px]) {
         let total = ancho * alto;
+        let tabla = match self.tabla.get() {
+            Some(t) => t.as_ref(),
+            None if self.hechos.fetch_add(total, Ordering::Relaxed) < MINIMO_TABLA => None,
+            None => self.tabla.get_or_init(|| Tabla::new(&self.s)).as_ref(),
+        };
+        if tabla.is_some() {
+            sal.fill([0.0; 4]);
+        }
         // Solo se evalúan los píxeles que caen dentro.
         let mut donde: Vec<u32> = Vec::with_capacity(total);
         let dos = matches!(self.s.clase, Clase::Funcion(..));
         let mut ent = vec![Vec::with_capacity(total); if dos { 2 } else { 1 }];
+        let mut ts = vec![f64::NAN; if dos { 0 } else { ancho }];
         for fy in 0..alto {
             let y = (y0 + fy) as f64 + 0.5;
             let base = fy * ancho;
-            for i in 0..ancho {
-                let p = self.inv.aplicar(Punto::new((x0 + i) as f64 + 0.5, y));
-                let t = match &self.s.clase {
-                    Clase::Funcion(d, _) => {
+            let punto = |i: usize| self.inv.aplicar(Punto::new((x0 + i) as f64 + 0.5, y));
+            let d = match &self.s.clase {
+                Clase::Funcion(d, _) => {
+                    for i in 0..ancho {
+                        let p = punto(i);
                         if p.x >= d[0] && p.x <= d[1] && p.y >= d[2] && p.y <= d[3] {
                             ent[0].push(p.x);
                             ent[1].push(p.y);
                             donde.push((base + i) as u32);
                         }
+                    }
+                    continue;
+                }
+                Clase::Axial(c, d, e) => {
+                    axial(c, e, punto, &mut ts);
+                    d
+                }
+                Clase::Radial(c, d, e) => {
+                    radial(c, e, punto, &mut ts);
+                    d
+                }
+                Clase::Malla(_) => continue,
+            };
+            for (i, t) in ts.iter().enumerate() {
+                if t.is_nan() {
+                    continue;
+                }
+                let t = d[0] + t * (d[1] - d[0]);
+                if let Some(b) = tabla {
+                    let c = b.color(t);
+                    if c[3] == 1.0 {
+                        sal[base + i] = c;
                         continue;
                     }
-                    Clase::Axial(c, d, e) => axial(c, e, p).map(|t| d[0] + t * (d[1] - d[0])),
-                    Clase::Radial(c, d, e) => radial(c, e, p).map(|t| d[0] + t * (d[1] - d[0])),
-                    Clase::Malla(_) => None,
-                };
-                if let Some(t) = t {
-                    ent[0].push(t);
-                    donde.push((base + i) as u32);
                 }
+                ent[0].push(t);
+                donde.push((base + i) as u32);
             }
         }
         let mut comps = Vec::new();
@@ -198,62 +290,70 @@ impl Continuo {
             Some(f) if !donde.is_empty() => f.evaluar(donde.len(), &ent, &mut comps),
             _ => comps = ent,
         }
+        if donde.is_empty() && tabla.is_some() {
+            return;
+        }
         if donde.len() == sal.len() {
             return self.s.espacio.rgb_lote(&comps, sal);
         }
         let mut cols = vec![[0.0; 4]; donde.len()];
         self.s.espacio.rgb_lote(&comps, &mut cols);
-        sal.fill([0.0; 4]);
+        if tabla.is_none() {
+            sal.fill([0.0; 4]);
+        }
         for (&i, c) in donde.iter().zip(cols) {
             sal[i as usize] = c;
         }
     }
 }
 
-fn axial(c: &[f64; 4], prolonga: &[bool; 2], p: Punto) -> Option<f64> {
+/// La `s` de cada punto de una fila a lo largo del eje, entre 0 y 1; NaN donde no se pinta.
+fn axial(c: &[f64; 4], prolonga: &[bool; 2], punto: impl Fn(usize) -> Punto, sal: &mut [f64]) {
     let (dx, dy) = (c[2] - c[0], c[3] - c[1]);
     let l = dx * dx + dy * dy;
-    if l == 0.0 {
-        return None;
-    }
-    let t = ((p.x - c[0]) * dx + (p.y - c[1]) * dy) / l;
-    if t < 0.0 {
-        prolonga[0].then_some(0.0)
-    } else if t > 1.0 {
-        prolonga[1].then_some(1.0)
-    } else {
-        Some(t)
+    let vale = dentro(prolonga);
+    for (i, s) in sal.iter_mut().enumerate() {
+        let p = punto(i);
+        // Con los dos extremos en el mismo sitio sale infinito o NaN, y no se pinta.
+        *s = vale(((p.x - c[0]) * dx + (p.y - c[1]) * dy) / l);
     }
 }
 
-/// La circunferencia de mayor t que pasa por el punto, de las que valen.
-fn radial(c: &[f64; 6], prolonga: &[bool; 2], p: Punto) -> Option<f64> {
+/// Lleva `s` al intervalo [0, 1] si el sombreado se prolonga por ese lado; si no, NaN.
+#[inline(always)]
+fn dentro(prolonga: &[bool; 2]) -> impl Fn(f64) -> f64 {
+    let ini = if prolonga[0] { -f64::MAX } else { 0.0 };
+    let fin = if prolonga[1] { f64::MAX } else { 1.0 };
+    move |s| if (s >= ini) & (s <= fin) { s.clamp(0.0, 1.0) } else { f64::NAN }
+}
+
+/// Lo mismo con la circunferencia de mayor `s` que pasa por cada punto, de las que valen.
+fn radial(c: &[f64; 6], prolonga: &[bool; 2], punto: impl Fn(usize) -> Punto, sal: &mut [f64]) {
     let [x0, y0, r0, x1, y1, r1] = *c;
     let (dx, dy, dr) = (x1 - x0, y1 - y0, r1 - r0);
-    let (px, py) = (p.x - x0, p.y - y0);
     // |p − s·d| = r0 + s·dr
     let a = dx * dx + dy * dy - dr * dr;
-    let b = px * dx + py * dy + r0 * dr;
-    let k = px * px + py * py - r0 * r0;
-    let vale = |s: f64| {
-        if !s.is_finite() || r0 + s * dr < 0.0 {
-            None
-        } else if s < 0.0 {
-            prolonga[0].then_some(0.0)
-        } else if s > 1.0 {
-            prolonga[1].then_some(1.0)
-        } else {
-            Some(s)
-        }
+    let dentro = dentro(prolonga);
+    let vale = |s: f64| if r0 + s * dr >= 0.0 { dentro(s) } else { f64::NAN };
+    let coefs = |i: usize| {
+        let p = punto(i);
+        let (px, py) = (p.x - x0, p.y - y0);
+        (px * dx + py * dy + r0 * dr, px * px + py * py - r0 * r0)
     };
     if a.abs() <= 1e-12 * (dx * dx + dy * dy + dr * dr) {
-        return vale(k / (2.0 * b));
+        for (i, s) in sal.iter_mut().enumerate() {
+            let (b, k) = coefs(i);
+            *s = vale(k / (2.0 * b));
+        }
+        return;
     }
-    let q = b * b - a * k;
-    if q < 0.0 {
-        return None;
+    // La raíz mayor es la de +√ si a > 0.
+    let signo = a.signum();
+    for (i, s) in sal.iter_mut().enumerate() {
+        let (b, k) = coefs(i);
+        // Sin solución la raíz es NaN, y las dos lo son.
+        let q = (b * b - a * k).sqrt() * signo;
+        let (mayor, menor) = (vale((b + q) / a), vale((b - q) / a));
+        *s = if mayor.is_nan() { menor } else { mayor };
     }
-    let q = q.sqrt();
-    let (s, t) = ((b + q) / a, (b - q) / a);
-    vale(s.max(t)).or_else(|| vale(s.min(t)))
 }

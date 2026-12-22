@@ -123,6 +123,48 @@ impl Funcion {
         }
     }
 
+    /// Si a partir de `desde` es a trozos una exponencial, de una entrada y con salidas entre 0 y 1: dónde cambia de trozo.
+    /// Dentro de cada uno, cada salida es monótona y se curva siempre hacia el mismo lado, así que entre dos puntos
+    /// se aparta de la cuerda como mucho el doble que en el medio.
+    pub fn trozos_curvos(&self, desde: f64) -> Option<Vec<f64>> {
+        let (&[(d0, d1)], true) = (&self.dominio[..], self.rango.iter().all(|r| r.0 <= 0.0 && r.1 >= 1.0)) else {
+            return None;
+        };
+        // Fuera del dominio vale lo que en su borde.
+        let mut v = vec![d0, d1];
+        match &self.clase {
+            Clase::Exponencial { c0, c1, .. } => {
+                let bien = |v: &f64| (0.0..=1.0).contains(v);
+                if desde.max(d0) < 0.0 || !c0.iter().chain(c1).all(bien) {
+                    return None;
+                }
+            }
+            Clase::Tramos { funciones, limites, codifica } => {
+                for (k, f) in funciones.iter().enumerate() {
+                    let (e0, e1) = codifica.get(k).copied().unwrap_or((0.0, 1.0));
+                    let (e0, e1) = (e0.min(e1), e0.max(e1));
+                    // Las de dentro, de un solo trozo.
+                    if !matches!(f.clase, Clase::Exponencial { .. }) || f.dominio.first().is_none_or(|d| e0 < d.0 || e1 > d.1) {
+                        return None;
+                    }
+                    f.trozos_curvos(e0)?;
+                }
+                v.extend(limites);
+            }
+            Clase::Varias(f) => {
+                for f in f {
+                    // Las de dentro son de una salida cada una, y no llevan otras varias dentro.
+                    if matches!(f.clase, Clase::Varias(_)) {
+                        return None;
+                    }
+                    v.extend(f.trozos_curvos(desde)?);
+                }
+            }
+            _ => return None,
+        }
+        Some(v)
+    }
+
     /// Un solo punto.
     pub fn en(&self, x: &[f64]) -> Vec<f64> {
         let ent: Vec<Vec<f64>> = x.iter().map(|&v| vec![v]).collect();
