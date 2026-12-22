@@ -174,6 +174,12 @@ fn libre(f: &Formato, datos: &[u8]) -> Malla {
     m
 }
 
+/// `n` ceros, que no se tocan hasta que se usan. `None` si no hay memoria.
+fn ceros<T: Default + Copy>(n: usize) -> Option<Vec<T>> {
+    Vec::<T>::new().try_reserve_exact(n).ok()?;
+    Some(vec![T::default(); n])
+}
+
 /// Tipo 5: todos los vértices miden lo mismo, así que se leen por trozos en paralelo.
 fn reticula(f: &Formato, datos: &[u8], ancho: usize, reparto: Reparto) -> Option<Malla> {
     let por = (2 * f.bc + f.nc * f.bk).div_ceil(8);
@@ -182,12 +188,7 @@ fn reticula(f: &Formato, datos: &[u8], ancho: usize, reparto: Reparto) -> Option
     if n > TOPE_VERTICES {
         return None;
     }
-    let mut pos: Vec<[f32; 2]> = Vec::new();
-    let mut col: Vec<f32> = Vec::new();
-    pos.try_reserve_exact(n).ok()?;
-    col.try_reserve_exact(n * f.nc).ok()?;
-    pos.resize(n, [0.0; 2]);
-    col.resize(n * f.nc, 0.0);
+    let (mut pos, mut col): (Vec<[f32; 2]>, Vec<f32>) = (ceros(n)?, ceros(n * f.nc)?);
     const TROZO: usize = 1 << 16;
     {
         let trozos: Vec<_> =
@@ -431,9 +432,18 @@ impl Malla {
         reparto: Reparto,
     ) -> Option<Capa> {
         // Solo lo que toca la malla.
-        let c = self.pos.iter().fold([f32::MAX, f32::MAX, f32::MIN, f32::MIN], |c, p| {
-            [c[0].min(p[0]), c[1].min(p[1]), c[2].max(p[0]), c[3].max(p[1])]
+        const TROZO: usize = 1 << 16;
+        let nada = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+        let cajas: Vec<Mutex<[f32; 4]>> = self.pos.chunks(TROZO).map(|_| Mutex::new(nada)).collect();
+        reparto(cajas.len(), &|i| {
+            let trozo = &self.pos[i * TROZO..self.pos.len().min((i + 1) * TROZO)];
+            let c = trozo.iter().fold(nada, |c, p| [c[0].min(p[0]), c[1].min(p[1]), c[2].max(p[0]), c[3].max(p[1])]);
+            if let Ok(mut s) = cajas[i].lock() {
+                *s = c;
+            }
         });
+        let cajas = cajas.into_iter().filter_map(|c| c.into_inner().ok());
+        let c = cajas.fold(nada, |c, d| [c[0].min(d[0]), c[1].min(d[1]), c[2].max(d[2]), c[3].max(d[3])]);
         let c = c.map(f64::from);
         let c = Caja::new(c[0], c[1], c[2], c[3]).por(m);
         let corta = |a: f64, b: f64, ini: usize, n: usize| {
@@ -448,10 +458,7 @@ impl Malla {
             return Some(capa);
         }
         // Vértices en enteros: con las mismas coordenadas a los dos lados, las aristas casan.
-        const TROZO: usize = 1 << 16;
-        let mut pos: Vec<[i32; 2]> = Vec::new();
-        pos.try_reserve_exact(self.pos.len()).ok()?;
-        pos.resize(self.pos.len(), [0; 2]);
+        let mut pos: Vec<[i32; 2]> = ceros(self.pos.len())?;
         {
             let k = SS as f64 * UNIDAD;
             let fijo = |v: f64| (v * k).round().clamp(-(1 << 29) as f64, (1 << 29) as f64) as i32;

@@ -24,6 +24,8 @@ const TROZO: usize = 1 << 19;
 const TROZO_MINIMO: usize = 1 << 17;
 /// Entrada de cada trozo en [`FlateParalelo::tuberia`]: que lo que sale quepa en la caché de un hilo.
 const PIEZA: usize = 1 << 18;
+/// Lo que se reserva de más, como mucho, al leer un stream entero.
+const MARGEN_ENTERO: u128 = 256 << 20;
 /// Lo que se lee de más de cada vez para acabar el último bloque.
 const EXTRA: usize = 1 << 17;
 /// Sitio para la salida de un trozo con el que se empieza.
@@ -294,6 +296,8 @@ pub struct FlateParalelo {
     malas: u32,
     /// Dónde empieza cada pieza de la última [`Self::tuberia`].
     previos: Vec<(u64, Vec<u8>)>,
+    /// Si va a ir todo a un solo búfer.
+    entero: bool,
     serie: Option<Flate<Resto>>,
 }
 
@@ -331,8 +335,14 @@ impl FlateParalelo {
             acabado: false,
             malas: 0,
             previos: vec![],
+            entero: false,
             serie: None,
         })
+    }
+
+    /// Avisa de que se va a leer todo seguido y a un solo búfer, para reservarlo de una vez.
+    pub fn se_lee_entero(&mut self) {
+        self.entero = true;
     }
 
     /// Si se puede llamar a [`Self::tuberia`].
@@ -501,7 +511,14 @@ impl FlateParalelo {
             }
             i += 1;
         }
-        alargar(sal, desde, desde + total);
+        let mut largo = desde + total;
+        if self.entero && sal.capacity() < largo {
+            // Lo que faltará si lo demás se comprime como esto: sin tocarla, la memoria de más no cuesta.
+            let (usados, quedan) = (self.bit / 8 - base, self.largo.saturating_sub(self.bit / 8));
+            let faltara = total as u128 * quedan as u128 / usados.max(1) as u128;
+            largo += faltara.min(MARGEN_ENTERO) as usize;
+        }
+        alargar(sal, desde, largo);
         let mut resto = &mut sal[desde..desde + total];
         let mut partes = Vec::new();
         for b in &buenos {

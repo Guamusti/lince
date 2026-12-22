@@ -170,18 +170,28 @@ impl Origen for Propio {
     }
 }
 
-/// Lee un origen entero a memoria, con un tope de bytes (para tests y objetos pequeños).
+/// Lee un origen entero a memoria, con un tope de bytes.
 pub fn leer_todo(o: &mut dyn Origen, tope: usize) -> Result<Vec<u8>, ErrorFiltro> {
     let mut sal = Vec::new();
-    let mut buf = [0u8; 16 * 1024];
+    let mut n = 0;
+    if let Some(f) = o.en_paralelo() {
+        f.se_lee_entero();
+    }
     loop {
-        let n = o.leer(&mut buf)?;
-        if n == 0 {
-            return Ok(sal);
+        // Cada vez más: lo que se lee entero suele ser corto.
+        let quiere = n.clamp(4 << 10, 4 << 20).min((tope - n).saturating_add(1));
+        let k = o.anexar(&mut sal, n, quiere)?;
+        if k == 0 {
+            break;
         }
-        if sal.len() + n > tope {
+        n += k;
+        if n > tope {
             return Err(ErrorFiltro(format!("el stream pasa del tope de {tope} bytes")));
         }
-        sal.extend_from_slice(&buf[..n]);
     }
+    sal.truncate(n);
+    if sal.capacity() / 2 > n {
+        sal.shrink_to_fit();
+    }
+    Ok(sal)
 }
