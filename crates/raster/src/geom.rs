@@ -39,22 +39,28 @@ impl Caja {
         self.x1 = self.x1.max(p.x);
         self.y1 = self.y1.max(p.y);
     }
+    #[inline]
     pub fn es_vacia(&self) -> bool {
         // Escrito así para que un NaN cuente como vacía.
         !(self.x0 <= self.x1 && self.y0 <= self.y1)
     }
+    #[inline]
     pub fn cortar(&self, o: &Caja) -> Caja {
         Caja { x0: self.x0.max(o.x0), y0: self.y0.max(o.y0), x1: self.x1.min(o.x1), y1: self.y1.min(o.y1) }
     }
+    #[inline]
     pub fn unir(&self, o: &Caja) -> Caja {
         Caja { x0: self.x0.min(o.x0), y0: self.y0.min(o.y0), x1: self.x1.max(o.x1), y1: self.y1.max(o.y1) }
     }
+    #[inline]
     pub fn crecer(&self, d: f64) -> Caja {
         Caja { x0: self.x0 - d, y0: self.y0 - d, x1: self.x1 + d, y1: self.y1 + d }
     }
+    #[inline]
     pub fn toca(&self, o: &Caja) -> bool {
         self.x0 <= o.x1 && o.x0 <= self.x1 && self.y0 <= o.y1 && o.y0 <= self.y1
     }
+    #[inline]
     pub fn contiene(&self, o: &Caja) -> bool {
         self.x0 <= o.x0 && self.y0 <= o.y0 && self.x1 >= o.x1 && self.y1 >= o.y1
     }
@@ -151,18 +157,27 @@ impl Matriz {
     }
 
     /// Cuánto agranda como mucho una longitud (norma espectral).
+    #[inline]
     pub fn escala_max(&self) -> f64 {
+        if self.b == 0.0 && self.c == 0.0 && self.a.is_finite() && self.d.is_finite() {
+            return self.a.abs().max(self.d.abs());
+        }
+        if self.a == 0.0 && self.d == 0.0 && self.b.is_finite() && self.c.is_finite() {
+            return self.b.abs().max(self.c.abs());
+        }
         let (e, f) = ((self.a + self.d) * 0.5, (self.a - self.d) * 0.5);
         let (g, h) = ((self.b + self.c) * 0.5, (self.b - self.c) * 0.5);
         e.hypot(h) + f.hypot(g)
     }
 
     /// Escala media: raíz del factor de área.
+    #[inline]
     pub fn escala_media(&self) -> f64 {
         self.det().abs().sqrt()
     }
 
     /// Giro y escala uniforme, sin sesgo (con o sin reflejo).
+    #[inline]
     pub fn es_semejanza(&self) -> bool {
         let e = 1e-9 * (self.a.abs() + self.b.abs() + self.c.abs() + self.d.abs());
         ((self.a - self.d).abs() <= e && (self.b + self.c).abs() <= e)
@@ -170,6 +185,7 @@ impl Matriz {
     }
 
     /// `m` aplicada primero y luego `self`: es lo que hace `cm` con la CTM (CTM' = m × CTM).
+    #[inline]
     pub fn tras(&self, m: &Matriz) -> Matriz {
         Matriz {
             a: m.a * self.a + m.b * self.c,

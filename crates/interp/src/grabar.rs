@@ -116,14 +116,16 @@ impl Destino {
     }
 }
 
-/// Graba un recorte. Si el path no tiene área, recorta todo.
-pub fn grabar_recorte(l: &mut Lista, t: &Trayecto, regla: Regla) {
-    let g = l.geo(t, regla).or_else(|| {
-        let mut nada = Trayecto::new();
-        nada.poligono([Punto::default(); 4]);
-        l.geo(&nada, regla)
-    });
-    if let Some(g) = g {
+/// Graba un recorte y devuelve su geometría. Si el path no tiene área, recorta todo y devuelve `None`.
+pub fn grabar_recorte(l: &mut Lista, t: &Trayecto, regla: Regla) -> Option<Geo> {
+    if let Some(g) = l.geo(t, regla) {
+        l.ops.push(Op::Recortar(g));
+        return Some(g);
+    }
+    let mut nada = Trayecto::new();
+    nada.poligono([Punto::default(); 4]);
+    if let Some(g) = l.geo(&nada, regla) {
         l.ops.push(Op::Recortar(g));
     }
+    None
 }

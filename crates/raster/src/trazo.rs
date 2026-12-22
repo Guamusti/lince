@@ -48,6 +48,8 @@ pub struct Taller {
     pieza: Vec<Punto>,
     pts: Vec<Punto>,
     idx: Vec<usize>,
+    g_pts: Vec<Punto>,
+    g_suaves: Vec<bool>,
 }
 
 struct Trazador<'a> {
@@ -62,11 +64,20 @@ struct Trazador<'a> {
     izq: &'a mut Vec<Punto>,
     der: &'a mut Vec<Punto>,
     pieza: &'a mut Vec<Punto>,
+    g_pts: &'a mut Vec<Punto>,
+    g_suaves: &'a mut Vec<bool>,
     sal: &'a mut Trayecto,
 }
 
+#[inline]
 fn mas(a: Punto, b: Punto, k: f64) -> Punto {
     Punto::new(a.x + b.x * k, a.y + b.y * k)
+}
+
+#[inline]
+fn largo(dx: f64, dy: f64) -> f64 {
+    let s = dx * dx + dy * dy;
+    if s > 1e-200 && s < 1e200 { s.sqrt() } else { dx.hypot(dy) }
 }
 
 impl Trazador<'_> {
@@ -155,11 +166,11 @@ impl Trazador<'_> {
         }
         let (r, esc, pluma) = (self.r, self.esc, self.pluma);
         let tramos = if cerrado { n } else { n - 1 };
-        let dir = |i: usize| {
-            let (a, b) = (pts[i % n], pts[(i + 1) % n]);
+        let dir = |a: Punto, b: Punto| {
             let (dx, dy) = (b.x - a.x, b.y - a.y);
-            let l = dx.hypot(dy);
-            (Punto::new(dx / l, dy / l), l)
+            let l = largo(dx, dy);
+            let inv = 1.0 / l;
+            (Punto::new(dx * inv, dy * inv), l)
         };
         // Desplazamiento del vértice entre los tramos i e i+1 si la tira puede doblar sin cortarse.
         let doblar = |u: Punto, lu: f64, v: Punto, lv: f64, suave: bool| -> Option<Punto> {
@@ -169,22 +180,24 @@ impl Trazador<'_> {
                 return None;
             }
             let c = c2.sqrt();
+            let inv_c = 1.0 / c;
             let tan = ((1.0 - c2).max(0.0) / c2).sqrt();
             if r * tan > 0.5 * lu.min(lv) {
                 return None; // el lado de dentro se daría la vuelta
             }
-            let pico = r * (1.0 / c - 1.0) * esc;
-            let inglete = pluma.union == Union::Inglete && 1.0 / c <= pluma.limite_inglete;
+            let pico = r * (inv_c - 1.0) * esc;
+            let inglete = pluma.union == Union::Inglete && inv_c <= pluma.limite_inglete;
             if !(inglete || pico < TOL || (suave && pico < 4.0 * TOL)) {
                 return None;
             }
             // Normal a la izquierda del avance, en el vértice.
-            Some(Punto::new(-(u.y + v.y) * 0.5 / c2 * r, (u.x + v.x) * 0.5 / c2 * r))
+            let k = 0.5 * r / c2;
+            Some(Punto::new(-(u.y + v.y) * k, (u.x + v.x) * k))
         };
-        let (d0, l0) = dir(0);
+        let (d0, l0) = dir(pts[0], pts[1]);
         let normal = |d: Punto| Punto::new(-d.y * r, d.x * r);
         let cierre = if cerrado {
-            let (dn, ln) = dir(n - 1);
+            let (dn, ln) = dir(pts[n - 1], pts[0]);
             doblar(dn, ln, d0, l0, suaves(0))
         } else {
             None
@@ -199,7 +212,8 @@ impl Trazador<'_> {
         }
         let (mut u, mut lu) = (d0, l0);
         for i in 1..=tramos {
-            let p = pts[i % n];
+            let idx = if i == n { 0 } else { i };
+            let p = pts[idx];
             let ultimo = i == tramos;
             if ultimo && !cerrado {
                 let q = mas(p, u, ext);
@@ -209,7 +223,12 @@ impl Trazador<'_> {
                 self.remate(p, u);
                 break;
             }
-            let (v, lv) = if ultimo { (d0, l0) } else { dir(i) };
+            let (v, lv) = if ultimo {
+                (d0, l0)
+            } else {
+                let sig = if i + 1 == n { pts[0] } else { pts[i + 1] };
+                dir(p, sig)
+            };
             let dob = if ultimo { cierre } else { doblar(u, lu, v, lv, suaves(i)) };
             if let Some(o) = dob {
                 self.izq.push(mas(p, o, 1.0));
@@ -221,7 +240,7 @@ impl Trazador<'_> {
                 self.izq.push(mas(p, normal(u), 1.0));
                 self.der.push(mas(p, normal(u), -1.0));
                 self.cortar_tira();
-                self.union(p, u, v, suaves(i % n));
+                self.union(p, u, v, suaves(idx));
                 if !ultimo {
                     self.izq.push(mas(p, normal(v), 1.0));
                     self.der.push(mas(p, normal(v), -1.0));
@@ -264,9 +283,11 @@ impl Trazador<'_> {
         let margen = self.r * self.pluma.limite_inglete.clamp(1.5, 16.0);
         let tramos = if cerrado { n } else { n - 1 };
         for i in 0..tramos {
-            let (a, b) = (pts[i], pts[(i + 1) % n]);
-            let l = (b.x - a.x).hypot(b.y - a.y);
-            let d = Punto::new((b.x - a.x) / l, (b.y - a.y) / l);
+            let (a, b) = (pts[i], pts[if i + 1 == n { 0 } else { i + 1 }]);
+            let (dx, dy) = (b.x - a.x, b.y - a.y);
+            let l = largo(dx, dy);
+            let inv = 1.0 / l;
+            let d = Punto::new(dx * inv, dy * inv);
             let mut s = 0.0;
             // Parte del tramo cerca de lo visible: lo demás se salta avanzando la fase.
             let (mut va, mut vb) = (0.0, l);
@@ -353,9 +374,15 @@ impl Trazador<'_> {
             caja.meter(p.0);
         }
         if !act.is_empty() && caja.crecer(self.r * 1.5).toca(&self.visible) {
-            let pts: Vec<Punto> = act.iter().map(|p| p.0).collect();
-            let s: Vec<bool> = act.iter().map(|p| p.1).collect();
+            let mut pts = std::mem::take(self.g_pts);
+            let mut s = std::mem::take(self.g_suaves);
+            pts.clear();
+            s.clear();
+            pts.extend(act.iter().map(|p| p.0));
+            s.extend(act.iter().map(|p| p.1));
             self.sub(&pts, &|i| s[i], false);
+            *self.g_pts = pts;
+            *self.g_suaves = s;
         }
         act.clear();
     }
@@ -397,23 +424,28 @@ pub fn trazar(
         None => *visible,
     };
 
-    let mut g: Vec<f64> = pluma.guiones.iter().map(|v| v.max(0.0) * k).collect();
-    if g.len() % 2 == 1 {
-        g.extend_from_within(..);
-    }
-    let periodo: f64 = g.iter().sum();
+    let mut g: Vec<f64> = Vec::new();
+    let mut periodo = 0.0;
     let mut factor = 1.0;
-    let mut usa_guiones = periodo > 0.0 && periodo.is_finite();
+    let mut usa_guiones = false;
+    if !pluma.guiones.is_empty() {
+        g = pluma.guiones.iter().map(|v| v.max(0.0) * k).collect();
+        if g.len() % 2 == 1 {
+            g.extend_from_within(..);
+        }
+        periodo = g.iter().sum();
+        usa_guiones = periodo > 0.0 && periodo.is_finite();
+    }
     if usa_guiones {
-        let mut largo = 0.0;
+        let mut tot = 0.0;
         for &(i, f, _) in &t.subs[subs.clone()] {
             let pts = &t.puntos[i..f];
             for w in pts.windows(2) {
-                largo += (w[1].x - w[0].x).hypot(w[1].y - w[0].y).min(1e5);
+                tot += largo(w[1].x - w[0].x, w[1].y - w[0].y).min(1e5);
             }
         }
         let p_px = periodo * esc;
-        if p_px < PERIODO_MIN || largo / p_px * (g.len() as f64) > TOPE_GUIONES {
+        if p_px < PERIODO_MIN || tot / p_px * (g.len() as f64) > TOPE_GUIONES {
             // Los remates redondo y cuadrado alargan cada guion medio grosor por lado.
             let extra = if pluma.remate == Remate::Plano { 0.0 } else { 2.0 * r };
             let tinta: f64 = g.chunks(2).map(|c| c[0] + extra.min(c[1])).sum();
@@ -421,12 +453,19 @@ pub fn trazar(
             usa_guiones = false;
         }
     }
-    let pl = Pluma { fase: pluma.fase * k, guiones: vec![], ..pluma.clone() };
-    let Taller { izq, der, pieza, pts, idx } = taller;
+    let pl = Pluma {
+        grosor: pluma.grosor,
+        remate: pluma.remate,
+        union: pluma.union,
+        limite_inglete: pluma.limite_inglete,
+        guiones: Vec::new(),
+        fase: pluma.fase * k,
+    };
+    let Taller { izq, der, pieza, pts, idx, g_pts, g_suaves } = taller;
     izq.clear();
     der.clear();
     pieza.clear();
-    let mut tz = Trazador { r, esc, pluma: &pl, vuelta, visible, izq, der, pieza, sal };
+    let mut tz = Trazador { r, esc, pluma: &pl, vuelta, visible, izq, der, pieza, g_pts, g_suaves, sal };
     for &(ini, fin, cerrado) in &t.subs[subs] {
         pts.clear();
         idx.clear();

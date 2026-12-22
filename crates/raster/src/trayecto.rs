@@ -77,8 +77,9 @@ impl Trayecto {
             return;
         };
         // Fórmula de Wang: n segmentos bastan para un error ≤ TOLERANCIA.
-        let dd = |a: Punto, b: Punto, c: Punto| (a.x - 2.0 * b.x + c.x).powi(2) + (a.y - 2.0 * b.y + c.y).powi(2);
-        let m2 = dd(p0, p1, p2).max(dd(p1, p2, p3));
+        let (dx1, dy1) = (p0.x - 2.0 * p1.x + p2.x, p0.y - 2.0 * p1.y + p2.y);
+        let (dx2, dy2) = (p1.x - 2.0 * p2.x + p3.x, p1.y - 2.0 * p2.y + p3.y);
+        let m2 = (dx1 * dx1 + dy1 * dy1).max(dx2 * dx2 + dy2 * dy2);
         if 0.75 * 0.75 * m2 <= TOLERANCIA * TOLERANCIA {
             self.puntos.push(p3); // un solo segmento
             return;
@@ -86,18 +87,24 @@ impl Trayecto {
         let m = m2.sqrt();
         let n = (0.75 * m / TOLERANCIA).sqrt().ceil();
         let n = if n.is_finite() { n.clamp(1.0, TOPE_SEGMENTOS) as usize } else { 1 };
+        self.puntos.reserve(n);
         if n > 1 {
             self.suaves.resize(self.puntos.len(), false);
             self.suaves.resize(self.puntos.len() + n - 1, true);
-        }
-        for i in 1..n {
-            let t = i as f64 / n as f64;
-            let u = 1.0 - t;
-            let (a, b, c, d) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t);
-            self.puntos.push(Punto::new(
-                a * p0.x + b * p1.x + c * p2.x + d * p3.x,
-                a * p0.y + b * p1.y + c * p2.y + d * p3.y,
-            ));
+            let inv = 1.0 / n as f64;
+            let ax = -p0.x + 3.0 * (p1.x - p2.x) + p3.x;
+            let bx = 3.0 * (p0.x - 2.0 * p1.x + p2.x);
+            let cx = 3.0 * (p1.x - p0.x);
+            let ay = -p0.y + 3.0 * (p1.y - p2.y) + p3.y;
+            let by = 3.0 * (p0.y - 2.0 * p1.y + p2.y);
+            let cy = 3.0 * (p1.y - p0.y);
+            for i in 1..n {
+                let t = i as f64 * inv;
+                self.puntos.push(Punto::new(
+                    ((ax * t + bx) * t + cx) * t + p0.x,
+                    ((ay * t + by) * t + cy) * t + p0.y,
+                ));
+            }
         }
         self.puntos.push(p3);
     }

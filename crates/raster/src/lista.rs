@@ -177,9 +177,9 @@ fn es_convexo(p: &[Punto]) -> bool {
     let (mut ux, mut uy) = (0.0f64, 0.0f64);
     let (mut px, mut py) = (0.0f64, 0.0f64); // primer sentido
     let mut ant = Punto::new(p[0].x - p[n - 1].x, p[0].y - p[n - 1].y);
-    for i in 0..n {
-        let q = p[(i + 1) % n];
-        let d = Punto::new(q.x - p[i].x, q.y - p[i].y);
+    for (i, &a) in p.iter().enumerate() {
+        let q = p.get(i + 1).copied().unwrap_or(p[0]);
+        let d = Punto::new(q.x - a.x, q.y - a.y);
         if d.x == 0.0 && d.y == 0.0 {
             continue;
         }

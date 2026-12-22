@@ -296,9 +296,10 @@ impl<'a> Interprete<'a> {
             self.destino.lista.ops.push(Op::Guardar);
             self.grabado = true;
         }
-        grabar_recorte(&mut self.destino.lista, t, regla);
-        self.estado.visible = self.estado.visible.cortar(&t.caja());
-        self.estado.recto &= t.es_rectangulo();
+        let g = grabar_recorte(&mut self.destino.lista, t, regla);
+        let caja = g.map_or(Caja::VACIA, |g| g.caja);
+        self.estado.visible = self.estado.visible.cortar(&caja);
+        self.estado.recto &= g.is_some_and(|g| g.forma == raster::Forma::Rect) && t.es_rectangulo();
         if self.destino.lista.ops.len().is_multiple_of(256) {
             self.destino.revisar(self.reparto)?;
         }
@@ -344,7 +345,10 @@ impl<'a> Interprete<'a> {
     fn punto_suelto(&mut self, c: Punto) -> Resultado<bool> {
         let e = &self.estado;
         let r = e.pluma.grosor.abs() * e.ctm.escala_max() * 0.5;
-        if e.pluma.remate != Remate::Redondo || !e.visible.crecer(r).toca(&Caja::new(c.x, c.y, c.x, c.y)) {
+        let vis = &e.visible;
+        if e.pluma.remate != Remate::Redondo
+            || !(vis.x0 - r <= c.x && c.x <= vis.x1 + r && vis.y0 - r <= c.y && c.y <= vis.y1 + r)
+        {
             return Ok(true);
         }
         let normal = e.mascara.is_none() && e.mezcla == Mezcla::Normal && e.trazo.patron.is_none();
@@ -808,13 +812,56 @@ impl<'a> Interprete<'a> {
                     }
                     self.ops.nums.push(x);
                     i += n;
+                    if v[i] == b' ' {
+                        i += 1;
+                    }
                 }
                 b'a'..=b'z' | b'A'..=b'Z' => {
-                    let n = 1 + v[i + 1..i + 40].iter().take_while(|&&c| es_regular(c)).count();
-                    if n > 3 || &v[i..i + n] == b"BI" {
-                        return Ok(i); // `true`, `BI`, palabras largas…: por el camino normal
+                    let b0 = v[i];
+                    let n = if !es_regular(v[i + 1]) {
+                        1
+                    } else if !es_regular(v[i + 2]) {
+                        2
+                    } else if !es_regular(v[i + 3]) {
+                        3
+                    } else {
+                        return Ok(i); // `true`, `false`, palabras largas…: por el camino normal
+                    };
+                    if n == 1 && self.marcas.is_empty() {
+                        match b0 {
+                            b'm' => {
+                                if let Some([x, y]) = self.ops.ultimos() {
+                                    let p = self.punto(x, y);
+                                    self.trayecto.mover(p);
+                                }
+                            }
+                            b'l' => {
+                                if let Some([x, y]) = self.ops.ultimos() {
+                                    let p = self.punto(x, y);
+                                    self.trayecto.linea(p);
+                                }
+                            }
+                            b'c' => {
+                                if let Some([x1, y1, x2, y2, x3, y3]) = self.ops.ultimos() {
+                                    let (p1, p2, p3) = (self.punto(x1, y1), self.punto(x2, y2), self.punto(x3, y3));
+                                    self.trayecto.curva(p1, p2, p3);
+                                }
+                            }
+                            b'h' => self.trayecto.cerrar(),
+                            b'S' => self.pintar(None, true)?,
+                            b'f' | b'F' => self.pintar(Some(Regla::NoNulo), false)?,
+                            b'n' => self.pintar(None, false)?,
+                            b'W' => self.recorte = Some(Regla::NoNulo),
+                            b'q' => self.guardar(),
+                            b'Q' => self.restaurar()?,
+                            _ => self.ejecutar(&v[i..i + 1])?,
+                        }
+                    } else {
+                        if n == 2 && b0 == b'B' && v[i + 1] == b'I' {
+                            return Ok(i);
+                        }
+                        self.ejecutar(&v[i..i + n])?;
                     }
-                    self.ejecutar(&v[i..i + n])?;
                     self.ops.limpiar();
                     i += n;
                 }
@@ -834,12 +881,36 @@ impl<'a> Interprete<'a> {
     }
 }
 
+/// 0 = regular, 1 = blanco, 2 = delimitador.
+const CLASE: [u8; 256] = {
+    let mut t = [0u8; 256];
+    t[b' ' as usize] = 1;
+    t[b'\n' as usize] = 1;
+    t[b'\r' as usize] = 1;
+    t[b'\t' as usize] = 1;
+    t[0x0c] = 1;
+    t[0x00] = 1;
+    t[b'(' as usize] = 2;
+    t[b')' as usize] = 2;
+    t[b'<' as usize] = 2;
+    t[b'>' as usize] = 2;
+    t[b'[' as usize] = 2;
+    t[b']' as usize] = 2;
+    t[b'{' as usize] = 2;
+    t[b'}' as usize] = 2;
+    t[b'/' as usize] = 2;
+    t[b'%' as usize] = 2;
+    t
+};
+
+#[inline]
 fn es_blanco(c: u8) -> bool {
-    matches!(c, b' ' | b'\n' | b'\r' | b'\t' | 0x0c | 0x00)
+    CLASE[c as usize] == 1
 }
 
+#[inline]
 fn es_regular(c: u8) -> bool {
-    !es_blanco(c) && !matches!(c, b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%')
+    CLASE[c as usize] == 0
 }
 
 const POTENCIAS: [f64; 19] =
