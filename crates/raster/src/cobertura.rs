@@ -71,15 +71,32 @@ struct Activa {
     dir: i32,
 }
 
+/// En las listas por fila, los índices de los lados horizontales llevan este bit.
+const PLANA: u32 = 1 << 31;
+
+/// Lo que ocupa una arista dentro de una fila.
+#[derive(Clone, Copy)]
+struct Trozo {
+    min: f64,
+    max: f64,
+    ya: f64,
+    yb: f64,
+    i: u32,
+}
+
 #[derive(Default)]
 pub struct Escaner {
     pub aristas: Vec<Arista>,
+    /// Lados horizontales: y, x mínima y x máxima. No encierran área, pero unen en x lo que tienen a los lados.
+    planas: Vec<[f64; 3]>,
     acc: Vec<f64>,
     cob: Vec<f32>,
     rango: Vec<(usize, usize)>,
     por_fila: Vec<Vec<u32>>,
     cortes: Vec<f64>,
     activas: Vec<Activa>,
+    trozos: Vec<Trozo>,
+    grupos: Vec<(usize, usize)>,
     delta: Vec<i16>,
     compactas: [Vec<[f32; 4]>; 2],
 }
@@ -151,6 +168,7 @@ fn sumar(acc: &mut [f64], w: usize, r: &mut (usize, usize), xa: f64, xb: f64, d:
 impl Escaner {
     pub fn limpiar(&mut self) {
         self.aristas.clear();
+        self.planas.clear();
     }
 
     /// Añade un polígono (se cierra solo) desplazado (`dx`, `dy`); solo lo que toca `0..alto`.
@@ -172,6 +190,8 @@ impl Escaner {
         }
         if let Some(e) = Arista::entre(a, b) {
             self.aristas.push(e);
+        } else if a.x != b.x && a.y.fract() != 0.0 {
+            self.planas.push([a.y, a.x.min(b.x), a.x.max(b.x)]);
         }
     }
 
@@ -247,6 +267,12 @@ impl Escaner {
                 v.push(i as u32);
             }
         }
+        for (i, p) in self.planas.iter().enumerate() {
+            let v = &mut self.por_fila[p[0] as usize];
+            if !v.is_empty() {
+                v.push(i as u32 | PLANA);
+            }
+        }
         for f in 0..alto {
             if self.por_fila[f].is_empty() {
                 continue;
@@ -267,38 +293,110 @@ impl Escaner {
     }
 
     /// `false` si la fila es demasiado densa y no se ha tocado nada.
+    ///
+    /// Las aristas se separan en grupos que no se tocan en x dentro de la fila, contando los lados horizontales.
+    /// Entre dos grupos no pasa ningún lado, así que el número de vueltas es el mismo de arriba abajo y cada
+    /// grupo se resuelve por su cuenta.
     fn fila_exacta(&mut self, y: f64, idx: &[u32], regla: Regla, w: usize, r: &mut (usize, usize)) -> bool {
-        self.cortes.clear();
-        self.cortes.push(y);
-        self.cortes.push(y + 1.0);
-        for &i in idx {
+        if idx.len() > TOPE_FILA / 16 {
+            return false;
+        }
+        self.trozos.clear();
+        self.trozos.extend(idx.iter().map(|&i| {
+            if i & PLANA != 0 {
+                let [y, min, max] = self.planas[(i ^ PLANA) as usize];
+                return Trozo { min, max, ya: y, yb: y, i };
+            }
             let e = &self.aristas[i as usize];
-            for v in [e.y0, e.y1] {
-                if v > y && v < y + 1.0 {
-                    self.cortes.push(v);
+            let (ya, yb) = (e.y0.max(y), e.y1.min(y + 1.0));
+            let (xa, xb) = (e.x(ya), e.x(yb));
+            Trozo { min: xa.min(xb), max: xa.max(xb), ya, yb, i }
+        }));
+        if self.trozos.len() <= 24 {
+            for i in 1..self.trozos.len() {
+                let mut j = i;
+                while j > 0 && self.trozos[j - 1].min > self.trozos[j].min {
+                    self.trozos.swap(j - 1, j);
+                    j -= 1;
                 }
             }
+        } else {
+            self.trozos.sort_unstable_by(|a, b| a.min.total_cmp(&b.min));
         }
-        if self.cortes.len() > 2 {
-            self.cortes.sort_unstable_by(f64::total_cmp);
-            self.cortes.dedup_by(|b, a| *b - *a < EPS);
+        self.grupos.clear();
+        let mut trabajo = 0;
+        let (mut ini, mut max) = (0, f64::NEG_INFINITY);
+        for (k, t) in self.trozos.iter().enumerate() {
+            if t.min > max + EPS && k > ini {
+                self.grupos.push((ini, k));
+                trabajo += (k - ini) * (k - ini);
+                ini = k;
+            }
+            max = max.max(t.max);
         }
-        if (self.cortes.len() - 1).saturating_mul(idx.len()) > TOPE_FILA || idx.len() > TOPE_FILA / 16 {
+        self.grupos.push((ini, self.trozos.len()));
+        trabajo += (self.trozos.len() - ini).pow(2);
+        if trabajo > TOPE_FILA / 2 {
             return false;
         }
         let mut cruces = 0;
-        for k in 0..self.cortes.len() - 1 {
-            let (a, b) = (self.cortes[k], self.cortes[k + 1]);
-            self.activas.clear();
-            for &i in idx {
-                let e = &self.aristas[i as usize];
-                if e.y0 <= a + EPS && e.y1 >= b - EPS {
-                    self.activas.push(Activa { xa: e.x(a), xb: e.x(b), dir: e.dir });
+        // Vueltas a la izquierda del grupo.
+        let mut v0 = 0;
+        for &(i, f) in &self.grupos {
+            if self.trozos[i].min >= w as f64 {
+                break;
+            }
+            // Los lados horizontales ya han hecho su papel.
+            let mut n = i;
+            for k in i..f {
+                if self.trozos[k].i & PLANA == 0 {
+                    self.trozos.swap(n, k);
+                    n += 1;
                 }
             }
-            if self.activas.len() > 1 {
-                franja(&mut self.activas, a, b, regla, &mut self.acc, w, r, &mut cruces);
+            let g = &self.trozos[i..n];
+            if g.is_empty() {
+                continue;
             }
+            let dir = self.aristas[g[0].i as usize].dir;
+            let mismo = g.iter().all(|t| self.aristas[t.i as usize].dir == dir);
+            let alto: f64 = g.iter().map(|t| t.yb - t.ya).sum();
+            if mismo && (alto - 1.0).abs() < 1e-9 {
+                // Una sola línea que baja o sube la fila entera.
+                let (antes, ahora) = (regla.dentro(v0), regla.dentro(v0 + dir));
+                if antes != ahora {
+                    for t in g {
+                        let e = &self.aristas[t.i as usize];
+                        let d = t.yb - t.ya;
+                        sumar(&mut self.acc, w, r, e.x(t.ya), e.x(t.yb), if ahora { d } else { -d });
+                    }
+                }
+                v0 += dir;
+                continue;
+            }
+            let neto: f64 = g.iter().map(|t| (t.yb - t.ya) * self.aristas[t.i as usize].dir as f64).sum();
+            self.cortes.clear();
+            self.cortes.push(y);
+            self.cortes.push(y + 1.0);
+            self.cortes.extend(g.iter().flat_map(|t| [t.ya, t.yb]).filter(|&v| v > y && v < y + 1.0));
+            if self.cortes.len() > 2 {
+                self.cortes.sort_unstable_by(f64::total_cmp);
+                self.cortes.dedup_by(|b, a| *b - *a < EPS);
+            }
+            for k in 0..self.cortes.len() - 1 {
+                let (a, b) = (self.cortes[k], self.cortes[k + 1]);
+                self.activas.clear();
+                for t in g {
+                    if t.ya <= a + EPS && t.yb >= b - EPS {
+                        let e = &self.aristas[t.i as usize];
+                        self.activas.push(Activa { xa: e.x(a), xb: e.x(b), dir: e.dir });
+                    }
+                }
+                if !self.activas.is_empty() {
+                    franja(&mut self.activas, a, b, regla, v0, &mut self.acc, w, r, &mut cruces);
+                }
+            }
+            v0 += neto.round() as i32;
         }
         true
     }
@@ -363,13 +461,15 @@ impl Escaner {
     }
 }
 
-/// Rellena la franja [a, b], que ninguna arista empieza ni acaba por dentro. Los cruces la parten.
+/// Rellena la franja [a, b], que ninguna arista empieza ni acaba por dentro. Los cruces la parten. `v0`: las
+/// vueltas que hay a su izquierda.
 #[allow(clippy::too_many_arguments)]
 fn franja(
     act: &mut [Activa],
     a: f64,
     b: f64,
     regla: Regla,
+    v0: i32,
     acc: &mut [f64],
     w: usize,
     r: &mut (usize, usize),
@@ -407,13 +507,13 @@ fn franja(
                     abajo.push(Activa { xa: xm, xb: e.xb, dir: e.dir });
                     e.xb = xm;
                 }
-                franja(act, a, m, regla, acc, w, r, cruces);
-                return franja(&mut abajo, m, b, regla, acc, w, r, cruces);
+                franja(act, a, m, regla, v0, acc, w, r, cruces);
+                return franja(&mut abajo, m, b, regla, v0, acc, w, r, cruces);
             }
         }
     }
     let d = b - a;
-    let mut v = 0;
+    let mut v = v0;
     for e in act.iter() {
         let antes = regla.dentro(v);
         v += e.dir;
