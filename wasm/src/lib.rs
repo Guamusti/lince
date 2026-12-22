@@ -96,6 +96,8 @@ fn acabar(r: Resultado<(Vec<u8>, String)>) -> bool {
 /// si no se puede.
 #[unsafe(no_mangle)]
 pub extern "C" fn abrir(doc: u32, largo: f64) -> usize {
+    // Un pánico para la instancia, pero su mensaje se puede leer después.
+    std::panic::set_hook(Box::new(|p| AVISOS.set(p.to_string())));
     let clave = ENTRADA.take();
     let fuente = Arc::new(Remota { doc, largo: largo as u64 });
     let r = if clave.is_empty() {

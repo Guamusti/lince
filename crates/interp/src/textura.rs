@@ -211,11 +211,12 @@ impl Colocada {
         let fin = &c.fin[i0..][..sal.len()];
         let ini = if i0 > 0 { c.fin[i0 - 1].0 as usize } else { 0 };
         let t = &c.t[ini..fin.last().map_or(ini, |f| f.0 as usize)];
-        let (Some(p), Some(u)) = (t.first(), t.last()) else {
+        // La imagen puede ir de derecha a izquierda, y dentro de cada píxel los texeles van al derecho.
+        let (u0, u1) = t.iter().fold((u32::MAX, 0), |(a, b), t| (a.min(t.0), b.max(t.0 + 1)));
+        if u0 >= u1 {
             return;
-        };
-        // La imagen puede ir de derecha a izquierda.
-        let (u0, u1) = (p.0.min(u.0) as usize, p.0.max(u.0) as usize + 1);
+        }
+        let (u0, u1) = (u0 as usize, u1 as usize);
         let mut junta = vec![[0.0f32; 4]; u1 - u0];
         for &(v, pv) in &filas {
             let r = v as usize * n.ancho + u0..v as usize * n.ancho + u1;
