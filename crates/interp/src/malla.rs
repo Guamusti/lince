@@ -2,7 +2,8 @@
 //!
 //! Los triángulos se pintan en orden, cada uno tapando a los anteriores, así que hay que saber cuál se ve
 //! en cada punto: se guarda el número del último triángulo que cubre cada muestra (16 por píxel, en una
-//! rejilla sesgada para que ninguna columna repita x) y al final se calcula el color de los que se ven.
+//! rejilla sesgada para que ninguna columna repita x) y al final se calcula el color de los que se ven. Se
+//! recorren del último al primero: lo que cae donde ya está todo cubierto no se llega a mirar.
 
 use std::sync::Mutex;
 
@@ -23,6 +24,8 @@ const TOPE_VERTICES: usize = 1 << 28;
 const FILAS: usize = 16;
 /// Triángulos que comparten una caja, para descartarlos juntos.
 const GRUPO: usize = 64;
+/// Lado, en muestras, de las losas de las que se sabe si ya están cubiertas del todo.
+const LOSA: usize = 16;
 
 pub enum Tris {
     Lista(Vec<[u32; 3]>),
@@ -463,7 +466,7 @@ impl Malla {
         }
         // Qué grupos de triángulos tocan cada banda.
         let por_fila = SS as i32 * UNIDAD as i32;
-        let mut cajas = vec![(i32::MAX, i32::MIN); n.div_ceil(GRUPO)];
+        let mut cajas = vec![Zona::NADA; n.div_ceil(GRUPO)];
         {
             const T: usize = 1024;
             let trozos: Vec<_> = cajas.chunks_mut(T).map(Mutex::new).collect();
@@ -473,9 +476,7 @@ impl Malla {
                     let ini = (i * T + g) * GRUPO;
                     let fin = (ini + GRUPO).min(n);
                     self.recorrer(ini, fin, |_, v| {
-                        for v in v {
-                            *c = (c.0.min(pos[v][1]), c.1.max(pos[v][1]));
-                        }
+                        v.iter().for_each(|&v| c.meter(pos[v]));
                     });
                 }
             });
@@ -492,16 +493,27 @@ impl Malla {
             quien.resize(largo, 0);
             let y0 = (b * FILAS) as i32 * por_fila;
             let y1 = y0 + filas as i32 * por_fila;
-            for (g, c) in cajas.iter().enumerate() {
-                if c.1 < y0 || c.0 >= y1 {
+            let mut losas = Losas::new(w, filas * SS);
+            let mut tris = [[0; 3]; GRUPO];
+            for (g, c) in cajas.iter().enumerate().rev() {
+                if c.y1 < y0 || c.y0 >= y1 {
+                    continue;
+                }
+                let zona = losas.zona(c, y0);
+                if losas.llena(&zona) {
                     continue;
                 }
                 let ini = g * GRUPO;
                 let fin = (ini + GRUPO).min(n);
-                self.recorrer(ini, fin, |k, v| {
+                self.recorrer(ini, fin, |k, v| tris[k - ini] = v);
+                for (k, v) in tris[..fin - ini].iter().enumerate().rev() {
                     let t = v.map(|v| [pos[v][0], pos[v][1] - y0]);
-                    marcar(t, w as i32, (filas * SS) as i32, &mut quien, k as u32 + 1);
-                });
+                    marcar(t, w as i32, (filas * SS) as i32, &mut quien, (ini + k) as u32 + 1);
+                }
+                losas.repasar(&zona, &quien);
+                if losas.quedan == 0 {
+                    break;
+                }
             }
             self.colorear(&pos, y0, &quien, &mut px, ancho, esp, f);
             if let Ok(mut v) = libres.lock() {
@@ -613,6 +625,79 @@ impl Malla {
     }
 }
 
+/// Caja de un grupo de triángulos, en unidades.
+#[derive(Clone, Copy)]
+struct Zona {
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+}
+
+impl Zona {
+    const NADA: Zona = Zona { x0: i32::MAX, y0: i32::MAX, x1: i32::MIN, y1: i32::MIN };
+
+    #[inline]
+    fn meter(&mut self, [x, y]: [i32; 2]) {
+        self.x0 = self.x0.min(x);
+        self.y0 = self.y0.min(y);
+        self.x1 = self.x1.max(x);
+        self.y1 = self.y1.max(y);
+    }
+}
+
+/// Qué partes de una banda están ya cubiertas del todo.
+struct Losas {
+    /// Muestras de ancho y de alto, y losas por fila.
+    ancho: usize,
+    alto: usize,
+    cols: usize,
+    llenas: Vec<bool>,
+    quedan: usize,
+}
+
+impl Losas {
+    fn new(ancho: usize, alto: usize) -> Losas {
+        let cols = ancho.div_ceil(LOSA);
+        let n = cols * alto.div_ceil(LOSA);
+        Losas { ancho, alto, cols, llenas: vec![false; n], quedan: n }
+    }
+
+    /// Las losas (columnas y filas) que puede tocar una caja. `y0`: dónde empieza la banda.
+    fn zona(&self, c: &Zona, y0: i32) -> [usize; 4] {
+        // Una muestra de más a cada lado, por el desvío de las subfilas.
+        let i = |v: i32, n: usize| ((v >> 8).max(0) as usize).min(n);
+        let (x0, x1) = (i(c.x0 - 256, self.ancho), i(c.x1 + 256, self.ancho - 1) + 1);
+        let (y0, y1) = (i(c.y0 - y0 - 256, self.alto), i(c.y1 - y0 + 256, self.alto - 1) + 1);
+        [x0 / LOSA, x1.div_ceil(LOSA), y0 / LOSA, y1.div_ceil(LOSA)]
+    }
+
+    fn llena(&self, &[x0, x1, y0, y1]: &[usize; 4]) -> bool {
+        (y0..y1).all(|y| (x0..x1).all(|x| self.llenas[y * self.cols + x]))
+    }
+
+    /// Mira cuáles de esas se han llenado.
+    fn repasar(&mut self, &[x0, x1, y0, y1]: &[usize; 4], quien: &[u32]) {
+        if x1.saturating_sub(x0) * y1.saturating_sub(y0) > 32 {
+            return; // un grupo muy grande: ya lo mirarán otros
+        }
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let k = y * self.cols + x;
+                if self.llenas[k] {
+                    continue;
+                }
+                let (a, b) = (x * LOSA, ((x + 1) * LOSA).min(self.ancho));
+                let filas = y * LOSA..((y + 1) * LOSA).min(self.alto);
+                if filas.clone().all(|f| quien[f * self.ancho + a..f * self.ancho + b].iter().all(|&q| q != 0)) {
+                    self.llenas[k] = true;
+                    self.quedan -= 1;
+                }
+            }
+        }
+    }
+}
+
 /// Lo que pesa cada vértice de un triángulo en el origen.
 #[inline(always)]
 fn pesos([a, b, c]: [[f32; 2]; 3]) -> [f32; 3] {
@@ -625,7 +710,7 @@ fn cruz(a: [f32; 2], b: [f32; 2]) -> f32 {
     a[0] * b[1] - a[1] * b[0]
 }
 
-/// Apunta el triángulo en las muestras que cubre, con la regla de arriba-izquierda para que una arista
+/// Apunta el triángulo en las muestras que cubre y aún no son de otro, con la regla de arriba-izquierda para que una arista
 /// compartida no deje huecos ni repita.
 #[inline]
 fn marcar(t: [[i32; 2]; 3], ancho: i32, alto: i32, quien: &mut [u32], marca: u32) {
@@ -671,12 +756,12 @@ fn marcar(t: [[i32; 2]; 3], ancho: i32, alto: i32, quien: &mut [u32], marca: u32
             for (i, q) in fila.iter_mut().enumerate() {
                 let i = i as i32;
                 let s = (v[0] - p[0] * i) | (v[1] - p[1] * i) | (v[2] - p[2] * i);
-                *q = if s >= 0 { marca } else { *q };
+                *q = if (s >= 0) & (*q == 0) { marca } else { *q };
             }
             continue;
         }
         for q in fila {
-            if (v[0] | v[1] | v[2]) >= 0 {
+            if (v[0] | v[1] | v[2]) >= 0 && *q == 0 {
                 *q = marca;
             }
             for (v, e) in v.iter_mut().zip(&e) {
