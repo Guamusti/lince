@@ -1,5 +1,6 @@
 //! Bucle del intérprete sobre los content streams, leídos en streaming.
 
+use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
@@ -252,6 +253,8 @@ pub struct Interprete<'a> {
     pub recorte: Option<Regla>,
     pub ops: Operandos,
     pub recursos: Option<Arc<Objeto>>,
+    /// Mientras se graba un formulario para otras páginas: los recursos de esta, y si los ha usado.
+    pub ajenos: Option<(Option<Arc<Objeto>>, Cell<bool>)>,
     /// Matriz con la que empieza el content stream en curso: los patrones van respecto a ella.
     pub base: Matriz,
     /// Streams abiertos unos dentro de otros, y los objetos de los que salen.
@@ -273,6 +276,15 @@ pub struct Interprete<'a> {
     /// Caché de `self.marcas.contains(&true)` para no recorrer `marcas` en cada operador.
     pub oculta: bool,
     pub avisos: Avisos,
+    /// Para parar detrás del próximo `Do` del contenido de la página.
+    pub pausa: Pausa,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Pausa {
+    No,
+    Pedida,
+    Ya,
 }
 
 impl<'a> Interprete<'a> {
@@ -311,6 +323,7 @@ impl<'a> Interprete<'a> {
             recorte: None,
             ops: Operandos::default(),
             recursos: None,
+            ajenos: None,
             base,
             nivel: 0,
             activos: Vec::new(),
@@ -324,6 +337,7 @@ impl<'a> Interprete<'a> {
             marcas: Vec::new(),
             oculta: false,
             avisos: Avisos::new(),
+            pausa: Pausa::No,
         }
     }
 
@@ -800,7 +814,12 @@ impl<'a> Interprete<'a> {
             b"CS" => self.espacio(true),
             b"sc" | b"scn" => self.color_vigente(false),
             b"SC" | b"SCN" => self.color_vigente(true),
-            b"Do" => self.xobject()?,
+            b"Do" => {
+                self.xobject()?;
+                if self.pausa == Pausa::Pedida && self.nivel == 0 {
+                    self.pausa = Pausa::Ya;
+                }
+            }
             b"sh" => self.sombrear()?,
             b"BMC" => self.marcas.push(false),
             b"BDC" => self.marcar(),
@@ -841,11 +860,19 @@ impl<'a> Interprete<'a> {
 
     /// Ejecuta un content stream hasta el final o hasta el primer error de sintaxis.
     pub fn ejecutar_lector<O: Origen>(&mut self, lector: Lector<O>) -> Resultado<O> {
+        self.ejecutar_hasta(lector).map(|r| r.0)
+    }
+
+    /// Lo mismo, y dice dónde ha parado si se había pedido una [`Pausa`].
+    pub fn ejecutar_hasta<O: Origen>(&mut self, lector: Lector<O>) -> Resultado<(O, u64)> {
         let mut p = Parser::new(Lexer::new(lector), false);
         loop {
             if !p.hay_vista() {
                 let n = self.ventana(p.lexer.lector.ventana())?;
                 p.lexer.lector.consumir(n);
+                if self.pausa == Pausa::Ya {
+                    break;
+                }
             }
             let t = match p.token() {
                 Ok(t) => t,
@@ -880,6 +907,9 @@ impl<'a> Interprete<'a> {
                             self.ejecutar(op)?;
                         }
                         self.ops.limpiar();
+                        if self.pausa == Pausa::Ya && !p.hay_vista() {
+                            break;
+                        }
                     }
                 },
                 Token::AbreArray | Token::AbreDic => match p.objeto_desde(t) {
@@ -894,7 +924,8 @@ impl<'a> Interprete<'a> {
             }
         }
         self.ops.limpiar();
-        Ok(p.lexer.lector.soltar_origen())
+        let fin = p.lexer.lector.posicion();
+        Ok((p.lexer.lector.soltar_origen(), fin))
     }
 
     /// Una imagen en línea: su diccionario y sus datos crudos.
@@ -1125,7 +1156,13 @@ impl<'a> Interprete<'a> {
                             [b'R', b'G'] => self.color(Espacio::Rgb, true),
                             [b'B', b'T'] | [b'E', b'T'] | [b'T', b'f'] | [b'T', b'm'] | [b'T', b'd'] | [b'T', b'D']
                             | [b'T', b'j'] => self.texto(&v[i..i + 2], true)?,
-                            _ => self.ejecutar(&v[i..i + 2])?,
+                            _ => {
+                                self.ejecutar(&v[i..i + 2])?;
+                                if self.pausa == Pausa::Ya {
+                                    self.ops.limpiar();
+                                    return Ok(i + 2);
+                                }
+                            }
                         }
                     } else {
                         if n == 2 && b0 == b'B' && v[i + 1] == b'I' {

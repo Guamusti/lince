@@ -762,7 +762,7 @@ impl<'a> Banda<'a> {
 
     /// Ejecuta en orden las operaciones que tocan la banda `k` del lienzo.
     fn ejecutar_banda(&mut self, t: &mut Taller, listas: Listas, k: usize) {
-        for (lista, indice) in listas {
+        for (lista, indice) in listas.iter().map(|l| &**l) {
             let pinta = indice.de(k);
             let mut j = 0;
             for e in &indice.estado {
@@ -1008,7 +1008,7 @@ impl Indice {
 }
 
 /// Listas que se pintan una detrás de otra, con sus índices: los recortes de una siguen vigentes en la siguiente.
-pub type Listas<'a> = &'a [(Lista, Indice)];
+pub type Listas<'a> = &'a [Arc<(Lista, Indice)>];
 
 /// Los talleres libres: cada hilo reaprovecha la memoria de trabajo de una banda a otra.
 #[derive(Default)]
@@ -1037,7 +1037,7 @@ impl<'a> Dudas<'a> {
         const PUNTOS: usize = 2000;
         let mut cortes = vec![(0, 0)];
         let mut n = 0;
-        for (l, (lista, _)) in listas.iter().enumerate() {
+        for (l, (lista, _)) in listas.iter().map(|l| &**l).enumerate() {
             for k in 0..lista.dudosos() {
                 if n >= PUNTOS {
                     cortes.push((l, k));
@@ -1053,7 +1053,7 @@ impl<'a> Dudas<'a> {
 
     fn mirar(&self, i: usize) {
         let (a, b) = (self.cortes[i], self.cortes[i + 1]);
-        for (l, (lista, _)) in self.listas.iter().enumerate().take(b.0 + 1).skip(a.0) {
+        for (l, (lista, _)) in self.listas.iter().map(|l| &**l).enumerate().take(b.0 + 1).skip(a.0) {
             let fin = if l == b.0 { b.1 } else { lista.dudosos() };
             for k in (if l == a.0 { a.1 } else { 0 })..fin {
                 lista.resolver(k);

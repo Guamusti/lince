@@ -210,6 +210,7 @@ impl Interprete<'_> {
     }
 
     fn poner_fuente_por_nombre(&mut self, tam: f64) {
+        self.mirar_ajenos();
         let mismo_rec = match (&self.recursos, &self.fuentes.rec_actual) {
             (Some(a), Some(b)) => Arc::ptr_eq(a, b),
             (None, None) => true,

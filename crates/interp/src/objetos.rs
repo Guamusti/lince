@@ -140,8 +140,18 @@ impl<'a> Interprete<'a> {
     /// Un recurso de la página o del formulario, por categoría y nombre, sin resolver.
     pub fn recurso(&self, categoria: &[u8], nombre: &[u8]) -> Option<Objeto> {
         let r = self.recursos.as_ref()?;
+        self.mirar_ajenos();
         let c = self.doc.resolver(r.como_dic()?.get(categoria)?).ok()?;
         c.como_dic()?.get(nombre).cloned()
+    }
+
+    /// Si se está grabando un formulario para otras páginas, apunta si usa los recursos de esta.
+    pub fn mirar_ajenos(&self) {
+        if let (Some((Some(a), usa)), Some(r)) = (&self.ajenos, &self.recursos)
+            && Arc::ptr_eq(a, r)
+        {
+            usa.set(true);
+        }
     }
 
     /// Un espacio de color: de dispositivo, con nombre de recurso o escrito ahí mismo.
@@ -455,10 +465,11 @@ impl<'a> Interprete<'a> {
         if self.oculto(&f.dic) {
             return Ok(());
         }
+        let clave = o.como_ref();
         match f.dic.get(b"Subtype").and_then(Objeto::como_nombre).map(|n| n.bytes()) {
             Some(b"Image") => self.imagen(f, o.como_ref(), None),
-            Some(b"Form") => self.formulario(f, o.como_ref()),
-            _ if f.dic.contiene(b"BBox") => self.formulario(f, o.como_ref()),
+            Some(b"Form") => self.recordar(clave, |s| s.formulario(f, clave)),
+            _ if f.dic.contiene(b"BBox") => self.recordar(clave, |s| s.formulario(f, clave)),
             _ if f.dic.contiene(b"Width") => self.imagen(f, o.como_ref(), None),
             _ => Ok(()),
         }

@@ -1,6 +1,6 @@
 //! Graba la lista de dibujo, con un tope de memoria: cuando se llena, se pinta y se sigue.
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use raster::{Capa, Geo, Indice, Lista, Op, Punto, Regla, Reparto, Trayecto, pintar_en_bytes, pintar_listas};
 use sintaxis::{Error, Resultado};
@@ -12,7 +12,7 @@ const TOPE_LISTA: usize = 96 << 20;
 pub struct Destino {
     pub lista: Lista,
     /// Listas ya cerradas, que van antes. Fuera de una página entera, solo mientras se pinta.
-    previas: Vec<(Lista, Indice)>,
+    previas: Vec<Arc<(Lista, Indice)>>,
     peso_previas: usize,
     /// Listas vacías, para reaprovechar su memoria.
     pub libres: Vec<Lista>,
@@ -60,13 +60,14 @@ impl Destino {
             let i = Indice::new(&self.lista, self.marco.1, self.marco.3);
             let nueva = Lista { fija: self.lista.fija, funde: self.lista.funde, ..self.libres.pop().unwrap_or_default() };
             let l = std::mem::replace(&mut self.lista, nueva);
-            self.poner(l, i);
+            self.poner(Arc::new((l, i)));
         }
     }
 
-    fn poner(&mut self, l: Lista, i: Indice) {
-        self.peso_previas += l.peso() + i.peso();
-        self.previas.push((l, i));
+    fn poner(&mut self, l: Arc<(Lista, Indice)>) {
+        self.peso_previas += l.0.peso() + l.1.peso();
+        self.lista.funde |= l.0.funde;
+        self.previas.push(l);
     }
 
     /// Añade una lista hecha aparte, ya mirada, y pinta si se junta demasiado.
@@ -75,8 +76,13 @@ impl Destino {
             self.libres.push(l);
             return Ok(());
         }
+        self.compartir(Arc::new((l, i)), reparto)
+    }
+
+    /// Añade una lista que puede estar en más sitios.
+    pub fn compartir(&mut self, l: Arc<(Lista, Indice)>, reparto: Reparto) -> Resultado<()> {
         self.cerrar();
-        self.poner(l, i);
+        self.poner(l);
         if self.peso_previas < self.tope { Ok(()) } else { self.volcar(reparto) }
     }
 
@@ -113,7 +119,7 @@ impl Destino {
     /// Pinta lo grabado y deja la lista vacía, salvo los recortes vigentes, que se vuelven a poner.
     pub fn volcar(&mut self, reparto: Reparto) -> Resultado<()> {
         let mut vigentes: Vec<Option<(&Lista, Geo)>> = Vec::new(); // None es un Guardar
-        let estado = self.previas.iter().flat_map(|(l, i)| i.estado().iter().map(move |&i| (l, &l.ops[i as usize])));
+        let estado = self.previas.iter().map(|p| &**p).flat_map(|(l, i)| i.estado().iter().map(move |&i| (l, &l.ops[i as usize])));
         for (l, op) in estado.chain(self.lista.ops.iter().map(|o| (&self.lista, o))) {
             match op {
                 Op::Guardar => vigentes.push(None),
@@ -152,7 +158,7 @@ impl Destino {
             pintar_listas(c, &self.previas, reparto);
         }
         // Se reaprovecha la memoria de las listas.
-        let usadas: Vec<_> = self.previas.drain(..).map(|p| Mutex::new(p.0)).collect();
+        let usadas: Vec<_> = self.previas.drain(..).filter_map(Arc::into_inner).map(|p| Mutex::new(p.0)).collect();
         reparto(usadas.len(), &|i| {
             if let Ok(mut l) = usadas[i].lock() {
                 l.vaciar();

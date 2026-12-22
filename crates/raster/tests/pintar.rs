@@ -204,7 +204,7 @@ fn pintar(l: &mut Lista, w: usize, h: usize) -> Capa {
     let mut c = Capa::new(0, 0, w, h).expect("capa");
     let l = std::mem::take(l);
     let i = Indice::new(&l, 0, h);
-    pintar_listas(&mut c, &[(l, i)], &|n, f| (0..n).for_each(f));
+    pintar_listas(&mut c, &[std::sync::Arc::new((l, i))], &|n, f| (0..n).for_each(f));
     c
 }
 

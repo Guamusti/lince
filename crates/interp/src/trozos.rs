@@ -17,20 +17,22 @@ use filtros::{EnMemoria, ErrorFiltro, Origen};
 use raster::{Indice, Lista, Matriz, Op, Punto, Regla, Reparto, Taller, Tinta, Trayecto, trazar};
 use sintaxis::{Documento, Lector, Objeto, Resultado};
 
-use crate::contenido::{Avisos, CLASE, Cabecera, Interprete, SUBS_TRAZO, es_regular, numero};
+use crate::contenido::{Avisos, CLASE, Cabecera, Interprete, Pausa, SUBS_TRAZO, es_regular, numero};
 use crate::estado::Estado;
 use crate::fuente::CacheFuentes;
 use crate::grabar::Destino;
 use crate::texto::Fuentes;
 
 /// Contenido a partir del que merece la pena.
-const MINIMO: usize = 1 << 20;
+const MINIMO: usize = 32 << 10;
 /// Lo que se junta antes de repartir.
 const LOTE: usize = 16 << 20;
 /// Tamaño de los trozos: el contenido entre 64, entre estos límites. No depende de los hilos.
-const TROZO: (usize, usize) = (128 << 10, 1 << 20);
+const TROZO: (usize, usize) = (6 << 10, 1 << 20);
 /// Trozos que se interpretan antes de poner sus listas en la página.
 const TANDA: usize = 64;
+/// Veces que se vuelve a probar con trozos después de algo que no se puede trocear.
+const VUELTAS: usize = 8;
 /// Dónde se busca un corte, desde donde tocaría.
 const BUSCA: usize = 64 << 10;
 /// Con más `q` abiertos no se reparte: cada trozo se lleva una copia.
@@ -493,6 +495,7 @@ impl Interprete<'_> {
         // Los trozos del path a medias, y si cada uno sigue el último subpath del anterior.
         let mut path: Vec<(Trayecto, bool)> = Vec::new();
         let mut acabado = false;
+        let mut vueltas = VUELTAS;
         loop {
             while n < LOTE && !acabado {
                 // Si hay un error, lo verá quien siga en secuencia.
@@ -501,17 +504,47 @@ impl Interprete<'_> {
                     _ => acabado = true,
                 }
             }
-            if n < MINIMO || !self.ejecutar_trozos(&buf[..n], &mut corte, &mut path)? || acabado {
+            if n - corte.pos < MINIMO {
+                break;
+            }
+            if !self.ejecutar_trozos(&buf[..n], &mut corte, &mut path)? {
+                if !acabado || vueltas == 0 {
+                    break;
+                }
+                // Lo que ha parado los trozos suele ser un `Do`: en secuencia hasta el siguiente, y otra vez a trozos.
+                vueltas -= 1;
+                self.unir(&mut path);
+                self.pausa = Pausa::Pedida;
+                let v = &buf[corte.pos..n];
+                let lector = Lector::con_capacidad(EnMemoria::new(v), corte.pos as u64, v.len() + 16);
+                let fin = self.ejecutar_hasta(lector)?.1;
+                let parado = std::mem::replace(&mut self.pausa, Pausa::No) == Pausa::Ya;
+                corte = Corte { pos: (fin as usize).min(n), abierto: false, actual: None };
+                if !parado {
+                    corte.pos = n;
+                    break;
+                }
+                if !self.trayecto.is_empty() || self.recorte.is_some() {
+                    break;
+                }
+                continue;
+            }
+            if acabado {
                 break;
             }
             buf.copy_within(corte.pos..n, 0);
             (n, corte.pos) = (n - corte.pos, 0);
         }
-        for (t, sigue) in path {
-            self.trayecto.unir(&t, sigue);
-        }
+        self.unir(&mut path);
         self.ejecutar_origen(Previo { datos: &buf[corte.pos..n], resto: &mut origen })?;
         Ok(origen)
+    }
+
+    /// Pasa al path en curso los trozos que lleva.
+    fn unir(&mut self, path: &mut Vec<(Trayecto, bool)>) {
+        for (t, sigue) in path.drain(..) {
+            self.trayecto.unir(&t, sigue);
+        }
     }
 
     /// Ejecuta por trozos lo que pueda de `v` desde un corte, y lo deja donde haya llegado. Da si compensa volver a
@@ -533,7 +566,7 @@ impl Interprete<'_> {
                 *s = r;
             }
         });
-        let resumenes: Vec<Resumen> = resumenes.into_iter().map_while(|r| r.into_inner().ok()?).collect();
+               let resumenes: Vec<Resumen> = resumenes.into_iter().map_while(|r| r.into_inner().ok()?).collect();
         // Si el resumen es casi todo, no hay nada que ganar.
         let largo: usize = resumenes.iter().flat_map(|r| &r.niveles).map(|n| n.0.len()).sum();
         if resumenes.is_empty() || largo > (cortes[resumenes.len()].pos - corte.pos) / 4 {
@@ -561,8 +594,7 @@ impl Interprete<'_> {
             }
             a = Arranque { estado: guia.estado.clone(), pila: guia.pila.clone(), grabado: guia.grabado };
         }
-        let buenos = arranques.len();
-        let mut i0 = 0;
+        let buenos = arranques.len();        let mut i0 = 0;
         while i0 < buenos {
             let n = TANDA.min(buenos - i0);
             let libres = Mutex::new(std::mem::take(&mut self.destino.libres));
@@ -575,7 +607,7 @@ impl Interprete<'_> {
                     *s = h;
                 }
             });
-            self.destino.libres = libres.into_inner().unwrap_or_default();
+                       self.destino.libres = libres.into_inner().unwrap_or_default();
             for (k, h) in hechos.into_iter().enumerate() {
                 // Si pesaba demasiado o ha fallado, que lo diga el camino normal.
                 let Some(h) = h.into_inner().ok().flatten() else { return Ok(false) };
@@ -595,7 +627,7 @@ impl Interprete<'_> {
             }
             i0 += n;
         }
-        Ok(buenos == trozos)
+               Ok(buenos == trozos)
     }
 
     /// Ejecuta el resumen de un trozo. `false` si no se puede seguir.
@@ -643,7 +675,7 @@ impl Interprete<'_> {
             }
             self.trazar_repartido(&path)?;
         } else {
-            for (t, sigue) in path {
+        for (t, sigue) in path {
                 self.trayecto.unir(&t, sigue);
             }
             self.pintar(relleno, trazo)?;

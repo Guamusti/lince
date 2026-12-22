@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use sintaxis::{Documento, Objeto, Ref};
 
-#[derive(Default)]
+#[derive(Default, PartialEq)]
 pub struct Ocultos {
     apagadas: HashSet<Ref>,
     /// Todas apagadas salvo estas (`/BaseState /OFF`).

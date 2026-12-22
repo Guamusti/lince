@@ -8,6 +8,7 @@ use raster::{Matriz, Punto, Regla, Trayecto, cobertura_de, vueltas_de};
 use sintaxis::{Dic, Documento, Objeto, Ref};
 
 use crate::color::{entero, numeros};
+use crate::formas::CacheFormas;
 
 /// Bytes de un programa de fuente o de un CMap ya decodificados.
 const TOPE_PROGRAMA: usize = 128 << 20;
@@ -504,9 +505,13 @@ fn tipo3(doc: &Documento, d: &Dic) -> Option<Tipo3> {
     })
 }
 
-/// Fuentes ya cargadas del documento: casi siempre son las mismas en todas las páginas.
+/// Lo que se conserva de una página a otra: las fuentes ya cargadas, que casi siempre son las mismas en todas, y
+/// los formularios que se repiten.
 #[derive(Default)]
-pub struct CacheFuentes(Mutex<HashMap<Ref, Option<Arc<Fuente>>>>);
+pub struct CacheFuentes {
+    fuentes: Mutex<HashMap<Ref, Option<Arc<Fuente>>>>,
+    pub(crate) formas: CacheFormas,
+}
 
 /// Fuentes que se guardan de una página a otra.
 const TOPE_FUENTES: usize = 48;
@@ -514,7 +519,7 @@ const TOPE_FUENTES: usize = 48;
 impl CacheFuentes {
     /// Al empezar una página: si ya son muchas, se olvidan todas.
     pub fn aligerar(&self) {
-        if let Ok(mut c) = self.0.lock()
+        if let Ok(mut c) = self.fuentes.lock()
             && c.len() > TOPE_FUENTES
         {
             c.clear();
@@ -525,11 +530,11 @@ impl CacheFuentes {
         let Some(r) = o.como_ref() else {
             return Fuente::cargar(doc, o).map(Arc::new);
         };
-        if let Some(f) = self.0.lock().ok()?.get(&r) {
+        if let Some(f) = self.fuentes.lock().ok()?.get(&r) {
             return f.clone();
         }
         let f = Fuente::cargar(doc, o).map(Arc::new);
-        self.0.lock().ok()?.insert(r, f.clone());
+        self.fuentes.lock().ok()?.insert(r, f.clone());
         f
     }
 }
