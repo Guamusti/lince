@@ -14,4 +14,4 @@ mod sombreado;
 mod texto;
 mod textura;
 
-pub use contenido::{Avisos, dibujar_pagina};
+pub use contenido::{Avisos, Opciones, dibujar_pagina};

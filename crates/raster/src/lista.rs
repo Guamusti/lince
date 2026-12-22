@@ -295,6 +295,18 @@ impl Capa {
         Some(Capa { x0, y0, ancho, alto, px })
     }
 
+    /// RGBA de 8 bits, opaco, sobre blanco.
+    pub fn rgba8_sobre_blanco(&self) -> Vec<u8> {
+        let mut v = vec![255u8; self.px.len() * 4];
+        for (s, p) in v.as_chunks_mut::<4>().0.iter_mut().zip(&self.px) {
+            let f = 1.0 - p[3];
+            for c in 0..3 {
+                s[c] = ((p[c] + f).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            }
+        }
+        v
+    }
+
     /// RGB de 8 bits sobre blanco.
     pub fn rgb8_sobre_blanco(&self) -> Vec<u8> {
         let mut v = Vec::with_capacity(self.px.len() * 3);

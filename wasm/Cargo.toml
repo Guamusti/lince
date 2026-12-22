@@ -1,0 +1,16 @@
+[package]
+name = "lince-wasm"
+description = "Lince para el navegador: una interfaz C mínima, sin dependencias"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+lince.workspace = true
+
+# La frontera con JavaScript necesita `unsafe`; el resto de lints, como en todo el proyecto.
+[lints.rust]
+unsafe_code = "allow"

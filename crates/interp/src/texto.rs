@@ -8,6 +8,9 @@ use sintaxis::{Objeto, Resultado};
 use crate::contenido::Interprete;
 use crate::fuente::{CacheFuentes, Dibujo, Fuente, contornear};
 
+/// Aviso de texto que no se ve porque falta su fuente.
+pub const SIN_LETRA: &str = "letras de una fuente que no está en el fichero";
+
 #[derive(Clone)]
 pub struct EstadoTexto {
     fuente: Option<Arc<Fuente>>,
@@ -263,6 +266,9 @@ impl Interprete<'_> {
             let (l, n) = f.letra(r);
             r = &r[n.min(r.len())..];
             let m = ctm.tras(&self.fuentes.t.tm).tras(&fuera).tras(&Matriz::mover(-l.origen.0, -l.origen.1));
+            if l.falta && ver && modo != 3 {
+                self.avisos.insert(SIN_LETRA);
+            }
             match l.dibujo {
                 Dibujo::Glifo(g, k) if ver && modo != 3 => {
                     let m = m.tras(&Matriz::new(k, 0.0, 0.0, 1.0, 0.0, 0.0));

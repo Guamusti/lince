@@ -9,9 +9,15 @@ pub struct Ocultos {
     apagadas: HashSet<Ref>,
     /// Todas apagadas salvo estas (`/BaseState /OFF`).
     solo: Option<HashSet<Ref>>,
+    /// Las ha elegido quien llama: no se mira lo que cada grupo diga de sí mismo.
+    fijas: bool,
 }
 
 impl Ocultos {
+    pub fn fijas(apagadas: &[Ref]) -> Ocultos {
+        Ocultos { apagadas: apagadas.iter().copied().collect(), solo: None, fijas: true }
+    }
+
     pub fn cargar(doc: &Documento) -> Ocultos {
         Self::leer(doc).unwrap_or_default()
     }
@@ -26,7 +32,7 @@ impl Ocultos {
             v.as_ref().and_then(|v| v.como_array()).map_or(HashSet::new(), |a| a.iter().filter_map(Objeto::como_ref).collect())
         };
         let base = d.get(b"BaseState").and_then(|o| doc.resolver(o).ok()).is_some_and(|b| b.es_nombre(b"OFF"));
-        Some(Ocultos { apagadas: refs(b"OFF"), solo: base.then(|| refs(b"ON")) })
+        Some(Ocultos { apagadas: refs(b"OFF"), solo: base.then(|| refs(b"ON")), fijas: false })
     }
 
     fn apagada(&self, r: &Ref) -> bool {
@@ -42,7 +48,7 @@ impl Ocultos {
             let w = doc.resolver(u.como_dic()?.get(b"View")?).ok()?;
             Some(doc.resolver(w.como_dic()?.get(b"ViewState")?).ok()?.es_nombre(b"OFF"))
         };
-        if no_en_pantalla(o) == Some(true) {
+        if !self.fijas && no_en_pantalla(o) == Some(true) {
             return true;
         }
         if self.apagadas.is_empty() && self.solo.is_none() {

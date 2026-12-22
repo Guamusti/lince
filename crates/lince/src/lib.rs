@@ -15,8 +15,8 @@ use std::sync::Arc;
 
 use raster::Matriz;
 
-pub use interp::Avisos;
-pub use sintaxis::{Ejecutor, Error, Fuente, FuenteMemoria, Resultado, Secuencial};
+pub use interp::{Avisos, Opciones};
+pub use sintaxis::{Ejecutor, Error, Fuente, FuenteMemoria, Ref, Resultado, Secuencial};
 
 /// Nombre y versión que el adaptador anuncia a la arena.
 pub const NOMBRE: &str = "Lince";
@@ -86,13 +86,6 @@ pub struct Imagen {
     pub avisos: Avisos,
 }
 
-impl Imagen {
-    /// RGBA de 8 bits (opaco), para un `ImageData` del navegador.
-    pub fn rgba(&self) -> Vec<u8> {
-        self.rgb.as_chunks::<3>().0.iter().flat_map(|&[r, g, b]| [r, g, b, 255]).collect()
-    }
-}
-
 /// Tamaño en píxeles con el lado mayor a `lado`: el `encajar()` de `comun.h` de la arena
 /// (redondeo +0,5 y mínimo 1).
 pub fn encajar(w: f64, h: f64, lado: u32) -> (u32, u32) {
@@ -147,9 +140,26 @@ impl Documento {
         let (wpt, hpt) = p.tamano_pt();
         let (wpx, hpx) = encajar(wpt, hpt, lado_px);
         let base = matriz_dispositivo(&p, wpx, hpx);
-        let reparto = |n: usize, f: &(dyn Fn(usize) + Sync)| self.ejecutor.para_cada(n, f);
-        let (capa, avisos) = interp::dibujar_pagina(&self.doc, &p, base, wpx as usize, hpx as usize, &reparto)?;
+        let (capa, avisos) = self.capa(&p, base, wpx, hpx, &Opciones::default())?;
         Ok(Imagen { ancho: wpx, alto: hpx, rgb: capa.rgb8_sobre_blanco(), avisos })
+    }
+
+    /// Dibuja lo que se ve de la página `n` en una ventana de `ancho` × `alto` píxeles, con `m`
+    /// (`[a b c d e f]`) de unidades de usuario a píxeles. Da RGBA de 8 bits sobre fondo blanco.
+    pub fn dibujar_ventana(&self, n: usize, m: [f64; 6], ancho: u32, alto: u32, o: &Opciones) -> Resultado<(Vec<u8>, Avisos)> {
+        let p = self.pagina(n)?;
+        let [a, b, c, d, e, f] = m;
+        let m = Matriz::new(a, b, c, d, e, f);
+        if ancho == 0 || alto == 0 || ancho.max(alto) > TOPE_LADO || !m.es_finita() {
+            return Err(Error::new("ventana que no se puede dibujar"));
+        }
+        let (capa, avisos) = self.capa(&p, m, ancho, alto, o)?;
+        Ok((capa.rgba8_sobre_blanco(), avisos))
+    }
+
+    fn capa(&self, p: &sintaxis::Pagina, m: Matriz, w: u32, h: u32, o: &Opciones) -> Resultado<(raster::Capa, Avisos)> {
+        let reparto = |n: usize, f: &(dyn Fn(usize) + Sync)| self.ejecutor.para_cada(n, f);
+        interp::dibujar_pagina(&self.doc, p, m, w as usize, h as usize, o, &reparto)
     }
 }
 

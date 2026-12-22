@@ -77,6 +77,8 @@ pub struct Letra {
     pub origen: (f64, f64),
     /// Un solo byte con el código 32: le afecta `Tw`.
     pub blanco: bool,
+    /// La fuente no viene en el fichero y la que la sustituye no tiene esta letra.
+    pub falta: bool,
 }
 
 pub enum Dibujo {
@@ -287,7 +289,7 @@ impl Fuente {
     pub fn letra(&self, s: &[u8]) -> (Letra, usize) {
         let b = s[0];
         let i = b as usize;
-        let una = |dibujo, avance| (Letra { dibujo, avance, origen: (0.0, 0.0), blanco: b == 32 }, 1);
+        let una = |dibujo, avance| (Letra { dibujo, avance, origen: (0.0, 0.0), blanco: b == 32, falta: false }, 1);
         match &self.clase {
             Clase::Simple(f) => {
                 una(f.glifos[i].map_or(Dibujo::Nada, |g| Dibujo::Glifo(g, f.estrecha[i])), f.anchos[i])
@@ -308,6 +310,7 @@ impl Fuente {
                     avance: ancho,
                     origen: (0.0, 0.0),
                     blanco: n == 1 && b == 32,
+                    falta: f.sustituida && g.is_none() && cid > 1,
                 };
                 if f.cmap.vertical {
                     let [w, x, y] = buscar(&f.verticales, cid).unwrap_or([f.dw2[1], ancho * 500.0, f.dw2[0]]);

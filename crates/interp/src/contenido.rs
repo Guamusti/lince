@@ -869,6 +869,15 @@ fn numero(v: &[u8]) -> Option<(f64, usize)> {
     Some((if neg { -x } else { x }, i))
 }
 
+/// Qué se dibuja de una página. Por defecto, lo que se ve al abrirla.
+#[derive(Debug, Clone, Default)]
+pub struct Opciones {
+    /// Sin los campos de formulario: los pone quien llama, para poder rellenarlos.
+    pub sin_campos: bool,
+    /// Capas apagadas, en vez de las que diga el documento.
+    pub apagadas: Option<Vec<Ref>>,
+}
+
 /// Dibuja el contenido de una página en una capa de `ancho` × `alto`, con `base` como matriz de usuario
 /// a píxel. Devuelve también los avisos de lo que la página usa y aún no se dibuja.
 pub fn dibujar_pagina(
@@ -877,6 +886,7 @@ pub fn dibujar_pagina(
     base: Matriz,
     ancho: usize,
     alto: usize,
+    opciones: &Opciones,
     reparto: Reparto,
 ) -> Resultado<(Capa, Avisos)> {
     let dic = doc.dic_pagina(pagina)?;
@@ -884,6 +894,9 @@ pub fn dibujar_pagina(
     let origen = Contenidos::new(doc, flujos);
     let mut it = Interprete::new(doc, reparto, base, ancho, alto);
     it.recursos = pagina.recursos.clone();
+    if let Some(v) = &opciones.apagadas {
+        it.ocultos = Arc::new(Ocultos::fijas(v));
+    }
     let origen = it.ejecutar_origen(origen)?;
     it.cerrar_pila(0)?;
     if let Some(d) = dic.como_dic().filter(|d| d.contiene(b"Annots")) {
@@ -894,7 +907,7 @@ pub fn dibujar_pagina(
         }
         it.estado = Estado::new(base, Caja::new(0.0, 0.0, ancho as f64, alto as f64));
         it.recursos = None;
-        it.anotaciones(d, pagina.giro)?;
+        it.anotaciones(d, pagina.giro, opciones.sin_campos)?;
         it.cerrar_pila(0)?;
     }
     if origen.roto {

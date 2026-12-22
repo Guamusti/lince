@@ -9,6 +9,7 @@ members = [
     "crates/fuentes",
     "crates/lince",
     "arena",
+    "wasm",
 ]
 
 [workspace.package]
@@ -24,7 +25,7 @@ funciones = { path = "crates/funciones" }
 raster = { path = "crates/raster" }
 interp = { path = "crates/interp" }
 lince = { path = "crates/lince" }
-# Única dependencia externa por ahora: inflate de Flate (ver README, «Dependencias»).
+# Solo para los tests: fabricar PDFs comprimidos.
 miniz_oxide = "0.8"
 
 [workspace.lints.rust]
@@ -37,3 +38,10 @@ unwrap_used = "warn"
 lto = "fat"
 codegen-units = 1
 debug = "line-tables-only"
+
+# Para el navegador: lo que se descarga importa tanto como la velocidad.
+[profile.web]
+inherits = "release"
+debug = false
+strip = true
+panic = "abort"

@@ -21,11 +21,14 @@ const KAPPA: f64 = 0.552_284_749_830_793_4;
 impl Interprete<'_> {
     /// Pinta encima de la página las apariencias normales (`/AP /N`) de sus anotaciones, y las de las
     /// más corrientes que no la traen.
-    pub fn anotaciones(&mut self, pagina: &Dic, giro: u32) -> Resultado<()> {
+    pub fn anotaciones(&mut self, pagina: &Dic, giro: u32, sin_campos: bool) -> Resultado<()> {
         let Some(v) = pagina.get(b"Annots").and_then(|o| self.doc.resolver(o).ok()) else { return Ok(()) };
         for o in v.como_array().unwrap_or_default().iter().take(TOPE) {
             let Ok(a) = self.doc.resolver(o) else { continue };
             if let Some(d) = a.como_dic() {
+                if sin_campos && self.es_campo(d) {
+                    continue;
+                }
                 self.guardar();
                 let r = self.anotacion(d, giro);
                 self.restaurar()?;
@@ -33,6 +36,18 @@ impl Interprete<'_> {
             }
         }
         Ok(())
+    }
+
+    /// Si es un campo que se rellena. Una firma no lo es: solo se mira.
+    fn es_campo(&self, d: &Dic) -> bool {
+        let es = |d: &Dic, k: &[u8], v: &[u8]| {
+            d.get(k).and_then(|o| self.doc.resolver(o).ok()).map(|o| o.es_nombre(v))
+        };
+        if es(d, b"Subtype", b"Widget") != Some(true) {
+            return false;
+        }
+        let padre = || es(self.doc.resolver(d.get(b"Parent")?).ok()?.como_dic()?, b"FT", b"Sig");
+        es(d, b"FT", b"Sig").or_else(padre) != Some(true)
     }
 
     fn anotacion(&mut self, d: &Dic, giro: u32) -> Resultado<()> {
