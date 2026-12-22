@@ -60,6 +60,11 @@ RUSTFLAGS="-C target-feature=+simd128" cargo build --profile web -p lince-wasm -
   - Un formulario con mucho dibujo que se repite en otra página se guarda ya traducido, y solo vale si el sitio, el
     estado, las capas y los recursos son los mismos.
   - Un contenido enorme se interpreta en trozos a la vez; si uno depende de algo que no sabe, se sigue en secuencia.
+  - Recortes convexos: si las cuerdas de sus bordes demuestran que no quitan nada de una banda, no se tocan sus puntos.
+    Un relleno opaco que lo tapa todo se apunta como color, y solo se escribe si hace falta.
+  - Mallas: del último triángulo al primero, saltando los grupos cuyas losas ya están llenas.
+  - Sombreados axiales y radiales: una tabla de 1024 tramos, solo donde se ha comprobado que interpolar no se aparta más
+    de un cuarto de nivel de 8 bits; en los demás tramos se evalúa la función.
 - **Más fino donde hace falta** (`dibujar`, no `dibujar_ventana`): la cobertura exacta de cada pintura no basta
   cuando se componen varias que comparten bordes. Los grupos con modos de fusión y las páginas con polígonos que
   comparten lados se componen con 4 × 4 píxeles por cada uno de la página, y luego se promedian.
@@ -76,14 +81,16 @@ de esos idiomas sin fuente incrustada, campos de formulario con valor pero sin a
 `bench/evolucion.html` guarda la historia entera, con las 16 sesiones de la arena. En el corpus de la arena:
 conformidad 56/56, hostiles 29/29 y fuzzing 150/150.
 
+Las 16 sesiones suman 5,4 s en un i5-14600KF con 20 hilos (7,2 s antes de F13).
+
 Dentro de Paper Reader (Chrome, 1200 px, primera página de 1133 PDFs), el 22-12-2026: mediana de 5,5 ms frente a
 6,8 de pdf.js 4.10.38; percentil 95, 78 frente a 70. Lince gana en 665 de los 1047 que dibujan los dos.
 
 ```sh
 python bench/arena.py                                                   # notas como las de la web, con las referencias
-python bench/medir.py lince --iteracion "F11 · nombre"                  # las 16 sesiones de la arena
+python bench/medir.py lince --iteracion "F13 · nombre"                  # las 16 sesiones de la arena
 node bench/navegador.mjs SALIDA.json --carpeta DIR                      # en el lector
-python bench/resumen_navegador.py SALIDA.json --iteracion "F11 · nombre" --commit SHA
+python bench/resumen_navegador.py SALIDA.json --iteracion "F13 · nombre" --commit SHA
 python bench/grafica.py                                                 # rehace evolucion.html
 ```
 
