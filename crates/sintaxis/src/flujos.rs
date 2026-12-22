@@ -2,13 +2,32 @@
 
 use std::sync::Arc;
 
-use filtros::{A85, Bytes, Dct, Fax, Flate, Hex, Jbig2, Jpx, Lzw, Origen, Parametros, ParametrosFax, ParametrosJpx, PorGolpes, Predictor, Tiradas};
+use filtros::{MINIMO_PARALELO, A85, Bytes, Dct, Fax, Flate, FlateParalelo, Hex, Jbig2, Jpx, Lzw, Origen, Parametros, ParametrosFax, ParametrosJpx, PorGolpes, Predictor, Tiradas};
 
 use crate::xref::leer_exacto;
-use crate::{Fuente, Objeto, Resultado, error};
+use crate::{Ejecutor, Fuente, Objeto, Resultado, error};
 
 /// Nombre interno de un Flate que ya se ha aplicado: solo le falta el predictor.
 pub const FLATE_HECHO: &[u8] = b"FlateDecode hecho";
+
+pub fn es_flate(o: &Objeto) -> bool {
+    o.es_nombre(b"FlateDecode") || o.es_nombre(b"Fl")
+}
+
+/// Un Flate grande de los bytes `[ini, fin)` del fichero, descomprimido entre todos los hilos. `None` si no compensa.
+pub fn flate_repartido(fuente: &Arc<dyn Fuente>, ini: u64, fin: u64, ejecutor: &Arc<dyn Ejecutor>) -> Resultado<Option<Box<dyn Origen + Send>>> {
+    let hilos = ejecutor.hilos();
+    if hilos < 2 || fin - ini < MINIMO_PARALELO {
+        return Ok(None);
+    }
+    let (fuente, ejecutor) = (fuente.clone(), ejecutor.clone());
+    let leer = Arc::new(move |p: u64, b: &mut [u8]| {
+        let n = (b.len() as u64).min((fin - ini).saturating_sub(p)) as usize;
+        fuente.leer_en(ini + p, &mut b[..n]).unwrap_or(0)
+    });
+    let o = FlateParalelo::new(leer, fin - ini, Arc::new(move |n, g| ejecutor.para_cada(n, g)), hilos)?;
+    Ok(Some(Box::new(o)))
+}
 
 /// Aplica `/Filter` y `/DecodeParms` (ya resueltos) sobre los bytes crudos de un stream.
 pub fn aplicar_filtros(

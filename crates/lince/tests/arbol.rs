@@ -36,6 +36,7 @@ impl Ejecutor for Cuatro {
 
 /// Cadena de `n` nodos como la de infinito: el nodo k tiene /Kids [página k, nodo k+1]. Con
 /// MediaBox y Rotate heredados de lejos y números de objeto barajados.
+#[derive(Default)]
 struct Opciones {
     n: usize,
     /// Nodo con un /Count falso.
@@ -44,6 +45,14 @@ struct Opciones {
     hoja_sin_tipo: Option<usize>,
     /// Nodo con la clave Kids escrita con un escape: el prefiltro no la ve.
     kids_escapado: Option<usize>,
+    /// Nodo cuya página es también la de otro.
+    repetida: Option<usize>,
+    /// Nodo que apunta a uno de más arriba en vez de al siguiente.
+    ciclo: Option<usize>,
+    /// Con el nodo siguiente a veces delante de la página, y a veces con más páginas por medio.
+    desorden: bool,
+    /// Uno de cada tantos objetos va suelto por el fichero.
+    sueltos: Option<usize>,
 }
 
 fn cadena(o: &Opciones) -> Vec<u8> {
@@ -62,10 +71,28 @@ fn cadena(o: &Opciones) -> Vec<u8> {
         }
     }
     let contenido = p.flujo("", b"0 0 1 rg 0 0 5 5 re f");
+    let mut extras = Vec::new();
     let tam = ["[0 0 30 30]", "[0 0 595 842]", "[0 0 842 595]", "[0 0 200 200]"];
     for k in 0..o.n {
-        let kids = if k + 1 < o.n { format!("[{} 0 R {} 0 R]", paginas[k], nodos[k + 1]) } else { format!("[{} 0 R]", paginas[k]) };
+        let pagina = if o.repetida == Some(k) { paginas[k / 2] } else { paginas[k] };
+        let sigue = if o.ciclo == Some(k) { nodos.get(k / 2) } else { nodos.get(k + 1) };
+        let mut hijos = vec![pagina];
+        if let Some(&s) = sigue {
+            let antes = o.desorden && k % 3 == 1;
+            hijos.insert(if antes { 0 } else { 1 }, s);
+        }
         let mut cuenta = o.n - k;
+        if o.desorden {
+            // Cada siete nodos, tres páginas más: una delante y dos detrás.
+            cuenta += 3 * (o.n.div_ceil(7) - k.div_ceil(7));
+            if k % 7 == 0 {
+                let mas: Vec<usize> = (0..3).map(|i| p.obj(format!("<< /Type /Page /MediaBox [0 0 {} 9] >>", 50 + k + i))).collect();
+                hijos.insert(0, mas[0]);
+                hijos.extend(&mas[1..]);
+                extras.extend(mas);
+            }
+        }
+        let kids = format!("[{}]", hijos.iter().map(|h| format!("{h} 0 R ")).collect::<String>());
         if o.count_falso == Some(k) {
             cuenta += 7;
         }
@@ -83,8 +110,14 @@ fn cadena(o: &Opciones) -> Vec<u8> {
         p.poner(paginas[k], format!("<< {tipo}/Contents {contenido} 0 R{propia} >>"));
     }
     p.poner(cat, format!("<< /Type /Catalog /Pages {} 0 R >>", nodos[0]));
-    let mut comprimidos: Vec<usize> = nodos.iter().chain(&paginas).copied().collect();
+    let mut comprimidos: Vec<usize> = nodos.iter().chain(&paginas).chain(&extras).copied().collect();
     comprimidos.push(cat);
+    if let Some(cada) = o.sueltos {
+        comprimidos.retain(|c| !c.is_multiple_of(cada));
+    }
+    if comprimidos.is_empty() {
+        return p.terminar(cat);
+    }
     p.terminar_con(cat, &comprimidos, Indice::Stream { predictor: true })
 }
 
@@ -123,24 +156,41 @@ fn comprobar(o: Opciones) {
 
 #[test]
 fn cadena_limpia() {
-    comprimir_y_comprobar(None, None, None);
+    comprobar(Opciones { n: 1200, ..Default::default() });
 }
 
 #[test]
 fn count_falso_a_media_cadena() {
-    comprimir_y_comprobar(Some(400), None, None);
+    comprobar(Opciones { n: 1200, count_falso: Some(400), ..Default::default() });
+    comprobar(Opciones { n: 1200, count_falso: Some(1100), desorden: true, ..Default::default() });
 }
 
 #[test]
 fn hoja_sin_tipo() {
-    comprimir_y_comprobar(None, Some(700), None);
+    comprobar(Opciones { n: 1200, hoja_sin_tipo: Some(700), ..Default::default() });
 }
 
 #[test]
 fn kids_con_escape() {
-    comprimir_y_comprobar(None, None, Some(300));
+    comprobar(Opciones { n: 1200, kids_escapado: Some(300), ..Default::default() });
 }
 
-fn comprimir_y_comprobar(count_falso: Option<usize>, hoja_sin_tipo: Option<usize>, kids_escapado: Option<usize>) {
-    comprobar(Opciones { n: 1200, count_falso, hoja_sin_tipo, kids_escapado });
+#[test]
+fn paginas_antes_y_despues_del_nodo() {
+    comprobar(Opciones { n: 1200, desorden: true, ..Default::default() });
+}
+
+#[test]
+fn pagina_repetida_y_ciclo() {
+    comprobar(Opciones { n: 1200, repetida: Some(900), ..Default::default() });
+    comprobar(Opciones { n: 1200, ciclo: Some(900), ..Default::default() });
+    comprobar(Opciones { n: 1200, ciclo: Some(20), desorden: true, ..Default::default() });
+}
+
+/// Algunos objetos, o todos, no están en object streams: el primer escaneo no los ve.
+#[test]
+fn objetos_sueltos() {
+    for cada in [1, 2, 3, 50, 1000] {
+        comprobar(Opciones { n: 1200, sueltos: Some(cada), desorden: cada == 3, ..Default::default() });
+    }
 }

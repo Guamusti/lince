@@ -12,11 +12,12 @@
 //!   agota, se usa el camino normal.
 
 use std::borrow::Cow;
-use std::collections::HashSet;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::documento::Cache;
-use crate::{Dic, Documento, Objeto, Resultado, error};
+use crate::{Dic, Documento, Ejecutor, Objeto, Resultado, error};
 
 /// Una página ya con sus atributos heredados resueltos.
 #[derive(Debug, Clone)]
@@ -126,7 +127,7 @@ impl Ficha {
 }
 
 /// Fichas sacadas de antemano, por número de objeto.
-pub(crate) type Fichas = Vec<Option<Ficha>>;
+pub(crate) type Fichas = HashMap<u32, Ficha>;
 
 /// Fichas del árbol más un resumen denso de lo que el descenso mira en cada nodo: si tiene
 /// ficha, si es nodo, su `/Count`, si tiene claves heredables y sus hijos (si son una lista
@@ -134,14 +135,23 @@ pub(crate) type Fichas = Vec<Option<Ficha>>;
 /// precalculado.
 pub(crate) struct Arbol {
     pub(crate) fichas: Fichas,
-    resumen: Vec<Resumen>,
-    hijos: Vec<u32>,
+    /// Si se han mirado todos los objetos.
+    pub(crate) completo: bool,
+    /// Los resúmenes por número de objeto, en trozos de `TROZO_TABLA`.
+    tabla: Vec<Box<[[AtomicU64; 2]]>>,
+    n: usize,
+    /// Las listas de hijos largas, por lotes.
+    hijos: Vec<Vec<u32>>,
+    saltos: OnceLock<Option<HashMap<u32, Salto>>>,
 }
 
-#[derive(Clone, Copy, Default)]
+const TROZO_TABLA: usize = 1 << 15;
+
+/// Los bits de abajo, y los hijos: hasta `JUNTOS`, o en qué lote está la lista y dónde empieza.
+#[derive(Clone, Copy)]
 pub(crate) struct Resumen {
     bits: u64,
-    hijos_ini: u32,
+    hijos: u64,
 }
 
 const PRESENTE: u64 = 1 << 63;
@@ -254,7 +264,7 @@ pub(crate) fn resumen_rapido(b: &[u8], hijos: &mut Vec<u32>) -> Option<u64> {
     }
     i += 2;
     let hijos_ini = hijos.len();
-    let (mut es_pages, mut es_page, mut tiene_kids) = (false, false, false);
+    let (mut es_pages, mut es_page, mut tiene_kids, mut hereda) = (false, false, false, false);
     let mut cuenta_v: Option<u64> = None;
     loop {
         saltar(&mut i);
@@ -342,11 +352,8 @@ pub(crate) fn resumen_rapido(b: &[u8], hijos: &mut Vec<u32>) -> Option<u64> {
                     }
                 }
             }
-            b"MediaBox" | b"CropBox" | b"Rotate" | b"Resources" | b"UserUnit" => {
-                hijos.truncate(hijos_ini);
-                return None;
-            }
             _ => {
+                hereda |= matches!(clave, b"MediaBox" | b"CropBox" | b"Rotate" | b"Resources");
                 if saltar_valor(&mut i).is_none() {
                     hijos.truncate(hijos_ini);
                     return None;
@@ -365,6 +372,11 @@ pub(crate) fn resumen_rapido(b: &[u8], hijos: &mut Vec<u32>) -> Option<u64> {
         return Some(0);
     };
     if nodo {
+        // Las claves heredables de los nodos hacen falta para bajar: que las guarde el parser.
+        if hereda {
+            hijos.truncate(hijos_ini);
+            return None;
+        }
         let Some(c) = cuenta_v else {
             hijos.truncate(hijos_ini);
             return None;
@@ -377,7 +389,25 @@ pub(crate) fn resumen_rapido(b: &[u8], hijos: &mut Vec<u32>) -> Option<u64> {
         Some(PRESENTE | NODO | PLANOS | c | ((n as u64) << DESP_LARGO))
     } else {
         hijos.truncate(hijos_ini);
-        Some(PRESENTE)
+        Some(if hereda { PRESENTE | HEREDA } else { PRESENTE })
+    }
+}
+
+/// Hijos que caben en la propia tabla.
+const JUNTOS: usize = 2;
+
+/// Los hijos de un nodo.
+enum Hijos<'a> {
+    Juntos([u32; JUNTOS], usize),
+    Lista(&'a [u32]),
+}
+
+impl Hijos<'_> {
+    fn lista(&self) -> &[u32] {
+        match self {
+            Hijos::Juntos(v, n) => &v[..*n],
+            Hijos::Lista(v) => v,
+        }
     }
 }
 
@@ -409,31 +439,68 @@ impl Arbol {
         Resumido { bits: r, hijos }
     }
 
-    pub(crate) fn new(n: usize) -> Self {
-        let mut fichas = Vec::new();
-        fichas.resize_with(n, || None);
-        Self { fichas, resumen: vec![Resumen::default(); n], hijos: Vec::new() }
+    pub(crate) fn new(n: usize, completo: bool, ejecutor: &dyn Ejecutor) -> Self {
+        // La tabla puede ocupar decenas de megas: también cuesta ponerla a cero.
+        let trozos: Vec<Mutex<Box<[[AtomicU64; 2]]>>> = (0..n.div_ceil(TROZO_TABLA)).map(|_| Mutex::default()).collect();
+        ejecutor.para_cada(trozos.len(), &|i| {
+            let largo = TROZO_TABLA.min(n - i * TROZO_TABLA);
+            if let Ok(mut t) = trozos[i].lock() {
+                *t = (0..largo).map(|_| [AtomicU64::new(0), AtomicU64::new(0)]).collect();
+            }
+        });
+        let tabla = trozos.into_iter().map(|t| t.into_inner().unwrap_or_default()).collect();
+        Self { fichas: HashMap::new(), completo, tabla, n, hijos: Vec::new(), saltos: OnceLock::new() }
     }
 
-    pub(crate) fn poner(&mut self, num: u32, f: Option<Ficha>, bits: u64, hijos: &[u32]) {
-        let i = num as usize;
-        let mut res = Resumen { bits, hijos_ini: 0 };
+    fn fila(&self, num: u32) -> Option<&[AtomicU64; 2]> {
+        self.tabla.get(num as usize / TROZO_TABLA)?.get(num as usize % TROZO_TABLA)
+    }
+
+    /// Pone el resumen de un objeto. Los hijos que no quepan van a `largos`, que es la lista del lote `lote`.
+    pub(crate) fn poner(&self, num: u32, mut bits: u64, hijos: &[u32], lote: usize, largos: &mut Vec<u32>) {
+        let Some(f) = self.fila(num) else { return };
+        let mut h = 0;
         if bits & PLANOS != 0 {
-            match u32::try_from(self.hijos.len()) {
-                Ok(ini) => {
-                    res.hijos_ini = ini;
-                    self.hijos.extend_from_slice(hijos);
-                }
-                Err(_) => res.bits &= !PLANOS,
+            if hijos.len() <= JUNTOS {
+                h = hijos.iter().rev().fold(0, |h, &k| h << 32 | k as u64);
+            } else if let (Ok(l), Ok(ini)) = (u32::try_from(lote), u32::try_from(largos.len())) {
+                h = (l as u64) << 32 | ini as u64;
+                largos.extend_from_slice(hijos);
+            } else {
+                bits &= !PLANOS;
             }
         }
-        self.fichas[i] = f;
-        self.resumen[i] = res;
+        f[1].store(h, Ordering::Relaxed);
+        f[0].store(bits, Ordering::Relaxed);
+    }
+
+    /// Junta lo que ha sacado cada lote, en orden.
+    pub(crate) fn cerrar(mut self, lotes: impl Iterator<Item = (Vec<(u32, Ficha)>, Vec<u32>)>) -> Self {
+        for (fichas, hijos) in lotes {
+            self.fichas.extend(fichas);
+            self.hijos.push(hijos);
+        }
+        self
+    }
+
+    fn en(&self, num: u32) -> Option<Resumen> {
+        let f = self.fila(num)?;
+        let r = Resumen { bits: f[0].load(Ordering::Relaxed), hijos: f[1].load(Ordering::Relaxed) };
+        (r.bits & PRESENTE != 0).then_some(r)
+    }
+
+    fn hijos(&self, r: Resumen) -> Hijos<'_> {
+        let n = (r.bits >> DESP_LARGO) as usize & (TOPE_PLANOS - 1);
+        if n <= JUNTOS {
+            return Hijos::Juntos([r.hijos as u32, (r.hijos >> 32) as u32], n);
+        }
+        let ini = r.hijos as u32 as usize;
+        Hijos::Lista(self.hijos.get((r.hijos >> 32) as usize).and_then(|l| l.get(ini..ini + n)).unwrap_or(&[]))
     }
 
     fn resumen(&self, o: &Objeto) -> Option<Resumen> {
         let Objeto::Ref(r) = o else { return None };
-        self.resumen.get(r.num as usize).copied().filter(|v| v.bits & PRESENTE != 0)
+        self.en(r.num)
     }
 
     /// (es nodo, `/Count`) de un hijo, si tiene ficha.
@@ -450,7 +517,7 @@ struct Paso<'a> {
     nodo: bool,
     cuenta: Option<usize>,
     hereda: bool,
-    planos: Option<&'a [u32]>,
+    planos: Option<Hijos<'a>>,
     ficha: Option<Cow<'a, Ficha>>,
 }
 
@@ -459,16 +526,11 @@ fn paso<'a>(doc: &Documento, nodo: &Objeto, arbol: Option<&'a Arbol>) -> Resulta
         && let Some(r) = a.resumen(nodo)
     {
         let b = r.bits;
-        let planos = (b & PLANOS != 0).then(|| {
-            let ini = r.hijos_ini as usize;
-            let largo = ((b >> DESP_LARGO) as usize) & (TOPE_PLANOS - 1);
-            &a.hijos[ini..ini + largo]
-        });
         return Ok(Some(Paso {
             nodo: b & NODO != 0,
             cuenta: if b & SIN_CUENTA != 0 { None } else { Some((b & CUENTA) as usize) },
             hereda: b & HEREDA != 0,
-            planos,
+            planos: (b & PLANOS != 0).then(|| a.hijos(r)),
             ficha: None,
         }));
     }
@@ -488,13 +550,15 @@ struct Heredado {
 const CARTA: [f64; 4] = [0.0, 0.0, 612.0, 792.0];
 
 /// Niveles que baja el camino rápido antes de rendirse al normal.
-const TOPE_NIVELES_RAPIDO: usize = 32;
+const TOPE_NIVELES_RAPIDO: usize = 12;
+/// Nodos sin ficha que se resuelven uno a uno antes de sacar las de todo el documento.
+const TOPE_FALTAN: usize = 256;
 
 /// La ficha de un nodo: de las ya sacadas si la hay; si no, resolviéndolo. `None` si no es un
 /// diccionario.
 fn ficha<'a>(doc: &Documento, nodo: &Objeto, fichas: Option<&'a Fichas>) -> Resultado<Option<Cow<'a, Ficha>>> {
     if let (Objeto::Ref(r), Some(f)) = (nodo, fichas)
-        && let Some(Some(fi)) = f.get(r.num as usize)
+        && let Some(fi) = f.get(&r.num)
     {
         return Ok(Some(Cow::Borrowed(fi)));
     }
@@ -598,6 +662,8 @@ pub(crate) enum Busqueda {
     NoCuadra,
     /// Está más honda que el tope de niveles.
     Lejos,
+    /// Demasiados nodos sin ficha, y puede que se puedan sacar.
+    Falta,
 }
 
 /// La ficha de un paso: la que ya traía o, si venía del resumen, la de las fichas.
@@ -624,7 +690,11 @@ pub(crate) fn buscar(doc: &Documento, mut i: usize, arbol: Option<&Arbol>) -> Re
         vistos.insertar(x.num);
     }
     let mut h = Arc::new(Heredado::default());
+    let mut faltan = 0;
     for _ in 0..tope {
+        if faltan > TOPE_FALTAN && arbol.is_some_and(|a| !a.completo) {
+            return Ok(Busqueda::Falta);
+        }
         let Some(mut p) = paso(doc, &nodo, arbol)? else { return Ok(Busqueda::NoCuadra) };
         if p.hereda {
             let Some(f) = con_ficha(doc, fichas, p.ficha.take(), &nodo)? else { return Ok(Busqueda::NoCuadra) };
@@ -652,6 +722,7 @@ pub(crate) fn buscar(doc: &Documento, mut i: usize, arbol: Option<&Arbol>) -> Re
                 Some((true, Some(c))) => c,
                 Some((true, None)) => return Ok(false),
                 None => {
+                    faltan += 1;
                     let Some(kf) = ficha(doc, k, fichas)? else { return Ok(true) }; // hijo roto: no cuenta
                     if kf.nodo {
                         match cuenta(doc, &kf) {
@@ -674,7 +745,7 @@ pub(crate) fn buscar(doc: &Documento, mut i: usize, arbol: Option<&Arbol>) -> Re
             Ok(true)
         };
         if let Some(pl) = p.planos {
-            for &num in pl {
+            for &num in pl.lista() {
                 if !visitar(&Objeto::Ref(crate::Ref { num, generacion: 0 }))? {
                     return Ok(Busqueda::NoCuadra);
                 }
@@ -698,6 +769,162 @@ pub(crate) fn buscar(doc: &Documento, mut i: usize, arbol: Option<&Arbol>) -> Re
         }
     }
     Ok(Busqueda::Lejos)
+}
+
+/// Un nodo que solo tiene otro nodo entre sus hijos: un eslabón de una cadena.
+struct Eslabon {
+    sigue: u32,
+    /// Páginas antes y después de él.
+    antes: usize,
+    despues: usize,
+    hereda: bool,
+}
+
+/// Un tramo de una cadena ya recorrido: de un nodo de corte al siguiente, o hasta donde se acabe la cadena.
+struct Salto {
+    fin: u32,
+    antes: usize,
+    despues: usize,
+    /// Nodos con claves heredables, en orden.
+    hereda: Vec<u32>,
+}
+
+/// Cuántos cortes se intentan en las cadenas.
+const CORTES: usize = 4096;
+
+impl Arbol {
+    /// El eslabón de un nodo, si lo es y sus cuentas cuadran. `ver` recibe todos sus hijos.
+    fn eslabon(&self, r: Resumen, mut ver: impl FnMut(u32)) -> Option<Eslabon> {
+        if r.bits & (NODO | PLANOS | SIN_CUENTA) != NODO | PLANOS {
+            return None;
+        }
+        let mut e = Eslabon { sigue: 0, antes: 0, despues: 0, hereda: r.bits & HEREDA != 0 };
+        let mut suma = None;
+        for &k in self.hijos(r).lista() {
+            let b = self.en(k)?.bits;
+            if b & NODO == 0 {
+                *if suma.is_none() { &mut e.antes } else { &mut e.despues } += 1;
+            } else if suma.is_some() || b & SIN_CUENTA != 0 {
+                return None;
+            } else {
+                (suma, e.sigue) = (Some((b & CUENTA) as usize), k);
+            }
+        }
+        if suma?.checked_add(e.antes + e.despues) != Some((r.bits & CUENTA) as usize) {
+            return None;
+        }
+        self.hijos(r).lista().iter().for_each(|&k| ver(k));
+        Some(e)
+    }
+
+    /// Corta las cadenas del árbol por nodos al azar y las recorre a la vez, comprobando en todos los eslabones que
+    /// las cuentas cuadran y que ningún hijo sale dos veces. `None` si no es así.
+    fn saltos(&self, ejecutor: &dyn Ejecutor, raiz: u32) -> Option<&HashMap<u32, Salto>> {
+        self.saltos
+            .get_or_init(|| {
+                let mut cortes: Vec<u32> = (0..CORTES as u64)
+                    .map(|i| ((i.wrapping_mul(0x9E37_79B9_7F4A_7C15) as u128 * self.n as u128) >> 64) as u32)
+                    .filter(|&c| self.en(c).is_some_and(|r| self.eslabon(r, |_| {}).is_some()))
+                    .collect();
+                cortes.push(raiz);
+                cortes.sort_unstable();
+                cortes.dedup();
+                let vistos: Vec<AtomicU64> = (0..self.n.div_ceil(64)).map(|_| AtomicU64::new(0)).collect();
+                let mal = AtomicBool::new(false);
+                let ver = |k: u32| {
+                    let b = 1 << (k % 64);
+                    if vistos.get(k as usize / 64).is_none_or(|v| v.fetch_or(b, Ordering::Relaxed) & b != 0) {
+                        mal.store(true, Ordering::Relaxed);
+                    }
+                };
+                ver(raiz);
+                let saltos: Vec<Mutex<Option<Salto>>> = cortes.iter().map(|_| Mutex::new(None)).collect();
+                ejecutor.para_cada(cortes.len(), &|i| {
+                    let mut s = Salto { fin: cortes[i], antes: 0, despues: 0, hereda: Vec::new() };
+                    while !mal.load(Ordering::Relaxed)
+                        && let Some(e) = self.en(s.fin).and_then(|r| self.eslabon(r, ver))
+                    {
+                        if e.hereda {
+                            s.hereda.push(s.fin);
+                        }
+                        s.antes += e.antes;
+                        s.despues += e.despues;
+                        s.fin = e.sigue;
+                        if cortes.binary_search(&s.fin).is_ok() {
+                            break;
+                        }
+                    }
+                    if let Ok(mut x) = saltos[i].lock() {
+                        *x = Some(s);
+                    }
+                });
+                if mal.into_inner() {
+                    return None;
+                }
+                cortes.iter().zip(saltos).map(|(&c, s)| Some((c, s.into_inner().ok()??))).collect()
+            })
+            .as_ref()
+    }
+}
+
+/// La página `i` de un árbol que es una cadena muy larga, sin bajar nivel a nivel: comprueba lo mismo que [`buscar`]
+/// (y más, porque mira la cadena entera). `None` si no lo es, o si algo no cuadra.
+pub(crate) fn saltar(doc: &Documento, ejecutor: &dyn Ejecutor, mut i: usize, arbol: &Arbol) -> Resultado<Option<Pagina>> {
+    let Objeto::Ref(raiz) = raiz(doc)? else { return Ok(None) };
+    let Some(saltos) = arbol.saltos(ejecutor, raiz.num) else { return Ok(None) };
+    let objeto = |num| Objeto::Ref(crate::Ref { num, generacion: 0 });
+    let aplicar = |num: u32, h: Arc<Heredado>| -> Resultado<Arc<Heredado>> {
+        let nodo = objeto(num);
+        Ok(match ficha(doc, &nodo, Some(&arbol.fichas))? {
+            Some(f) => heredar(doc, &f, h)?,
+            None => h,
+        })
+    };
+    let mut h = Arc::new(Heredado::default());
+    let mut nodo = raiz.num;
+    // Cada corte sale una vez: todos los hijos son distintos, y la raíz no es hija de nadie.
+    while let Some(s) = saltos.get(&nodo)
+        && let Some(r) = arbol.en(nodo)
+        && s.fin != nodo
+    {
+        if i < s.antes || i >= (r.bits & CUENTA) as usize - s.despues {
+            break;
+        }
+        for &n in &s.hereda {
+            h = aplicar(n, h)?;
+        }
+        i -= s.antes;
+        nodo = s.fin;
+    }
+    // Dentro del tramo, de uno en uno.
+    while let Some(r) = arbol.en(nodo)
+        && r.bits & NODO != 0
+    {
+        let Some(e) = arbol.eslabon(r, |_| {}) else { return Ok(None) };
+        if e.hereda {
+            h = aplicar(nodo, h)?;
+        }
+        let hijos = arbol.hijos(r);
+        let dentro = (r.bits & CUENTA) as usize - e.antes - e.despues;
+        let k = if i < e.antes {
+            std::mem::take(&mut i)
+        } else if i < e.antes + dentro {
+            i -= e.antes;
+            e.antes
+        } else {
+            std::mem::take(&mut i) - dentro + 1
+        };
+        let Some(&k) = hijos.lista().get(k) else { return Ok(None) };
+        nodo = k;
+    }
+    let pagina = objeto(nodo);
+    match ficha(doc, &pagina, Some(&arbol.fichas))? {
+        Some(f) if !f.nodo && i == 0 => {
+            let h = heredar(doc, &f, h)?;
+            Ok(Some(hacer_pagina(doc, pagina, &f, &h)))
+        }
+        _ => Ok(None),
+    }
 }
 
 /// Camino normal: todas las páginas, en orden. Con `fichas`, las usa en vez de resolver.

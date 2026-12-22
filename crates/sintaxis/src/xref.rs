@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use filtros::Origen;
 
-use crate::flujos::{aplicar_filtros, fin_con_largo};
-use crate::{Dic, Fuente, Lector, Lexer, Objeto, Parser, Resultado, Token, Tramo, error};
+use crate::flujos::{FLATE_HECHO, aplicar_filtros, es_flate, fin_con_largo, flate_repartido};
+use crate::{Dic, Ejecutor, Fuente, Lector, Lexer, Objeto, Parser, Resultado, Token, Tramo, error};
 
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -18,9 +18,49 @@ pub enum Entrada {
     Comprimido { stm: u32, idx: u32 },
 }
 
+/// Una xref stream tal como viene en el fichero, ya descomprimida: con millones de objetos, casi todas las entradas
+/// no se miran nunca.
+#[derive(Debug)]
+struct Cruda {
+    datos: Vec<u8>,
+    /// Bytes de los tres campos y de la entrada entera.
+    w: [usize; 3],
+    ancho: usize,
+    /// El primer objeto, y cuántos hay.
+    ini: usize,
+    n: usize,
+}
+
+impl Cruda {
+    fn entrada(&self, i: usize) -> Entrada {
+        let mut o = i * self.ancho;
+        let campos = self.w.map(|w| {
+            o += w;
+            // De ocho en ocho bytes si caben, contando con lo que sigue.
+            match self.datos.get(o - w..).and_then(|b| b.first_chunk()) {
+                _ if w == 0 => 0,
+                Some(b) => u64::from_be_bytes(*b) >> (64 - 8 * w),
+                None => self.datos[o - w..o].iter().fold(0, |v, &x| v << 8 | x as u64),
+            }
+        });
+        let tipo = if self.w[0] == 0 { 1 } else { campos[0] };
+        match tipo {
+            0 => Entrada::Libre,
+            1 if campos[1] > 0 => Entrada::EnUso { off: campos[1] },
+            2 if campos[1] <= u32::MAX as u64 && campos[2] <= u32::MAX as u64 => {
+                Entrada::Comprimido { stm: campos[1] as u32, idx: campos[2] as u32 }
+            }
+            // Tipos desconocidos: referencias a null (7.5.8.3).
+            _ => Entrada::Libre,
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Xref {
+    /// Vacía si toda la xref es `cruda`.
     pub entradas: Vec<Option<Entrada>>,
+    cruda: Option<Cruda>,
     pub trailer: Dic,
     /// Entradas libres que ha puesto la última tabla clásica leída (para /XRefStm).
     libres_seccion: Vec<u32>,
@@ -36,16 +76,30 @@ pub const TOPE_OBJETOS: u64 = 1 << 26;
 
 impl Xref {
     pub fn get(&self, num: u32) -> Option<Entrada> {
+        if let Some(c) = &self.cruda {
+            return (num as usize).checked_sub(c.ini).filter(|&i| i < c.n).map(|i| c.entrada(i));
+        }
         self.entradas.get(num as usize).copied().flatten()
     }
 
     /// Cuántos números de objeto hay en la tabla (libres incluidos).
     pub fn len(&self) -> usize {
-        self.entradas.len()
+        self.cruda.as_ref().map_or(self.entradas.len(), |c| c.ini + c.n)
+    }
+
+    /// Pasa la xref cruda a entradas, para poder añadir más.
+    fn asentar(&mut self) -> Resultado<()> {
+        if let Some(c) = self.cruda.take() {
+            self.crecer((c.ini + c.n) as u64)?;
+            for i in 0..c.n {
+                self.poner(c.ini + i, c.entrada(i));
+            }
+        }
+        Ok(())
     }
 
     /// Lee la xref desde el `startxref` del final del fichero, siguiendo `/Prev`.
-    pub fn leer(fuente: &Arc<dyn Fuente>) -> Resultado<Xref> {
+    pub fn leer(fuente: &Arc<dyn Fuente>, ejecutor: &Arc<dyn Ejecutor>) -> Resultado<Xref> {
         let inicio = buscar_startxref(fuente.as_ref())?;
         let mut xref = Xref::default();
         let mut vistos = HashSet::new();
@@ -58,7 +112,7 @@ impl Xref {
             if vistos.len() > TOPE_PREV {
                 return Err(error!("más de {TOPE_PREV} secciones xref encadenadas"));
             }
-            let trailer = match xref.leer_seccion(fuente, off) {
+            let trailer = match xref.leer_seccion(fuente, off, ejecutor) {
                 Ok(t) => t,
                 // Una sección /Prev rota no invalida las más nuevas, que ya están leídas.
                 Err(e) if primero => return Err(e),
@@ -77,7 +131,7 @@ impl Xref {
                     xref.entradas[num as usize] = None;
                 }
                 // Si la xref stream falla, quedan como libres, igual que si no estuviera.
-                let _ = xref.leer_seccion(fuente, x);
+                let _ = xref.leer_seccion(fuente, x, ejecutor);
                 for &num in &libres {
                     xref.poner(num as usize, Entrada::Libre);
                 }
@@ -115,7 +169,8 @@ impl Xref {
         }
     }
 
-    fn leer_seccion(&mut self, fuente: &Arc<dyn Fuente>, off: u64) -> Resultado<Dic> {
+    fn leer_seccion(&mut self, fuente: &Arc<dyn Fuente>, off: u64, ejecutor: &Arc<dyn Ejecutor>) -> Resultado<Dic> {
+        self.asentar()?;
         let largo = fuente.longitud();
         if off >= largo {
             return Err(error!("startxref apunta fuera del fichero ({off} ≥ {largo})"));
@@ -123,7 +178,7 @@ impl Xref {
         let mut p = Parser::new(Lexer::new(Lector::con_capacidad(Tramo::new(fuente.clone(), off, largo), off, 64 << 10)), true);
         match p.token()? {
             Token::Palabra(w) if w.es(b"xref") => self.leer_tabla(&mut p, largo),
-            Token::Entero(_) => self.leer_stream(fuente, p),
+            Token::Entero(_) => self.leer_stream(fuente, p, ejecutor),
             t => Err(error!("no hay tabla xref en {off}: {t:?}")),
         }
     }
@@ -180,7 +235,7 @@ impl Xref {
 
     /// Xref stream (7.5.8). Su diccionario hace de trailer. Como aún no hay xref, solo se
     /// admiten valores directos; un `/Length` indirecto se sustituye por buscar `endstream`.
-    fn leer_stream(&mut self, fuente: &Arc<dyn Fuente>, mut p: Parser<Tramo>) -> Resultado<Dic> {
+    fn leer_stream(&mut self, fuente: &Arc<dyn Fuente>, mut p: Parser<Tramo>, ejecutor: &Arc<dyn Ejecutor>) -> Resultado<Dic> {
         match (p.token()?, p.token()?) {
             (Token::Entero(_), Token::Palabra(w)) if w.es(b"obj") => {}
             _ => return Err(error!("xref stream mal formada")),
@@ -220,39 +275,50 @@ impl Xref {
         // Decodificada entera, con tope: las entradas que puede traer /Index como mucho.
         let total: u64 = indice.iter().map(|&(_, n)| n).fold(0u64, |a, n| a.saturating_add(n));
         let tope = (total.min(TOPE_OBJETOS) as usize).saturating_mul(ancho).min(1 << 31);
-        let mut datos = aplicar_filtros(Box::new(Tramo::new(fuente.clone(), inicio, fin)), d.get(b"Filter"), d.get(b"DecodeParms"))?;
-        let datos = leer_hasta(&mut datos, tope)?;
-        let mut filas = datos.chunks_exact(ancho);
+        // Un Flate grande, entre todos los hilos.
+        let mut filtro = d.get(b"Filter").cloned();
+        let primero = match &mut filtro {
+            Some(Objeto::Array(a)) => a.first_mut(),
+            o => o.as_mut(),
+        };
+        let mut origen: Box<dyn Origen + Send> = Box::new(Tramo::new(fuente.clone(), inicio, fin));
+        if let Some(f) = primero.filter(|f| es_flate(f))
+            && let Some(o) = flate_repartido(fuente, inicio, fin, ejecutor)?
+        {
+            origen = o;
+            *f = Objeto::Nombre(crate::Nombre::new(FLATE_HECHO));
+        }
+        let mut origen = aplicar_filtros(origen, filtro.as_ref(), d.get(b"DecodeParms"))?;
+        let datos = leer_hasta(&mut origen, tope, (fin - inicio) as usize)?;
+        let cruda = |datos, ini, n| {
+            let w = [w[0], w[1], w[2]].map(|w| w as usize);
+            Cruda { datos, w, ancho, ini, n }
+        };
+        // Una sola sección, de momento la única: se queda como está.
+        if let [(ini, n)] = indice[..]
+            && self.entradas.is_empty()
+            && ini.saturating_add(n) <= TOPE_OBJETOS
+        {
+            let hay = (datos.len() / ancho).min(n as usize);
+            self.cruda = Some(cruda(datos, ini as usize, hay));
+            return Ok(d);
+        }
+        let filas = datos.len() / ancho;
+        let c = cruda(datos, 0, filas);
+        let mut fila = 0;
         'secciones: for (ini, n) in indice {
             let Some(fin_sec) = ini.checked_add(n) else { return Err(error!("/Index desborda")) };
             if fin_sec > TOPE_OBJETOS {
                 return Err(error!("xref stream con /Index hasta {fin_sec}: más del tope de {TOPE_OBJETOS}"));
             }
             // Solo se reserva lo que de verdad trae el stream.
-            let hay = (datos.len() / ancho) as u64;
-            self.crecer(ini.saturating_add(n.min(hay)))?;
+            self.crecer(ini.saturating_add(n.min(filas as u64)))?;
             for num in ini..fin_sec {
-                let Some(ent) = filas.next() else { break 'secciones };
-                let mut campos = [0u64; 3];
-                let mut k = 0;
-                for (i, &wi) in w.iter().take(3).enumerate() {
-                    let mut v = 0u64;
-                    for _ in 0..wi {
-                        v = v << 8 | ent[k] as u64;
-                        k += 1;
-                    }
-                    campos[i] = v;
+                if fila >= filas {
+                    break 'secciones;
                 }
-                let tipo = if w[0] == 0 { 1 } else { campos[0] };
-                let e = match tipo {
-                    0 => Entrada::Libre,
-                    1 if campos[1] > 0 => Entrada::EnUso { off: campos[1] },
-                    2 if campos[1] <= u32::MAX as u64 && campos[2] <= u32::MAX as u64 => {
-                        Entrada::Comprimido { stm: campos[1] as u32, idx: campos[2] as u32 }
-                    }
-                    // Tipos desconocidos: referencias a null (7.5.8.3).
-                    _ => Entrada::Libre,
-                };
+                let e = c.entrada(fila);
+                fila += 1;
                 self.crecer(num + 1)?;
                 self.poner(num as usize, e);
             }
@@ -261,17 +327,18 @@ impl Xref {
     }
 }
 
-/// Lee un origen hasta `tope` bytes; lo que pase del tope se descarta.
-fn leer_hasta(o: &mut dyn Origen, tope: usize) -> Resultado<Vec<u8>> {
-    let mut v = Vec::new();
-    let mut buf = vec![0u8; 256 << 10];
-    while v.len() < tope {
-        let n = o.leer(&mut buf)?;
-        if n == 0 {
+/// Lee un origen hasta `tope` bytes; lo que pase del tope se descarta. `crudo` son sus bytes sin descomprimir.
+fn leer_hasta(o: &mut dyn Origen, tope: usize, crudo: usize) -> Resultado<Vec<u8>> {
+    let mut v = vec![0; tope.min(crudo.saturating_mul(6)).min(1 << 28)];
+    let mut n = 0;
+    while n < tope {
+        let k = o.anexar(&mut v, n, (tope - n).min(1 << 20))?;
+        if k == 0 {
             break;
         }
-        v.extend_from_slice(&buf[..n.min(tope - v.len())]);
+        n += k;
     }
+    v.truncate(n.min(tope));
     Ok(v)
 }
 

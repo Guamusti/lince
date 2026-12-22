@@ -112,7 +112,7 @@ impl Documento {
 
     pub fn abrir_con(fuente: Arc<dyn Fuente>, ejecutor: Arc<dyn Ejecutor>) -> Resultado<Self> {
         Ok(Self {
-            doc: sintaxis::Documento::abrir(fuente)?.con_ejecutor(ejecutor.clone()),
+            doc: sintaxis::Documento::abrir_con(fuente, b"", ejecutor.clone())?,
             ejecutor,
             fuentes: CacheFuentes::default(),
         })
@@ -122,7 +122,7 @@ impl Documento {
     pub fn abrir_con_clave(fuente: Arc<dyn Fuente>, clave: &[u8]) -> Resultado<Self> {
         let ejecutor = ejecutor_por_defecto();
         Ok(Self {
-            doc: sintaxis::Documento::abrir_con_clave(fuente, clave)?.con_ejecutor(ejecutor.clone()),
+            doc: sintaxis::Documento::abrir_con(fuente, clave, ejecutor.clone())?,
             ejecutor,
             fuentes: CacheFuentes::default(),
         })
