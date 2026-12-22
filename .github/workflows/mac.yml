@@ -10,7 +10,7 @@ on:
       maquina:
         description: Máquina (si GitHub no tiene libres de una, probar la otra)
         type: choice
-        options: [macos-15, macos-14]
+        options: [macos-15, macos-26]
       semilla:
         description: Semilla de los PDFs
         default: "7340211"
