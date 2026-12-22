@@ -446,6 +446,10 @@ impl Interprete<'_> {
         if e.mascara.is_some() || e.mezcla != Mezcla::Normal || c.patron.is_some() || c.espacio.es_nada() {
             return false;
         }
+        if s.motear {
+            // Sin el punto que deja `cerrar` detrás de la última letra, que no es un contorno ni va marcado.
+            s.t.cerrar_trozo();
+        }
         s.t.terminar();
         // Las letras no se montan: si además cada una es simple, las áreas se suman.
         let Some(mut m) = s.caja.as_ref().filter(|_| s.t.marcado()).and_then(Menudo::new) else { return false };
