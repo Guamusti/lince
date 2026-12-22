@@ -74,5 +74,24 @@
    "p95": 76.5,
    "suma": 33666.7
   }
+ },
+ {
+  "iteracion": "F12 · dibujo más exacto y knockout",
+  "commit": "92d7865",
+  "fecha": "2026-12-22T19:26",
+  "pdfs": 1133,
+  "comparados": 1047,
+  "respaldo": 39,
+  "gana_lince": 665,
+  "lince": {
+   "mediana": 5.5,
+   "p95": 77.7,
+   "suma": 32691.1
+  },
+  "pdfjs": {
+   "mediana": 6.8,
+   "p95": 70.4,
+   "suma": 70198.7
+  }
  }
 ]

@@ -44,8 +44,9 @@ LADO = 1000
 def semilla(pdf):
     with open(pdf, "rb") as f:
         for linea in f.read(200).split(b"\n"):
-            if linea.startswith(b"%%semilla"):
-                return int(linea.split()[1])
+            if linea.startswith((b"%%semilla", b"%ronda")):
+                v = linea.split()[1].decode("latin1")
+                return int(v) if v.isdigit() else v
     return None
 
 

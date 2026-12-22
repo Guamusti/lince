@@ -25,6 +25,10 @@ pruebas/      PDFs mínimos propios y contraejemplos
 El núcleo no toca el sistema de ficheros ni crea hilos: lee mediante el trait `Fuente` y reparte el trabajo
 mediante el trait `Ejecutor`. Solo `arena/` abre ficheros.
 
+Todo es Rust seguro salvo dos sitios: la interfaz C de `wasm/` y `crates/lince/src/hilos.rs`, el equipo de hilos que
+se reaprovecha durante una página (ampliar la vida de una referencia, explicado allí). Los hilos terminan antes de
+devolver la página.
+
 ## Compilar y probar
 
 ```sh
@@ -53,22 +57,30 @@ RUSTFLAGS="-C target-feature=+simd128" cargo build --profile web -p lince-wasm -
   - Mosaicos: con muchas celdas pequeñas, cada píxel sale de una tabla con la celda promediada en la huella
     del píxel. Las celdas de menos de un cuarto de píxel se sustituyen por su color medio.
   - Guiones de menos de 0,05 píxeles: se integran como la fracción pintada del trazo.
+  - Un formulario con mucho dibujo que se repite en otra página se guarda ya traducido, y solo vale si el sitio, el
+    estado, las capas y los recursos son los mismos.
+  - Un contenido enorme se interpreta en trozos a la vez; si uno depende de algo que no sabe, se sigue en secuencia.
+- **Más fino donde hace falta** (`dibujar`, no `dibujar_ventana`): la cobertura exacta de cada pintura no basta
+  cuando se componen varias que comparten bordes. Los grupos con modos de fusión y las páginas con polígonos que
+  comparten lados se componen con 4 × 4 píxeles por cada uno de la página, y luego se promedian.
+- Las curvas aplanadas conservan su área, y los ingletes entre curvas salen de sus tangentes.
 - Lo que la página usa y no se puede dibujar sale como aviso.
 
 ## Lo que falta
 
-Grupos *knockout*, funciones de transferencia (`/TR`), CMaps predefinidos de chino, japonés y coreano y letras
+Funciones de transferencia (`/TR`), CMaps predefinidos de chino, japonés y coreano y letras
 de esos idiomas sin fuente incrustada, campos de formulario con valor pero sin apariencia, y BrotliDecode.
 
 ## Medidas
 
 `bench/evolucion.html` guarda la historia entera, con las 16 sesiones de la arena. En el corpus de la arena:
-conformidad 33/33, hostiles 26/26 y fuzzing 150/150.
+conformidad 56/56, hostiles 29/29 y fuzzing 150/150.
 
-Dentro de Paper Reader (Chrome, 1200 px, primera página de 1121 PDFs), el 22-12-2026: mediana de 6,3 ms frente a
-7,2 de pdf.js 4.10.38; percentil 95, 80 frente a 72. Lince gana en 567 de los 1043 que dibujan los dos.
+Dentro de Paper Reader (Chrome, 1200 px, primera página de 1133 PDFs), el 22-12-2026: mediana de 5,5 ms frente a
+6,8 de pdf.js 4.10.38; percentil 95, 78 frente a 70. Lince gana en 665 de los 1047 que dibujan los dos.
 
 ```sh
+python bench/arena.py                                                   # notas como las de la web, con las referencias
 python bench/medir.py lince --iteracion "F11 · nombre"                  # las 16 sesiones de la arena
 node bench/navegador.mjs SALIDA.json --carpeta DIR                      # en el lector
 python bench/resumen_navegador.py SALIDA.json --iteracion "F11 · nombre" --commit SHA

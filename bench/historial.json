@@ -1092,5 +1092,485 @@
    }
   },
   "version": "0.1.0"
+ },
+ {
+  "iteracion": "F11 · con los PDFs nuevos de la arena",
+  "motor": "Lince",
+  "commit": "9769017",
+  "fecha": "2026-12-22T18:54",
+  "maquina": "Windows AMD64, 20 hilos",
+  "lado": 1000,
+  "tope": 120,
+  "sesiones": {
+   "guiones": {
+    "estado": "ok",
+    "abrir": 0.000163,
+    "pagina": 0.006406,
+    "total": 0.006626,
+    "pico_mb": 3,
+    "tinta": 99.291,
+    "n": 3,
+    "semilla": "3a686878cdd5abd42d90"
+   },
+   "helipuerto": {
+    "estado": "ok",
+    "abrir": 0.000186,
+    "pagina": 1.134632,
+    "total": 1.1348,
+    "pico_mb": 933,
+    "tinta": 12.245,
+    "n": 3,
+    "semilla": "3a686878cdd5abd42d90"
+   },
+   "infinito p1": {
+    "estado": "ok",
+    "abrir": 0.109511,
+    "pagina": 0.103127,
+    "total": 0.211941,
+    "pico_mb": 123,
+    "tinta": 42.472,
+    "n": 3,
+    "semilla": "3a686878cdd5abd42d90"
+   },
+   "infinito p517283": {
+    "estado": "ok",
+    "abrir": 0.111923,
+    "pagina": 0.460998,
+    "total": 0.572921,
+    "pico_mb": 439,
+    "tinta": 42.001,
+    "n": 3,
+    "semilla": "3a686878cdd5abd42d90"
+   },
+   "infinito p999999": {
+    "estado": "ok",
+    "abrir": 0.109482,
+    "pagina": 0.518469,
+    "total": 0.627951,
+    "pico_mb": 452,
+    "tinta": 26.21,
+    "n": 3,
+    "semilla": "3a686878cdd5abd42d90"
+   },
+   "fractal": {
+    "estado": "ok",
+    "abrir": 0.00017,
+    "pagina": 0.155168,
+    "total": 0.155338,
+    "pico_mb": 88,
+    "tinta": 90.361,
+    "n": 3,
+    "semilla": "3a686878cdd5abd42d90"
+   },
+   "gigapixel": {
+    "estado": "ok",
+    "abrir": 0.000169,
+    "pagina": 2.127969,
+    "total": 2.128129,
+    "pico_mb": 653,
+    "tinta": 100.0,
+    "n": 3,
+    "semilla": "3a686878cdd5abd42d90"
+   },
+   "abismo": {
+    "estado": "ok",
+    "abrir": 0.000161,
+    "pagina": 2.008008,
+    "total": 2.008169,
+    "pico_mb": 1091,
+    "tinta": 99.877,
+    "n": 3,
+    "semilla": "3a686878cdd5abd42d90"
+   },
+   "malla": {
+    "estado": "ok",
+    "abrir": 0.000159,
+    "pagina": 0.637737,
+    "total": 0.637903,
+    "pico_mb": 470,
+    "tinta": 100.0,
+    "n": 3,
+    "semilla": "3a686878cdd5abd42d90"
+   },
+   "babel p1": {
+    "estado": "ok",
+    "abrir": 0.000181,
+    "pagina": 0.034887,
+    "total": 0.035068,
+    "pico_mb": 26,
+    "tinta": 84.179,
+    "n": 3,
+    "semilla": "3a686878cdd5abd42d90"
+   },
+   "babel p2": {
+    "estado": "ok",
+    "abrir": 0.000225,
+    "pagina": 0.05038,
+    "total": 0.050605,
+    "pico_mb": 132,
+    "tinta": 84.179,
+    "n": 3,
+    "semilla": "3a686878cdd5abd42d90"
+   },
+   "oraculo": {
+    "estado": "ok",
+    "abrir": 0.000178,
+    "pagina": 9.112601,
+    "total": 9.112784,
+    "pico_mb": 3847,
+    "tinta": 100.0,
+    "n": 3,
+    "semilla": "3a686878cdd5abd42d90"
+   },
+   "firmamento": {
+    "estado": "ok",
+    "abrir": 0.000165,
+    "pagina": 26.121966,
+    "total": 26.122131,
+    "pico_mb": 6583,
+    "tinta": 100.0,
+    "n": 1,
+    "semilla": "3a686878cdd5abd42d90"
+   },
+   "enigma": {
+    "estado": "ok",
+    "abrir": 0.000161,
+    "pagina": 1.535476,
+    "total": 1.535637,
+    "pico_mb": 75,
+    "tinta": 100.0,
+    "n": 3,
+    "semilla": "3a686878cdd5abd42d90"
+   },
+   "ovillo": {
+    "estado": "ok",
+    "abrir": 0.000168,
+    "pagina": 0.628907,
+    "total": 0.62913,
+    "pico_mb": 671,
+    "tinta": 74.506,
+    "n": 3,
+    "semilla": "3a686878cdd5abd42d90"
+   },
+   "cebolla": {
+    "estado": "ok",
+    "abrir": 0.000161,
+    "pagina": 0.874167,
+    "total": 0.874328,
+    "pico_mb": 734,
+    "tinta": 66.933,
+    "n": 3,
+    "semilla": "3a686878cdd5abd42d90"
+   }
+  },
+  "version": "0.1.0"
+ },
+ {
+  "iteracion": "F12 · dibujo más exacto, knockout y formularios guardados",
+  "motor": "Lince",
+  "commit": "92d7865",
+  "fecha": "2026-12-22T18:56",
+  "maquina": "Windows AMD64, 20 hilos",
+  "lado": 1000,
+  "tope": 120,
+  "sesiones": {
+   "guiones": {
+    "estado": "ok",
+    "abrir": 0.000176,
+    "pagina": 0.023287,
+    "total": 0.023457,
+    "pico_mb": 3,
+    "tinta": 99.291,
+    "n": 3,
+    "semilla": "3a686878cdd5abd42d90"
+   },
+   "helipuerto": {
+    "estado": "ok",
+    "abrir": 0.000181,
+    "pagina": 0.404041,
+    "total": 0.404222,
+    "pico_mb": 929,
+    "tinta": 12.245,
+    "n": 3,
+    "semilla": "3a686878cdd5abd42d90"
+   },
+   "infinito p1": {
+    "estado": "ok",
+    "abrir": 0.02036,
+    "pagina": 0.186161,
+    "total": 0.206308,
+    "pico_mb": 356,
+    "tinta": 43.305,
+    "n": 3,
+    "semilla": "3a686878cdd5abd42d90"
+   },
+   "infinito p517283": {
+    "estado": "ok",
+    "abrir": 0.020416,
+    "pagina": 0.270261,
+    "total": 0.290677,
+    "pico_mb": 461,
+    "tinta": 42.854,
+    "n": 3,
+    "semilla": "3a686878cdd5abd42d90"
+   },
+   "infinito p999999": {
+    "estado": "ok",
+    "abrir": 0.02077,
+    "pagina": 0.191602,
+    "total": 0.212097,
+    "pico_mb": 234,
+    "tinta": 26.196,
+    "n": 3,
+    "semilla": "3a686878cdd5abd42d90"
+   },
+   "fractal": {
+    "estado": "ok",
+    "abrir": 0.000169,
+    "pagina": 0.243322,
+    "total": 0.243491,
+    "pico_mb": 451,
+    "tinta": 90.382,
+    "n": 3,
+    "semilla": "3a686878cdd5abd42d90"
+   },
+   "gigapixel": {
+    "estado": "ok",
+    "abrir": 0.000173,
+    "pagina": 2.034018,
+    "total": 2.034201,
+    "pico_mb": 656,
+    "tinta": 100.0,
+    "n": 3,
+    "semilla": "3a686878cdd5abd42d90"
+   },
+   "abismo": {
+    "estado": "ok",
+    "abrir": 0.000165,
+    "pagina": 0.712816,
+    "total": 0.712981,
+    "pico_mb": 1453,
+    "tinta": 99.877,
+    "n": 3,
+    "semilla": "3a686878cdd5abd42d90"
+   },
+   "malla": {
+    "estado": "ok",
+    "abrir": 0.000177,
+    "pagina": 0.62438,
+    "total": 0.624557,
+    "pico_mb": 470,
+    "tinta": 100.0,
+    "n": 3,
+    "semilla": "3a686878cdd5abd42d90"
+   },
+   "babel p1": {
+    "estado": "ok",
+    "abrir": 0.000179,
+    "pagina": 0.036433,
+    "total": 0.036612,
+    "pico_mb": 28,
+    "tinta": 84.179,
+    "n": 3,
+    "semilla": "3a686878cdd5abd42d90"
+   },
+   "babel p2": {
+    "estado": "ok",
+    "abrir": 0.000177,
+    "pagina": 0.055013,
+    "total": 0.055196,
+    "pico_mb": 144,
+    "tinta": 84.179,
+    "n": 3,
+    "semilla": "3a686878cdd5abd42d90"
+   },
+   "oraculo": {
+    "estado": "ok",
+    "abrir": 0.000176,
+    "pagina": 0.083623,
+    "total": 0.083792,
+    "pico_mb": 60,
+    "tinta": 100.0,
+    "n": 3,
+    "semilla": "3a686878cdd5abd42d90"
+   },
+   "firmamento": {
+    "estado": "ok",
+    "abrir": 0.000177,
+    "pagina": 0.197647,
+    "total": 0.197829,
+    "pico_mb": 77,
+    "tinta": 100.0,
+    "n": 3,
+    "semilla": "3a686878cdd5abd42d90"
+   },
+   "enigma": {
+    "estado": "ok",
+    "abrir": 0.000182,
+    "pagina": 0.755893,
+    "total": 0.756065,
+    "pico_mb": 65,
+    "tinta": 100.0,
+    "n": 3,
+    "semilla": "3a686878cdd5abd42d90"
+   },
+   "ovillo": {
+    "estado": "ok",
+    "abrir": 0.000177,
+    "pagina": 0.571194,
+    "total": 0.571371,
+    "pico_mb": 681,
+    "tinta": 74.506,
+    "n": 3,
+    "semilla": "3a686878cdd5abd42d90"
+   },
+   "cebolla": {
+    "estado": "ok",
+    "abrir": 0.00017,
+    "pagina": 0.692348,
+    "total": 0.692526,
+    "pico_mb": 538,
+    "tinta": 66.936,
+    "n": 3,
+    "semilla": "3a686878cdd5abd42d90"
+   }
+  },
+  "version": "0.1.0"
+ },
+ {
+  "iteracion": "pdf.js 4.10.38 (Paper Reader), PDFs nuevos",
+  "motor": "pdf.js",
+  "commit": null,
+  "fecha": "2026-12-22T18:56",
+  "maquina": "Windows AMD64, 20 hilos",
+  "lado": 1000,
+  "tope": 120,
+  "sesiones": {
+   "guiones": {
+    "estado": "ok",
+    "abrir": 0.042085,
+    "pagina": 0.050867,
+    "total": 0.092952,
+    "pico_mb": 86,
+    "tinta": 0.271,
+    "n": 1,
+    "semilla": "3a686878cdd5abd42d90"
+   },
+   "helipuerto": {
+    "estado": "tope",
+    "error": null,
+    "pico_mb": 19288,
+    "semilla": "3a686878cdd5abd42d90"
+   },
+   "infinito p1": {
+    "estado": "tope",
+    "error": null,
+    "pico_mb": 3206,
+    "semilla": "3a686878cdd5abd42d90"
+   },
+   "infinito p517283": {
+    "estado": "tope",
+    "error": null,
+    "pico_mb": 3289,
+    "semilla": "3a686878cdd5abd42d90"
+   },
+   "infinito p999999": {
+    "estado": "tope",
+    "error": null,
+    "pico_mb": 3450,
+    "semilla": "3a686878cdd5abd42d90"
+   },
+   "fractal": {
+    "estado": "tope",
+    "error": null,
+    "pico_mb": 110,
+    "semilla": "3a686878cdd5abd42d90"
+   },
+   "gigapixel": {
+    "estado": "error",
+    "error": "Create skia surface failed",
+    "pico_mb": 14960,
+    "semilla": "3a686878cdd5abd42d90"
+   },
+   "abismo": {
+    "estado": "ok",
+    "abrir": 0.046305,
+    "pagina": 85.755827,
+    "total": 85.802132,
+    "pico_mb": 23115,
+    "tinta": 99.828,
+    "n": 1,
+    "semilla": "3a686878cdd5abd42d90"
+   },
+   "malla": {
+    "estado": "ok",
+    "abrir": 0.046516,
+    "pagina": 31.393182,
+    "total": 31.439698,
+    "pico_mb": 3669,
+    "tinta": 100.0,
+    "n": 1,
+    "semilla": "3a686878cdd5abd42d90"
+   },
+   "babel p1": {
+    "estado": "tope",
+    "error": null,
+    "pico_mb": 9607,
+    "semilla": "3a686878cdd5abd42d90"
+   },
+   "babel p2": {
+    "estado": "tope",
+    "error": null,
+    "pico_mb": 9552,
+    "semilla": "3a686878cdd5abd42d90"
+   },
+   "oraculo": {
+    "estado": "ok",
+    "abrir": 0.041639,
+    "pagina": 0.010303,
+    "total": 0.051942,
+    "pico_mb": 68,
+    "tinta": 100.0,
+    "n": 1,
+    "semilla": "3a686878cdd5abd42d90"
+   },
+   "firmamento": {
+    "estado": "ok",
+    "abrir": 0.051877,
+    "pagina": 0.008546,
+    "total": 0.060423,
+    "pico_mb": 83,
+    "tinta": 100.0,
+    "n": 1,
+    "semilla": "3a686878cdd5abd42d90"
+   },
+   "enigma": {
+    "estado": "ok",
+    "abrir": 0.052858,
+    "pagina": 0.011758,
+    "total": 0.064616,
+    "pico_mb": 67,
+    "tinta": 100.0,
+    "n": 1,
+    "semilla": "3a686878cdd5abd42d90"
+   },
+   "ovillo": {
+    "estado": "tope",
+    "error": null,
+    "pico_mb": 406,
+    "semilla": "3a686878cdd5abd42d90"
+   },
+   "cebolla": {
+    "estado": "ok",
+    "abrir": 0.054432,
+    "pagina": 24.452599,
+    "total": 24.507031,
+    "pico_mb": 518,
+    "tinta": 66.9,
+    "n": 1,
+    "semilla": "3a686878cdd5abd42d90"
+   }
+  },
+  "version": "4.10.38"
  }
 ]
