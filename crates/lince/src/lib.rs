@@ -114,8 +114,8 @@ impl Documento {
         }
         let (wpt, hpt) = p.tamano_pt();
         let (wpx, hpx) = encajar(wpt, hpt, lado_px);
-        let base = matriz_dispositivo(&p, wpx, hpx);
-        let (rgb, avisos) = self.bytes::<3>(&p, base, wpx, hpx, &Opciones::default())?;
+        let base = matriz_dispositivo(&p, lado_px);
+        let (rgb, avisos) = self.bytes::<3>(&p, base, wpx, hpx, &Opciones { fusion_fina: true, ..Opciones::default() })?;
         Ok(Imagen { ancho: wpx, alto: hpx, rgb, avisos })
     }
 
@@ -149,13 +149,12 @@ impl Documento {
     }
 }
 
-/// De unidades de usuario a píxeles: caja visible, giro horario e y hacia abajo.
-fn matriz_dispositivo(p: &sintaxis::Pagina, wpx: u32, hpx: u32) -> Matriz {
+/// De unidades de usuario a píxeles, con el lado mayor a `lado`: caja visible, giro horario e y hacia abajo. La escala es la misma
+/// en los dos ejes aunque el lado menor se redondee: si no, todo saldría estirado.
+fn matriz_dispositivo(p: &sintaxis::Pagina, lado: u32) -> Matriz {
     let [x0, y0, x1, y1] = p.caja;
-    let (w, h) = (x1 - x0, y1 - y0);
-    let (dw, dh) = if p.giro % 180 == 90 { (h, w) } else { (w, h) };
-    let sx = wpx as f64 / dw;
-    let sy = hpx as f64 / dh;
+    let s = lado as f64 / (x1 - x0).max(y1 - y0);
+    let (sx, sy) = (s, s);
     match p.giro {
         90 => Matriz::new(0.0, sy, sx, 0.0, -sx * y0, -sy * x0),
         180 => Matriz::new(-sx, 0.0, 0.0, sy, sx * x1, -sy * y0),

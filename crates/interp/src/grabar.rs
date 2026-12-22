@@ -186,10 +186,11 @@ impl Destino {
         Ok(c)
     }
 
-    /// Termina y da la página en bytes sobre blanco: RGB (`N` = 3) o RGBA (`N` = 4).
-    pub fn bytes<const N: usize>(mut self, reparto: Reparto) -> Resultado<Vec<u8>> {
+    /// Termina y da la página en bytes sobre blanco: RGB (`N` = 3) o RGBA (`N` = 4). `sin_costuras`: que los
+    /// polígonos que comparten un lado no dejen ver el fondo por él.
+    pub fn bytes<const N: usize>(mut self, reparto: Reparto, sin_costuras: bool) -> Resultado<Vec<u8>> {
         self.cerrar();
-        pintar_en_bytes::<N>(self.capa, self.marco, &self.previas, reparto).ok_or_else(sin_memoria)
+        pintar_en_bytes::<N>(self.capa, self.marco, &self.previas, reparto, sin_costuras).ok_or_else(sin_memoria)
     }
 }
 

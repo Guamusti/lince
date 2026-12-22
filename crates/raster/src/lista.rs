@@ -98,6 +98,8 @@ pub struct Grupo {
     pub mascara: Option<Arc<Mascara>>,
     /// Aislado: no ve el fondo. Si no lo está y dentro hay modos de fusión, los aplica sobre él.
     pub aislado: bool,
+    /// Cuántas veces más finos que los de la página son, en cada eje, los píxeles de `lista` y `capa`.
+    pub fino: usize,
 }
 
 /// Tablas de una celda, por la parte lineal de la matriz. Cada una se calcula una vez, aunque la pidan varios
@@ -369,9 +371,8 @@ impl Capa {
     /// Una capa transparente. `None` si no hay memoria.
     pub fn new(x0: usize, y0: usize, ancho: usize, alto: usize) -> Option<Capa> {
         let n = ancho.checked_mul(alto)?;
-        let mut px = Vec::new();
-        px.try_reserve_exact(n).ok()?;
-        px.resize(n, [0.0; 4]);
-        Some(Capa { x0, y0, ancho, alto, px })
+        // Se prueba si cabe y se pide ya a cero: así cada hilo estrena la memoria de lo que pinta.
+        Vec::<Px>::new().try_reserve_exact(n).ok()?;
+        Some(Capa { x0, y0, ancho, alto, px: vec![[0.0; 4]; n] })
     }
 }

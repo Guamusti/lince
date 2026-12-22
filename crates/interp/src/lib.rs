@@ -11,6 +11,7 @@ mod grabar;
 mod imagen;
 mod malla;
 mod objetos;
+mod repartir;
 mod sombreado;
 mod texto;
 mod textura;

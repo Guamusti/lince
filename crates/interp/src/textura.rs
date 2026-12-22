@@ -2,7 +2,9 @@
 
 use std::sync::{Arc, OnceLock};
 
-use raster::{Capa, Matriz, Pintor, Punto, Px};
+use raster::{Capa, Matriz, Pintor, Punto, Px, Reparto};
+
+use crate::repartir::por_trozos;
 
 pub enum Texeles {
     /// Color sin premultiplicar y alfa.
@@ -43,7 +45,7 @@ impl Textura {
     }
 
     /// Con todas las reducciones, para poder dibujarla muy pequeña.
-    pub fn piramide(c: Capa) -> Textura {
+    pub fn piramide(c: Capa, reparto: Reparto) -> Textura {
         let mut t = Textura::sola(c.ancho, c.alto, Texeles::Reales(c.px));
         while let Some(n) = t.niveles.last()
             && n.ancho >= 2
@@ -52,13 +54,14 @@ impl Textura {
             && n.alto.is_multiple_of(2)
         {
             let (w, h) = (n.ancho / 2, n.alto / 2);
-            let mut v = Vec::with_capacity(w * h);
-            for y in 0..h {
-                for x in 0..w {
-                    let q = [n.en(2 * x, 2 * y), n.en(2 * x + 1, 2 * y), n.en(2 * x, 2 * y + 1), n.en(2 * x + 1, 2 * y + 1)];
-                    v.push(std::array::from_fn(|k| (q[0][k] + q[1][k] + q[2][k] + q[3][k]) * 0.25));
+            let mut v = vec![[0.0; 4]; w * h];
+            por_trozos(&mut v, w * 16, reparto, |k, v| {
+                for (i, p) in v.iter_mut().enumerate() {
+                    let (x, y) = (2 * (i % w), 2 * (k * 16 + i / w));
+                    let q = [n.en(x, y), n.en(x + 1, y), n.en(x, y + 1), n.en(x + 1, y + 1)];
+                    *p = std::array::from_fn(|k| (q[0][k] + q[1][k] + q[2][k] + q[3][k]) * 0.25);
                 }
-            }
+            });
             t.niveles.push(Nivel { ancho: w, alto: h, t: Texeles::Reales(v) });
         }
         t
@@ -76,6 +79,8 @@ pub struct Colocada {
     inv: Matriz,
     /// Los texeles de cada columna de píxeles, si la imagen no gira: valen para todas las filas.
     columnas: OnceLock<Option<Columnas>>,
+    /// Una muestra bilineal por píxel, para cuando los píxeles ya son más finos que los de la página.
+    pub suave: bool,
 }
 
 /// Los texeles que pisa cada píxel de una fila, seguidos.
@@ -100,7 +105,7 @@ impl Colocada {
 
     /// Con la matriz de píxeles a texeles ya hecha.
     pub fn directa(t: Arc<Textura>, inv: Matriz) -> Colocada {
-        Colocada { t, inv, columnas: OnceLock::new() }
+        Colocada { t, inv, columnas: OnceLock::new(), suave: false }
     }
 }
 
@@ -132,6 +137,9 @@ impl Pintor for Colocada {
         let m = &self.inv;
         if m.b == 0.0 && m.c == 0.0 && self.t.niveles.len() == 1 {
             return self.recta(x0, y, sal);
+        }
+        if self.suave {
+            return self.bilineal(x0, y, sal);
         }
         // Un nivel en el que el píxel no pise más de 4 texeles de lado, y 4 × 4 muestras.
         let lado = m.a.hypot(m.b).max(m.c.hypot(m.d));
@@ -165,6 +173,32 @@ impl Pintor for Colocada {
 }
 
 impl Colocada {
+    /// Del nivel en el que un píxel pisa entre 0,75 y 1,5 texeles.
+    fn bilineal(&self, x0: usize, y: usize, sal: &mut [Px]) {
+        let m = &self.inv;
+        let lado = m.a.hypot(m.b).max(m.c.hypot(m.d));
+        let k = ((lado / 1.5).log2().ceil().max(0.0) as usize).min(self.t.niveles.len() - 1);
+        let n = &self.t.niveles[k];
+        let e = 1.0 / (1u64 << k) as f64;
+        let (w, h) = (n.ancho as f64 - 1.0, n.alto as f64 - 1.0);
+        let p = m.aplicar(Punto::new(x0 as f64 + 0.5, y as f64 + 0.5));
+        let (u0, v0) = (p.x * e - 0.5, p.y * e - 0.5);
+        let (du, dv) = (m.a * e, m.b * e);
+        for (i, s) in sal.iter_mut().enumerate() {
+            let u = (u0 + du * i as f64).clamp(0.0, w);
+            let v = (v0 + dv * i as f64).clamp(0.0, h);
+            let (a, b) = (u as usize, v as usize);
+            let (fu, fv) = ((u - a as f64) as f32, (v - b as f64) as f32);
+            let (c, d) = ((a + 1).min(n.ancho - 1), (b + 1).min(n.alto - 1));
+            let q = [n.en(a, b), n.en(c, b), n.en(a, d), n.en(c, d)];
+            let r = std::array::from_fn(|k| {
+                let (x, y) = (q[0][k] + (q[1][k] - q[0][k]) * fu, q[2][k] + (q[3][k] - q[2][k]) * fu);
+                x + (y - x) * fv
+            });
+            *s = suelto(r, 1.0);
+        }
+    }
+
     fn columnas(&self, x0: usize, n: usize) -> Columnas {
         let (m, ancho) = (&self.inv, self.t.niveles[0].ancho);
         let (mut t, mut fin) = (Vec::new(), Vec::with_capacity(n));

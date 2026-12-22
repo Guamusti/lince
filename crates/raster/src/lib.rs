@@ -10,6 +10,7 @@
 
 mod banda;
 mod cobertura;
+mod costuras;
 mod geom;
 mod lista;
 mod menudo;

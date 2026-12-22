@@ -3,6 +3,7 @@
 use std::sync::{Arc, Mutex};
 
 use crate::cobertura::Escaner;
+use crate::costuras::hay_costuras;
 use crate::lista::{Mota, Capa, Celda, EnTabla, Extra, Forma, Geo, Grupo, Lista, Op, RellenoPatron, Tinta};
 use crate::mezcla::{Mezcla, Px, componer, normal};
 use crate::recorte::{Corte, Libres, Nivel, Tmp};
@@ -32,6 +33,10 @@ const TOPE_TABLAS: usize = 8;
 const PEND_MIN: usize = 16;
 /// Lado al que se dibuja una celda para calcular su color medio.
 const LADO_MEDIA: usize = 240;
+/// Filas de la página que se pintan a la vez en un grupo de píxeles más finos.
+const FILAS_FINAS: usize = 4;
+/// Cuántas veces más fino se pinta lo que tiene costuras.
+const FINO: usize = 4;
 
 /// Memoria de trabajo de un hilo.
 #[derive(Default)]
@@ -578,55 +583,71 @@ impl<'a> Banda<'a> {
         for y in y0..y1 {
             self.volcar(y);
         }
-        let (w, h) = (x1 - x0, y1 - y0);
-        let mut px = vec![[0.0; 4]; w * h];
-        if let Some(c) = &g.capa {
-            for y in 0..h {
-                let (cx, cy) = (self.x0 + x0, self.y0 + y0 + y);
-                if cy >= c.y0 && cy < c.y0 + c.alto && cx >= c.x0 {
-                    let i = (cy - c.y0) * c.ancho + cx - c.x0;
-                    let n = w.min(c.ancho - (cx - c.x0).min(c.ancho));
-                    px[y * w..][..n].copy_from_slice(&c.px[i..i + n]);
-                }
-            }
+        // Los que se pintan más finos, por partes: así su memoria cabe en la caché.
+        let paso = if g.fino > 1 { FILAS_FINAS } else { y1 - y0 };
+        for y in (y0..y1).step_by(paso) {
+            self.parte_de_grupo(t, g, (x0, y, x1, (y + paso).min(y1)));
         }
-        {
-            let mut b = Banda::new(self.x0 + x0, self.y0 + y0, w, h, &mut px);
-            b.modo = match self.modo {
-                Modo::Forma => Modo::Forma,
-                _ if g.lista.golpe => Modo::Golpe,
-                _ => Modo::Normal,
-            };
-            if !g.aislado && g.lista.funde {
-                let mut f = Vec::with_capacity(w * h);
-                for y in y0..y1 {
-                    let i = y * self.ancho;
-                    match &self.fondo {
-                        // Dentro de un grupo knockout lo de debajo es lo que había al empezarlo.
-                        d if self.modo == Modo::Golpe => match d {
-                            None => f.resize(f.len() + w, [0.0; 4]),
-                            Some(d) => f.extend_from_slice(&d[i + x0..i + x1]),
-                        },
-                        None => f.extend_from_slice(&self.px[i + x0..i + x1]),
-                        Some(d) => f.extend(self.px[i + x0..i + x1].iter().zip(&d[i + x0..i + x1]).map(|(p, q)| {
-                            std::array::from_fn::<f32, 4, _>(|k| p[k] + q[k] * (1.0 - p[3]))
-                        })),
-                    }
+    }
+
+    fn parte_de_grupo(&mut self, t: &mut Taller, g: &Grupo, (x0, y0, x1, y1): (usize, usize, usize, usize)) {
+        let (w, h, n) = (x1 - x0, y1 - y0, g.fino);
+        let (fw, fh) = (w * n, h * n);
+        let (ox, oy) = ((self.x0 + x0) * n, (self.y0 + y0) * n);
+        let mut px = vec![[0.0; 4]; fw * fh];
+        if let Some(c) = &g.capa {
+            for y in 0..fh {
+                let cy = oy + y;
+                if cy >= c.y0 && cy < c.y0 + c.alto && ox >= c.x0 {
+                    let i = (cy - c.y0) * c.ancho + ox - c.x0;
+                    let n = fw.min(c.ancho - (ox - c.x0).min(c.ancho));
+                    px[y * fw..][..n].copy_from_slice(&c.px[i..i + n]);
                 }
-                b.fondo = Some(f);
             }
-            b.ejecutar(t, &g.lista, None, None);
-            b.terminar(t);
         }
         // Qué parte de cada píxel cubre el grupo, si importa.
         let mut forma = vec![];
         if self.modo == Modo::Golpe {
             forma.extend(px.iter().map(|p| [0.0, 0.0, 0.0, if g.capa.is_some() && p[3] > 0.0 { 1.0 } else { 0.0 }]));
-            let mut b = Banda::new(self.x0 + x0, self.y0 + y0, w, h, &mut forma);
+            let mut b = Banda::new(ox, oy, fw, fh, &mut forma);
             b.modo = Modo::Forma;
             b.ejecutar(t, &g.lista, None, None);
             b.terminar(t);
+            reducir(&mut forma, fw, n);
         }
+        let mut b = Banda::new(ox, oy, fw, fh, &mut px);
+        b.modo = match self.modo {
+            Modo::Forma => Modo::Forma,
+            _ if g.lista.golpe => Modo::Golpe,
+            _ => Modo::Normal,
+        };
+        if !g.aislado && g.lista.funde {
+            let mut f: Vec<Px> = Vec::with_capacity(fw * fh);
+            for y in y0..y1 {
+                let i = y * self.ancho;
+                let uno = |x: usize| match &self.fondo {
+                    // Dentro de un grupo knockout lo de debajo es lo que había al empezarlo.
+                    d if self.modo == Modo::Golpe => d.as_ref().map_or([0.0; 4], |d| d[i + x]),
+                    None => self.px[i + x],
+                    Some(d) => {
+                        let (p, q) = (self.px[i + x], d[i + x]);
+                        std::array::from_fn(|k| p[k] + q[k] * (1.0 - p[3]))
+                    }
+                };
+                let ini = f.len();
+                for x in x0..x1 {
+                    let p = uno(x);
+                    f.extend(std::iter::repeat_n(p, n));
+                }
+                for _ in 1..n {
+                    f.extend_from_within(ini..ini + fw);
+                }
+            }
+            b.fondo = Some(f);
+        }
+        b.ejecutar(t, &g.lista, None, None);
+        b.terminar(t);
+        reducir(&mut px, fw, n);
         for y in 0..h {
             let (e0, e1) = self.filas(y0 + y);
             for x in e0.max(x0)..e1.min(x1) {
@@ -838,7 +859,7 @@ impl<'a> Banda<'a> {
     }
 
     /// Ejecuta en orden las operaciones que tocan la banda `k` del lienzo.
-    fn ejecutar_banda(&mut self, t: &mut Taller, listas: Listas, k: usize) {
+    fn ejecutar_banda(&mut self, t: &mut Taller, listas: Listas, k: usize, m: Option<&Matriz>) {
         for (lista, indice) in listas.iter().map(|l| &**l) {
             self.modo = if lista.golpe { Modo::Golpe } else { Modo::Normal };
             let pinta = indice.de(k);
@@ -849,11 +870,11 @@ impl<'a> Banda<'a> {
                     j += 1;
                 }
                 if i < j {
-                    self.ejecutar(t, lista, Some(&pinta[i..j]), None);
+                    self.ejecutar(t, lista, Some(&pinta[i..j]), m);
                 }
-                self.ejecutar(t, lista, Some(std::slice::from_ref(e)), None);
+                self.ejecutar(t, lista, Some(std::slice::from_ref(e)), m);
             }
-            self.ejecutar(t, lista, Some(&pinta[j..]), None);
+            self.ejecutar(t, lista, Some(&pinta[j..]), m);
         }
     }
 
@@ -893,6 +914,29 @@ impl<'a> Banda<'a> {
             self.volcar(y);
         }
     }
+}
+
+/// Deja en `px`, de `ancho` píxeles, la media de cada `n` × `n`.
+fn reducir(px: &mut Vec<Px>, ancho: usize, n: usize) {
+    if n <= 1 {
+        return;
+    }
+    let w = ancho / n;
+    let k = 1.0 / (n * n) as f32;
+    let filas = px.len() / (ancho * n);
+    for y in 0..filas {
+        for x in 0..w {
+            let mut s = [0.0f32; 4];
+            for j in 0..n {
+                for p in &px[(y * n + j) * ancho + x * n..][..n] {
+                    s = std::array::from_fn(|i| s[i] + p[i]);
+                }
+            }
+            // Va por delante de lo que queda por leer.
+            px[y * w + x] = s.map(|v| v * k);
+        }
+    }
+    px.truncate(w * filas);
 }
 
 /// Primera y última celda en cada eje.
@@ -1205,20 +1249,21 @@ pub fn pintar_listas(capa: &mut Capa, listas: Listas, reparto: Reparto) {
         let alto = px.len() / ancho;
         talleres.con(|t| {
             let mut b = Banda::new(x0, y0 + i * FILAS, ancho, alto, &mut px);
-            b.ejecutar_banda(t, listas, i);
+            b.ejecutar_banda(t, listas, i, None);
             b.terminar(t);
         });
     });
 }
 
 /// Pinta las listas, encima de `capa` si ya hay algo, y da bytes sobre blanco: RGB con `N` = 3 y RGBA opaco
-/// con `N` = 4. Cada banda se pasa a bytes en cuanto está, sin guardar la página en coma flotante. `None`
+/// con `N` = 4. Con `sin_costuras`, si hay polígonos que comparten lados se pinta más fino. Cada banda se pasa a bytes en cuanto está, sin guardar la página en coma flotante. `None`
 /// si no hay memoria.
 pub fn pintar_en_bytes<const N: usize>(
     capa: Option<Capa>,
     (x0, y0, ancho, alto): (usize, usize, usize, usize),
     listas: Listas,
     reparto: Reparto,
+    sin_costuras: bool,
 ) -> Option<Vec<u8>> {
     const { assert!(N == 3 || N == 4) };
     let largo = ancho.checked_mul(alto)?.checked_mul(N)?;
@@ -1233,6 +1278,7 @@ pub fn pintar_en_bytes<const N: usize>(
     // Antes de las bandas, qué paths son simples: si se dejara para cuando hace falta, las bandas vecinas, que
     // suelen necesitar los mismos, se esperarían unas a otras.
     let dudas = Dudas::new(listas);
+    let finas = sin_costuras && capa.is_none() && hay_costuras(listas);
     reparto(dudas.lotes + trozos.len(), &|i| {
         let Some(i) = i.checked_sub(dudas.lotes) else { return dudas.mirar(i) };
         let Ok(mut sal) = trozos[i].lock() else {
@@ -1245,6 +1291,21 @@ pub fn pintar_en_bytes<const N: usize>(
         let n = sal.len() / N;
         talleres.con(|t| {
             let mut px = std::mem::take(&mut t.px);
+            if finas {
+                let m = Matriz::escala(FINO as f64);
+                for (j, sal) in sal.chunks_mut(FILAS_FINAS * ancho * N).enumerate() {
+                    let y = (y0 + i * FILAS + j * FILAS_FINAS) * FINO;
+                    px.clear();
+                    px.resize(sal.len() / N * FINO * FINO, [0.0; 4]);
+                    let mut b = Banda::new(x0 * FINO, y, ancho * FINO, px.len() / (ancho * FINO), &mut px);
+                    b.ejecutar_banda(t, listas, i, Some(&m));
+                    b.terminar(t);
+                    reducir(&mut px, ancho * FINO, FINO);
+                    a_bytes::<N>(&px, sal);
+                }
+                t.px = px;
+                return;
+            }
             px.clear();
             match &capa {
                 Some(c) => px.extend_from_slice(&c.px[i * FILAS * ancho..][..n]),
@@ -1252,7 +1313,7 @@ pub fn pintar_en_bytes<const N: usize>(
             }
             if pinta {
                 let mut b = Banda::new(x0, y0 + i * FILAS, ancho, n / ancho, &mut px);
-                b.ejecutar_banda(t, listas, i);
+                b.ejecutar_banda(t, listas, i, None);
                 b.terminar(t);
             }
             a_bytes::<N>(&px, &mut sal);

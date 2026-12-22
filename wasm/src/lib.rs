@@ -140,7 +140,7 @@ pub extern "C" fn dibujar(
     let entrada = ENTRADA.take();
     let u = |b: &[u8; 4]| u32::from_le_bytes(*b);
     let apagadas = entrada.as_chunks::<4>().0.as_chunks::<2>().0.iter().map(|[n, g]| Ref { num: u(n), generacion: u(g) as u16 });
-    let o = Opciones { sin_campos: modo & 1 != 0, apagadas: (modo & 2 != 0).then(|| apagadas.collect()), hilos: 1 };
+    let o = Opciones { sin_campos: modo & 1 != 0, apagadas: (modo & 2 != 0).then(|| apagadas.collect()), ..Opciones::default() };
     acabar(DOCS.with_borrow(|v| {
         let d2 = v.get(&doc).ok_or_else(|| Error::new("documento sin abrir"))?;
         let (px, av) = d2.dibujar_ventana(pagina, [a, b, c, d, e, f], ancho, alto, &o)?;

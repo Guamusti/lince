@@ -271,6 +271,9 @@ pub struct Interprete<'a> {
     pub cabecera: Cabecera,
     /// Tareas que `reparto` puede llevar a la vez.
     pub hilos: usize,
+    /// Si los grupos con modos de fusión se componen en píxeles más finos, y cuánto lo son los de ahora.
+    pub fusion_fina: bool,
+    pub fino: usize,
     /// Contenido marcado abierto: si cada uno esconde lo que lleva dentro.
     marcas: Vec<bool>,
     /// Caché de `self.marcas.contains(&true)` para no recorrer `marcas` en cada operador.
@@ -334,6 +337,8 @@ impl<'a> Interprete<'a> {
             ocultos,
             cabecera: Cabecera::No,
             hilos: 1,
+            fusion_fina: false,
+            fino: 1,
             marcas: Vec::new(),
             oculta: false,
             avisos: Avisos::new(),
@@ -1289,6 +1294,10 @@ pub struct Opciones {
     /// Tareas que `reparto` puede llevar a la vez: lo pone `lince` según su ejecutor. Con 0 o 1, el contenido se
     /// interpreta en secuencia.
     pub hilos: usize,
+    /// Componer los grupos que funden colores en píxeles más finos: la fusión de dos medias no es la media de las
+    /// fusiones, y se nota donde se cruzan muchos bordes. También las páginas con polígonos que comparten lados,
+    /// para que no se vea el fondo entre ellos. Cuesta más.
+    pub fusion_fina: bool,
 }
 
 /// Dibuja el contenido de una página en `ancho` × `alto` píxeles, con `base` como matriz de usuario a
@@ -1314,6 +1323,7 @@ pub fn dibujar_pagina<const N: usize>(
         it.ocultos = Arc::new(Ocultos::fijas(v));
     }
     it.hilos = opciones.hilos;
+    it.fusion_fina = opciones.fusion_fina;
     let origen = it.ejecutar_pagina(origen)?;
     it.cerrar_pila(0)?;
     if let Some(d) = dic.como_dic().filter(|d| d.contiene(b"Annots")) {
@@ -1331,5 +1341,5 @@ pub fn dibujar_pagina<const N: usize>(
         it.avisos.insert("algún content stream no se pudo leer entero");
     }
     let avisos = std::mem::take(&mut it.avisos);
-    Ok((it.destino.bytes::<N>(reparto)?, avisos))
+    Ok((it.destino.bytes::<N>(reparto, it.fusion_fina)?, avisos))
 }

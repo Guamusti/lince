@@ -16,6 +16,7 @@ use crate::contenido::{Guardados, Interprete};
 use crate::estado::Estado;
 use crate::grabar::Destino;
 use crate::imagen::{self, Eje, Imagen};
+use crate::repartir::por_trozos;
 use crate::sombreado::{Clase, Sombreado};
 use crate::textura::{Calada, Colocada, Texeles, Textura};
 
@@ -25,10 +26,12 @@ const TOPE_NIVEL: usize = 64;
 const TOPE_FORMS: usize = 4_000_000;
 /// Un grupo aislado que se ve a menos de estos píxeles se dibuja desde una textura…
 const LADO_TEXTURA: f64 = 256.0;
+/// Lo mismo dentro de un grupo que se compone en píxeles más finos.
+const LADO_TEXTURA_FINA: f64 = 4096.0;
 /// …si ya se ha usado estas veces antes (en la segunda aparición ya se guarda).
 const USOS_TEXTURA: u32 = 1;
 /// Bytes de texturas de grupos que se guardan como mucho.
-const TOPE_TEXTURAS: usize = 64 << 20;
+const TOPE_TEXTURAS: usize = 128 << 20;
 /// Imágenes con menos píxeles que esto se guardan decodificadas.
 const IMAGEN_CHICA: usize = 4 << 20;
 /// Bytes de imágenes decodificadas que se guardan.
@@ -57,6 +60,8 @@ pub struct Cache {
     usos: HashMap<Ref, u32>,
     /// Si dentro de un formulario hay modos de fusión que verían el fondo.
     pub funden: HashMap<Ref, bool>,
+    /// Si sus recursos tienen modos de fusión.
+    con_fusion: HashMap<Ref, bool>,
     celdas: HashMap<ClaveCelda, Option<Arc<Celda>>>,
     forms: usize,
 }
@@ -134,6 +139,15 @@ fn cuadro(c: &Caja, m: &Matriz) -> Trayecto {
 
 fn uno_a_uno(n: usize, f: &(dyn Fn(usize) + Sync)) {
     (0..n).for_each(f);
+}
+
+/// En cuántas partes se divide el lado de los píxeles de un grupo que funde colores, según lo grande que sea.
+fn finura((_, _, w, h): Marco) -> usize {
+    match w * h {
+        0..=0x20_0000 => 4,
+        0x20_0001..=0x80_0000 => 2,
+        _ => 1,
+    }
 }
 
 impl<'a> Interprete<'a> {
@@ -383,9 +397,10 @@ impl<'a> Interprete<'a> {
         let mezcla = self.estado.mezcla;
         let (d, r) = self.aparte(marco, e, f)?;
         r?;
-        self.poner_grupo(d, marco, alfa, mezcla, mascara, true)
+        self.poner_grupo(d, marco, alfa, mezcla, mascara, true, 1)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn poner_grupo(
         &mut self,
         d: Destino,
@@ -394,6 +409,7 @@ impl<'a> Interprete<'a> {
         mezcla: Mezcla,
         mascara: Option<Arc<Mascara>>,
         aislado: bool,
+        fino: usize,
     ) -> Resultado<()> {
         if d.lista.is_empty() && d.capa.is_none() {
             return Ok(());
@@ -401,7 +417,7 @@ impl<'a> Interprete<'a> {
         let l = &mut self.destino.lista;
         l.funde |= mezcla != Mezcla::Normal || (!aislado && d.lista.funde);
         l.anidado += d.lista.peso() + d.capa.as_ref().map_or(0, |c| c.px.len() * 16);
-        let g = Grupo { lista: d.lista, capa: d.capa, x0: x, y0: y, x1: x + w, y1: y + h, alfa, mezcla, mascara, aislado };
+        let g = Grupo { lista: d.lista, capa: d.capa, x0: x, y0: y, x1: x + w, y1: y + h, alfa, mezcla, mascara, aislado, fino };
         self.destino.op(Op::Grupo(Box::new(g)), self.reparto)
     }
 
@@ -559,19 +575,51 @@ impl<'a> Interprete<'a> {
         }
         let Some(marco) = enteros(visible, self.destino.marco) else { return Ok(()) };
         let mascara = self.mascara()?;
+        let fino = if self.fusion_fina && self.fino == 1 && self.funde_en(f, clave) { finura(marco) } else { 1 };
+        let k = fino as f64;
+        let (x, y, w, h) = marco;
+        let dentro = (x * fino, y * fino, w * fino, h * fino);
+        let ctm = Matriz::escala(k).tras(&ctm);
         let mut e = Estado::limpio(&self.estado);
-        e.visible = caja_de(marco);
+        e.visible = caja_de(dentro);
+        e.ctm = ctm;
         let (alfa, mezcla) = (self.estado.alfa_relleno, self.estado.mezcla);
-        let (d, r) = self.aparte(marco, e, |s| {
+        self.fino *= fino;
+        let r = self.aparte(dentro, e, |s| {
             s.destino.lista.golpe = golpe;
             s.directo(f, ctm, bbox)
-        })?;
+        });
+        self.fino /= fino;
+        let (d, r) = r?;
         r?;
         if let Some(r) = clave {
             let funde = d.lista.funde || self.cache.funden.get(&r) == Some(&true);
             self.cache.funden.insert(r, funde);
         }
-        self.poner_grupo(d, marco, alfa, mezcla, mascara, aislado)
+        self.poner_grupo(d, marco, alfa, mezcla, mascara, aislado, fino)
+    }
+
+    /// Si los recursos de un formulario tienen algún modo de fusión que no sea Normal.
+    fn funde_en(&mut self, f: &Flujo, clave: Option<Ref>) -> bool {
+        if let Some(&v) = clave.and_then(|r| self.cache.con_fusion.get(&r)) {
+            return v;
+        }
+        let doc = self.doc;
+        let mira = || {
+            let r = doc.dic(f.dic.get(b"Resources")?).ok()??;
+            let g = doc.dic(r.como_dic()?.get(b"ExtGState")?).ok()??;
+            Some(g.como_dic()?.0.iter().any(|(_, o)| {
+                let Ok(Some(e)) = doc.dic(o) else { return false };
+                let Some(Ok(m)) = e.como_dic().and_then(|e| e.get(b"BM")).map(|m| doc.resolver(m)) else { return false };
+                let otra = |o: &Objeto| o.como_nombre().and_then(|n| Mezcla::de_nombre(n.bytes())).is_some_and(|m| m != Mezcla::Normal);
+                m.como_array().map_or_else(|| otra(&m), |a| a.iter().any(otra))
+            }))
+        };
+        let v = mira().unwrap_or(false);
+        if let Some(r) = clave {
+            self.cache.con_fusion.insert(r, v);
+        }
+        v
     }
 
     /// Un grupo aislado que se repite: lo que se ve de él solo depende del estado con el que empieza,
@@ -579,7 +627,9 @@ impl<'a> Interprete<'a> {
     fn desde_textura(&mut self, f: &Flujo, clave: Ref, ctm: Matriz, bbox: &Caja) -> Resultado<bool> {
         let (w, h) = (ctm.a.hypot(ctm.b) * bbox.ancho(), ctm.c.hypot(ctm.d) * bbox.alto());
         let lado = w.max(h);
-        if !(lado > 0.0 && lado < LADO_TEXTURA && w > 0.0 && h > 0.0) {
+        // En un grupo fino los píxeles ya son muestras: basta con un texel por cada una.
+        let (tope, por_px, max) = if self.fino > 1 { (LADO_TEXTURA_FINA, 1.0, 11.0) } else { (LADO_TEXTURA, 4.0, 9.0) };
+        if !(lado > 0.0 && lado < tope && w > 0.0 && h > 0.0) {
             return Ok(false);
         }
         let usos = self.cache.usos.entry(clave).or_insert(0);
@@ -588,8 +638,8 @@ impl<'a> Interprete<'a> {
             return Ok(false);
         }
         let limpio = Estado::limpio(&self.estado);
-        // Al menos 2-4 texeles por píxel, hasta 512 por lado (potencias de dos para la pirámide).
-        let nivel = |v: f64| (v * 4.0).log2().ceil().clamp(4.0, 9.0) as u32;
+        // Al menos 4 texeles por píxel, hasta 512 por lado (potencias de dos para la pirámide).
+        let nivel = |v: f64| (v * por_px).log2().ceil().clamp(4.0, max) as u32;
         let (nx, ny) = (nivel(w), nivel(h));
         let guardada =
             self.cache.texturas.get(&clave).filter(|(e, gx, gy, _)| *gx >= nx && *gy >= ny && e.mismo_dibujo(&limpio));
@@ -611,7 +661,7 @@ impl<'a> Interprete<'a> {
                 let (d, r) = self.aparte(marco, e, |s| s.directo(f, m, bbox))?;
                 r?;
                 let reparto: Reparto = if tw * th >= 1 << 14 { self.reparto } else { &uno_a_uno };
-                let t = Arc::new(Textura::piramide(d.capa_final(reparto)?));
+                let t = Arc::new(Textura::piramide(d.capa_final(reparto)?, reparto));
                 self.cache.peso_texturas += t.bytes();
                 if self.cache.peso_texturas > TOPE_TEXTURAS {
                     self.cache.texturas.clear();
@@ -622,7 +672,8 @@ impl<'a> Interprete<'a> {
             }
         };
         let m = ctm.tras(&Matriz::new(bbox.ancho(), 0.0, 0.0, bbox.alto(), bbox.x0, bbox.y0));
-        let Some(p) = Colocada::new(t, &m) else { return Ok(true) };
+        let Some(mut p) = Colocada::new(t, &m) else { return Ok(true) };
+        p.suave = self.fino > 1;
         self.pintar_con(&cuadro(bbox, &ctm), Regla::NoNulo, Arc::new(p), self.estado.alfa_relleno)?;
         Ok(true)
     }
@@ -747,12 +798,13 @@ impl<'a> Interprete<'a> {
         let chica = w * h < 1 << 14;
         let capa: Capa = capa.capa_final(if chica { &uno_a_uno } else { self.reparto })?;
         let fuera = if s.luminosidad { s.fondo } else { 0.0 };
-        let mut v: Vec<f32> = if s.luminosidad {
+        let mut v = vec![0.0f32; capa.px.len()];
+        por_trozos(&mut v, 1 << 13, self.reparto, |k, v| {
             let b = s.fondo_rgb;
-            capa.px.iter().map(|p| lum(std::array::from_fn(|k| p[k] + b[k] * (1.0 - p[3])))).collect()
-        } else {
-            capa.px.iter().map(|p| p[3]).collect()
-        };
+            for (v, p) in v.iter_mut().zip(&capa.px[k << 13..]) {
+                *v = if s.luminosidad { lum(std::array::from_fn(|k| p[k] + b[k] * (1.0 - p[3]))) } else { p[3] };
+            }
+        });
         let mut fuera = fuera;
         if let Some(f) = &s.tr {
             let mut sal = Vec::new();
