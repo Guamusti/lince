@@ -463,8 +463,7 @@ impl<'a> Comun<'a> {
         if it.q_perdidos > 0 {
             return None;
         }
-        let mut lista = std::mem::take(&mut it.destino.lista);
-        lista.mirar(AQUI);
+        let lista = std::mem::take(&mut it.destino.lista);
         let indice = Indice::new(&lista, self.marco.1, self.marco.3);
         Some(Hecho {
             lista,
@@ -691,7 +690,6 @@ impl Interprete<'_> {
                     && let Some(g) = lista.geo(&poli, Regla::NoNulo)
                 {
                     lista.ops.push(Op::Pintar(g, Tinta::lisa(e.trazo.rgb, e.alfa_trazo * f as f32)));
-                    lista.mirar(AQUI);
                 }
                 let indice = Indice::new(&lista, y0, alto);
                 if let Ok(mut s) = hechos[k].lock() {

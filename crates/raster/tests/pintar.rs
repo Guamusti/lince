@@ -202,7 +202,6 @@ fn guiones_en_rectangulo_cerrado_doblan_la_esquina() {
 
 fn pintar(l: &mut Lista, w: usize, h: usize) -> Capa {
     let mut c = Capa::new(0, 0, w, h).expect("capa");
-    l.mirar(&|n, f| (0..n).for_each(f));
     let l = std::mem::take(l);
     let i = Indice::new(&l, 0, h);
     pintar_listas(&mut c, &[(l, i)], &|n, f| (0..n).for_each(f));

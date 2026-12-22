@@ -224,8 +224,9 @@ impl<'a> Banda<'a> {
         let (ox, oy) = ((self.x0 + v.0) as f64, (self.y0 + v.1) as f64);
         let alto = (v.3 - v.1) as f64;
         let espejo = m.is_some_and(|m| m.a * m.d - m.b * m.c < 0.0);
+        let duda = if marcas { lista.duda(g) } else { Some(0) };
         for (k, s) in lista.subs(g).enumerate() {
-            let vueltas = lista.vueltas.get(g.sub0 as usize + k).filter(|_| marcas).map_or(0, |&v| v as i32);
+            let vueltas = duda.unwrap_or_else(|| lista.vueltas.get(g.sub0 as usize + k).copied().unwrap_or(0)) as i32;
             esc.vueltas = if espejo { -vueltas } else { vueltas };
             match m {
                 None => esc.poligono(s.iter().map(|p| Punto::new(p.x - ox, p.y - oy)), alto),

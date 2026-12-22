@@ -55,9 +55,8 @@ impl Destino {
     }
 
     /// Cierra la lista en curso y la pone con las ya cerradas.
-    fn cerrar(&mut self, reparto: Reparto) {
+    fn cerrar(&mut self) {
         if !self.lista.is_empty() {
-            self.lista.mirar(reparto);
             let i = Indice::new(&self.lista, self.marco.1, self.marco.3);
             let nueva = Lista { fija: self.lista.fija, funde: self.lista.funde, ..self.libres.pop().unwrap_or_default() };
             let l = std::mem::replace(&mut self.lista, nueva);
@@ -76,7 +75,7 @@ impl Destino {
             self.libres.push(l);
             return Ok(());
         }
-        self.cerrar(reparto);
+        self.cerrar();
         self.poner(l, i);
         if self.peso_previas < self.tope { Ok(()) } else { self.volcar(reparto) }
     }
@@ -148,7 +147,7 @@ impl Destino {
         if self.capa.is_none() {
             self.capa = Some(Capa::new(x, y, w, h).ok_or_else(sin_memoria)?);
         }
-        self.cerrar(reparto);
+        self.cerrar();
         if let Some(c) = &mut self.capa {
             pintar_listas(c, &self.previas, reparto);
         }
@@ -176,14 +175,14 @@ impl Destino {
             Some(c) => c,
             None => Capa::new(x, y, w, h).ok_or_else(sin_memoria)?,
         };
-        self.cerrar(reparto);
+        self.cerrar();
         pintar_listas(&mut c, &self.previas, reparto);
         Ok(c)
     }
 
     /// Termina y da la página en bytes sobre blanco: RGB (`N` = 3) o RGBA (`N` = 4).
     pub fn bytes<const N: usize>(mut self, reparto: Reparto) -> Resultado<Vec<u8>> {
-        self.cerrar(reparto);
+        self.cerrar();
         pintar_en_bytes::<N>(self.capa, self.marco, &self.previas, reparto).ok_or_else(sin_memoria)
     }
 }
