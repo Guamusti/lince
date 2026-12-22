@@ -211,6 +211,7 @@ impl Trazador<'_> {
             self.remate(pts[0], Punto::new(-d0.x, -d0.y));
         }
         let (mut u, mut lu) = (d0, l0);
+        let mut cortada = false;
         for i in 1..=tramos {
             let idx = if i == n { 0 } else { i };
             let p = pts[idx];
@@ -231,12 +232,23 @@ impl Trazador<'_> {
             };
             let dob = if ultimo { cierre } else { doblar(u, lu, v, lv, suaves(i)) };
             if let Some(o) = dob {
-                self.izq.push(mas(p, o, 1.0));
-                self.der.push(mas(p, o, -1.0));
-                if ultimo {
-                    self.cortar_tira();
+                if ultimo && !cortada && self.izq.len() >= 3 {
+                    // Anillo cerrado sin cortes: dos contornos sin la costura de vuelta, así
+                    // las figuras sin cruces salen como paths simples.
+                    let v = self.vuelta;
+                    self.sal.poligono(self.izq.iter().map(|&p| v.map_or(p, |m| m.aplicar(p))));
+                    self.sal.poligono(self.der.iter().rev().map(|&p| v.map_or(p, |m| m.aplicar(p))));
+                    self.izq.clear();
+                    self.der.clear();
+                } else {
+                    self.izq.push(mas(p, o, 1.0));
+                    self.der.push(mas(p, o, -1.0));
+                    if ultimo {
+                        self.cortar_tira();
+                    }
                 }
             } else {
+                cortada = true;
                 self.izq.push(mas(p, normal(u), 1.0));
                 self.der.push(mas(p, normal(u), -1.0));
                 self.cortar_tira();
@@ -409,8 +421,12 @@ pub fn trazar(
     // Grosor 0: la línea más fina del dispositivo, un píxel.
     let fina = grosor * escala == 0.0;
     let lineal = Matriz { e: 0.0, f: 0.0, ..*m };
-    let inv = lineal.inversa();
-    let directo = fina || m.es_semejanza() || inv.is_none();
+    let (directo, inv) = if fina || m.es_semejanza() {
+        (true, None)
+    } else {
+        let inv = lineal.inversa();
+        (inv.is_none(), inv)
+    };
     let (r, esc, k) = if fina {
         (0.5, 1.0, escala)
     } else if directo {

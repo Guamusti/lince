@@ -226,6 +226,20 @@ pub(crate) fn es_rect(p: &[Punto]) -> bool {
 }
 
 impl Lista {
+    /// Guarda un cuadrilátero convexo ya validado (p. ej. un segmento trazado).
+    #[inline]
+    pub fn geo_cuadrilatero(&mut self, pts: [Punto; 4], regla: Regla) -> Geo {
+        let mut caja = Caja::VACIA;
+        for &p in &pts {
+            caja.meter(p);
+        }
+        let (pt0, sub0) = (self.pts.len(), self.fines.len());
+        self.pts.extend_from_slice(&pts);
+        self.fines.push(self.pts.len() as u32);
+        let forma = if es_rect(&pts) { Forma::Rect } else { Forma::Convexa };
+        Geo { sub0: sub0 as u32, sub1: self.fines.len() as u32, pt0: pt0 as u32, regla, forma, caja }
+    }
+
     /// Guarda un path. `None` si no tiene área posible o no es finito.
     pub fn geo(&mut self, t: &Trayecto, regla: Regla) -> Option<Geo> {
         self.geo_subs(t, 0..t.subs.len(), regla)

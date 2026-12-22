@@ -220,6 +220,8 @@ pub struct Interprete<'a> {
     pub ocultos: Arc<Ocultos>,
     /// Contenido marcado abierto: si cada uno esconde lo que lleva dentro.
     marcas: Vec<bool>,
+    /// Caché de `self.marcas.contains(&true)` para no recorrer `marcas` en cada operador.
+    oculta: bool,
     pub avisos: Avisos,
 }
 
@@ -254,6 +256,7 @@ impl<'a> Interprete<'a> {
             taller: Default::default(),
             ocultos: Arc::new(Ocultos::cargar(doc)),
             marcas: Vec::new(),
+            oculta: false,
             avisos: Avisos::new(),
         }
     }
@@ -407,6 +410,70 @@ impl<'a> Interprete<'a> {
         Ok(())
     }
 
+    /// Un segmento recto único (`m l S`) con línea continua y remate plano o cuadrado: sale
+    /// directamente como un cuadrilátero convexo sin pasar por `trazar` ni `es_convexo`.
+    fn trazar_segmento(&mut self, a: Punto, b: Punto) -> Resultado<bool> {
+        let e = &self.estado;
+        let pluma = &e.pluma;
+        if !pluma.guiones.is_empty() || pluma.remate == Remate::Redondo || e.trazo.patron.is_some() {
+            return Ok(false);
+        }
+        if e.trazo.espacio.es_nada() {
+            return Ok(true);
+        }
+        let escala = e.ctm.escala_max();
+        if !escala.is_finite() || !a.es_finito() || !b.es_finito() {
+            return Ok(true);
+        }
+        let grosor = pluma.grosor.abs();
+        let fina = grosor * escala == 0.0;
+        if !(fina || e.ctm.es_semejanza()) {
+            return Ok(false);
+        }
+        let r = if fina { 0.5 } else { grosor * escala * 0.5 };
+        let (min_x, max_x) = if a.x <= b.x { (a.x, b.x) } else { (b.x, a.x) };
+        let (min_y, max_y) = if a.y <= b.y { (a.y, b.y) } else { (b.y, a.y) };
+        let margen = r * 1.5;
+        let vis = &e.visible;
+        if !(min_x - margen <= vis.x1 && max_x + margen >= vis.x0 && min_y - margen <= vis.y1 && max_y + margen >= vis.y0)
+        {
+            return Ok(true);
+        }
+        let (dx, dy) = (b.x - a.x, b.y - a.y);
+        let s = dx * dx + dy * dy;
+        let l = if s > 1e-200 && s < 1e200 { s.sqrt() } else { dx.hypot(dy) };
+        let inv = 1.0 / l;
+        let (ux, uy) = (dx * inv, dy * inv);
+        let (nx, ny) = (-uy * r, ux * r);
+        let ext = if pluma.remate == Remate::Cuadrado { r } else { 0.0 };
+        let (p0x, p0y) = (a.x - ux * ext, a.y - uy * ext);
+        let (p1x, p1y) = (b.x + ux * ext, b.y + uy * ext);
+        let quad = [
+            Punto::new(p0x + nx, p0y + ny),
+            Punto::new(p1x + nx, p1y + ny),
+            Punto::new(p1x - nx, p1y - ny),
+            Punto::new(p0x - nx, p0y - ny),
+        ];
+        if !quad.iter().all(|p| p.es_finito()) {
+            return Ok(false);
+        }
+        let rgb = e.trazo.rgb;
+        let alfa = e.alfa_trazo;
+        let extra = if e.mezcla != Mezcla::Normal || e.mascara.is_some() {
+            let mezcla = e.mezcla;
+            if e.mascara.is_some() {
+                self.destino.lista.fija |= self.destino.celda;
+            }
+            self.destino.lista.funde |= mezcla != Mezcla::Normal;
+            Some(Arc::new(Extra { pintor: None, mezcla, mascara: self.mascara()? }))
+        } else {
+            None
+        };
+        let g = self.destino.lista.geo_cuadrilatero(quad, Regla::NoNulo);
+        self.destino.op(Op::Pintar(g, Tinta { rgb, alfa, extra }), self.reparto)?;
+        Ok(true)
+    }
+
     /// Termina el path en curso: lo rellena, lo traza y aplica el recorte pendiente.
     fn pintar(&mut self, relleno: Option<Regla>, trazo: bool) -> Resultado<()> {
         if relleno.is_none()
@@ -414,10 +481,10 @@ impl<'a> Interprete<'a> {
             && self.recorte.is_none()
             && self.trayecto.subs.is_empty()
             && self.trayecto.puntos.len() == 2
-            && self.trayecto.puntos[0] == self.trayecto.puntos[1]
         {
-            let p = self.trayecto.puntos[0];
-            if self.punto_suelto(p)? {
+            let (p0, p1) = (self.trayecto.puntos[0], self.trayecto.puntos[1]);
+            let hecho = if p0 == p1 { self.punto_suelto(p0)? } else { self.trazar_segmento(p0, p1)? };
+            if hecho {
                 self.trayecto.vaciar();
                 return Ok(());
             }
@@ -540,10 +607,11 @@ impl<'a> Interprete<'a> {
             _ => false,
         };
         self.marcas.push(oculta);
+        self.oculta |= oculta;
     }
 
     fn ejecutar(&mut self, mut op: &[u8]) -> Resultado<()> {
-        if !self.marcas.is_empty() && self.marcas.contains(&true) {
+        if self.oculta {
             // En una capa apagada nada se pinta, pero el estado sigue su curso.
             match op {
                 b"S" | b"s" | b"f" | b"F" | b"f*" | b"B" | b"B*" | b"b" | b"b*" => op = b"n",
@@ -655,13 +723,14 @@ impl<'a> Interprete<'a> {
             b"BMC" => self.marcas.push(false),
             b"BDC" => self.marcar(),
             b"EMC" => {
-                self.marcas.pop();
+                if self.marcas.pop() == Some(true) {
+                    self.oculta = self.marcas.contains(&true);
+                }
             }
             b"d1" => self.sin_color = true,
             b"BT" | b"ET" | b"Tc" | b"Tw" | b"Tz" | b"TL" | b"Tf" | b"Tr" | b"Ts" | b"Td" | b"TD" | b"Tm" | b"T*"
             | b"Tj" | b"TJ" | b"'" | b"\"" => {
-                let ver = !self.marcas.contains(&true);
-                self.texto(op, ver)?;
+                self.texto(op, !self.oculta)?;
             }
             _ => {} // BX/EX y operadores desconocidos: se ignoran
         }
@@ -711,7 +780,7 @@ impl<'a> Interprete<'a> {
                     b"null" => self.ops.poner(Objeto::Nulo),
                     b"BI" => {
                         let Ok(Some((f, datos))) = self.leer_en_linea(&mut p) else { break };
-                        if !self.marcas.contains(&true) {
+                        if !self.oculta {
                             match self.doc.filtrar(Box::new(Propio::new(datos)), &f.dic) {
                                 Ok(mut o) => {
                                     let v = leer_todo(&mut o, TOPE_EN_LINEA).unwrap_or_default();
@@ -886,7 +955,7 @@ impl<'a> Interprete<'a> {
                         && v[k] == b'T'
                         && v[k + 1] == b'j'
                         && !es_regular(v[k + 2])
-                        && self.marcas.is_empty()
+                        && !self.oculta
                     {
                         self.mostrar_cadena(texto, true)?;
                         self.ops.limpiar();
@@ -910,7 +979,7 @@ impl<'a> Interprete<'a> {
                     } else {
                         return Ok(i); // `true`, `false`, palabras largas…: por el camino normal
                     };
-                    if n == 1 && self.marcas.is_empty() {
+                    if n == 1 && !self.oculta {
                         match b0 {
                             b'm' => {
                                 if let Some([x, y]) = self.ops.ultimos() {
@@ -952,7 +1021,7 @@ impl<'a> Interprete<'a> {
                             b'Q' => self.restaurar()?,
                             _ => self.ejecutar(&v[i..i + 1])?,
                         }
-                    } else if n == 2 && self.marcas.is_empty() {
+                    } else if n == 2 && !self.oculta {
                         match [b0, v[i + 1]] {
                             [b'B', b'I'] => return Ok(i),
                             [b'r', b'e'] => {

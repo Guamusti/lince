@@ -130,6 +130,23 @@ impl<'a> Banda<'a> {
         self.colorear(t, y, a, b, |_| c, tinta);
     }
 
+    /// Coberturas píxel a píxel desde `x` para color liso (sin `Extra`, no usa `Taller`).
+    #[inline]
+    fn fila_lisa(&mut self, y: usize, x: usize, cob: &[f32], rgb: [f32; 3], alfa: f32) {
+        let (e0, e1) = self.filas(y);
+        let (a, b) = (x.max(e0), (x + cob.len()).min(e1));
+        if a >= b {
+            return;
+        }
+        self.volcar(y);
+        let i0 = y * self.ancho;
+        for (p, &c) in self.px[i0 + a..i0 + b].iter_mut().zip(&cob[a - x..b - x]) {
+            if c > 0.0 {
+                normal(p, rgb, c * alfa);
+            }
+        }
+    }
+
     /// Coberturas píxel a píxel desde `x`.
     #[inline]
     fn fila(&mut self, t: &mut Taller, y: usize, x: usize, cob: &[f32], tinta: &Tinta) {
@@ -305,6 +322,13 @@ impl<'a> Banda<'a> {
                     self.tramo(t, y, f1, f1 + 1, (h * resto) as f32, tinta);
                 }
             }
+            return;
+        }
+        if tinta.extra.is_none() {
+            self.cargar(&mut t.esc, lista, g, m, v, g.forma == Forma::General);
+            t.esc.rellenar(v.2 - v.0, v.3 - v.1, g.regla, g.forma != Forma::General, |f, x, c| {
+                self.fila_lisa(v.1 + f, v.0 + x, c, tinta.rgb, tinta.alfa)
+            });
             return;
         }
         let mut esc = std::mem::take(&mut t.esc);
