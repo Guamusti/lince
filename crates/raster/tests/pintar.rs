@@ -396,7 +396,7 @@ fn inglete_entre_curvas() {
     for caso in 0..60 {
         // Una curva entra en el vértice con una dirección, y la otra sale casi por donde vino.
         let v = Punto::new(30.0, 30.0);
-        let (a, abre) = (r.f(0.0, 6.28), r.f(0.2, 0.5));
+        let (a, abre) = (r.f(0.0, std::f64::consts::TAU), r.f(0.2, 0.5));
         let mut curva = |a: f64| {
             let (l, m) = (r.f(3.0, 9.0), r.f(-7.0, 7.0));
             let (d, n) = (Punto::new(a.cos(), a.sin()), Punto::new(-a.sin(), a.cos()));
