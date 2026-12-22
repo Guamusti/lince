@@ -6,7 +6,7 @@
 
 use crate::{Punto, Trayecto};
 
-/// Comparaciones por lado, de media, hasta las que se busca. Con más se da por no simple: la prueba no puede
+/// Comparaciones por lado, de media, hasta las que se busca (con cadenas enteras o con partes suyas). Con más se da por no simple: la prueba no puede
 /// costar más que lo que ahorra.
 const PASOS: usize = 32;
 
@@ -59,6 +59,87 @@ pub(crate) fn simple_corto(pts: &[Punto]) -> bool {
         })
 }
 
+/// Lados seguidos de un contorno que no cambian de sentido ni en x ni en y: entre ellos no se cruzan, y su
+/// caja, y la de cualquier parte suya, es la de sus extremos.
+struct Cadena {
+    ini: usize,
+    fin: usize,
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+}
+
+fn partir(lados: &[Lado]) -> Vec<Cadena> {
+    let mut v = Vec::with_capacity(lados.len() / 8 + 4);
+    let signo = |d: f64| (d > 0.0) as i32 - (d < 0.0) as i32;
+    let mut ini = 0;
+    while ini < lados.len() {
+        let a = &lados[ini];
+        let (mut sx, mut sy) = (0, 0);
+        let mut fin = ini;
+        while let Some(l) = lados.get(fin).filter(|l| l.contorno == a.contorno) {
+            let (dx, dy) = (signo(l.q.x - l.p.x), signo(l.q.y - l.p.y));
+            if dx * sx < 0 || dy * sy < 0 {
+                break;
+            }
+            if dx != 0 {
+                sx = dx;
+            }
+            if dy != 0 {
+                sy = dy;
+            }
+            fin += 1;
+        }
+        let (p, q) = (a.p, lados[fin - 1].q);
+        v.push(Cadena { ini, fin, x0: p.x.min(q.x), y0: p.y.min(q.y), x1: p.x.max(q.x), y1: p.y.max(q.y) });
+        ini = fin;
+    }
+    v
+}
+
+/// Si dos cadenas (o partes suyas) se tocan en algo que no sea el extremo que comparten los lados seguidos.
+fn chocan(
+    lados: &[Lado],
+    contornos: &[(Punto, u32, i32)],
+    (a0, a1): (usize, usize),
+    (b0, b1): (usize, usize),
+    pasos: &mut usize,
+) -> bool {
+    let (p, q, r, s) = (lados[a0].p, lados[a1 - 1].q, lados[b0].p, lados[b1 - 1].q);
+    if p.x.max(q.x) < r.x.min(s.x)
+        || r.x.max(s.x) < p.x.min(q.x)
+        || p.y.max(q.y) < r.y.min(s.y)
+        || r.y.max(s.y) < p.y.min(q.y)
+    {
+        return false;
+    }
+    if *pasos == 0 {
+        return true;
+    }
+    *pasos -= 1;
+    if a1 - a0 == 1 && b1 - b0 == 1 {
+        let (a, b) = (&lados[a0], &lados[b0]);
+        if a.contorno == b.contorno {
+            let n = contornos[a.contorno as usize].1;
+            if a.k.abs_diff(b.k) == 1 || a.k.abs_diff(b.k) == n - 1 {
+                // Seguidos: comparten un extremo, y solo se tocan más si uno vuelve sobre el otro.
+                let (u, v) = (Punto::new(a.q.x - a.p.x, a.q.y - a.p.y), Punto::new(b.q.x - b.p.x, b.q.y - b.p.y));
+                return !(n > 2 && !(u.x * v.y == u.y * v.x && u.x * v.x + u.y * v.y < 0.0));
+            }
+        }
+        return se_tocan(a, b);
+    }
+    // Se parte la que tiene más lados.
+    if a1 - a0 >= b1 - b0 {
+        let m = (a0 + a1) / 2;
+        chocan(lados, contornos, (a0, m), (b0, b1), pasos) || chocan(lados, contornos, (m, a1), (b0, b1), pasos)
+    } else {
+        let m = (b0 + b1) / 2;
+        chocan(lados, contornos, (a0, a1), (b0, m), pasos) || chocan(lados, contornos, (a0, a1), (m, b1), pasos)
+    }
+}
+
 /// Las vueltas (+1 o -1) que tiene todo lo que encierra un path simple, contadas como en el escáner: +1 por
 /// cada lado que baja (y creciente) a la izquierda del punto. 0 si no es simple o no encierra nada.
 pub fn vueltas_de(t: &Trayecto) -> i8 {
@@ -100,30 +181,21 @@ pub(crate) fn vueltas<'a>(n: usize, subs: impl Iterator<Item = &'a [Punto]>) -> 
             None => return 0,
         }
     }
-    let arriba = |l: &Lado| l.p.y.min(l.q.y);
-    lados.sort_unstable_by(|a, b| arriba(a).total_cmp(&arriba(b)));
-    for (i, a) in lados.iter().enumerate() {
-        let abajo = a.p.y.max(a.q.y);
-        for b in lados[i + 1..].iter().take_while(|b| arriba(b) <= abajo) {
+    let mut cadenas = partir(&lados);
+    cadenas.sort_unstable_by(|a, b| a.y0.total_cmp(&b.y0));
+    for (i, a) in cadenas.iter().enumerate() {
+        for b in cadenas[i + 1..].iter().take_while(|b| b.y0 <= a.y1) {
             if pasos == 0 {
                 return 0;
             }
             pasos -= 1;
-            if a.contorno == b.contorno {
-                let n = contornos[a.contorno as usize].1;
-                if a.k.abs_diff(b.k) == 1 || a.k.abs_diff(b.k) == n - 1 {
-                    // Seguidos: comparten un extremo, y solo se tocan más si uno vuelve sobre el otro.
-                    let (u, v) = (Punto::new(a.q.x - a.p.x, a.q.y - a.p.y), Punto::new(b.q.x - b.p.x, b.q.y - b.p.y));
-                    if n > 2 && !(u.x * v.y == u.y * v.x && u.x * v.x + u.y * v.y < 0.0) {
-                        continue;
-                    }
-                    return 0;
-                }
-            }
-            if se_tocan(a, b) {
+            if a.x0 <= b.x1 && b.x0 <= a.x1 && chocan(&lados, &contornos, (a.ini, a.fin), (b.ini, b.fin), &mut pasos) {
                 return 0;
             }
         }
+    }
+    if contornos.len() == 1 {
+        return contornos[0].2 as i8;
     }
     // Sin contactos, las vueltas de los demás contornos son las mismas a lo largo de cada uno.
     let mut v = 0;
@@ -158,6 +230,36 @@ mod tests {
         let mut t = Trayecto::new();
         ps.iter().for_each(|p| t.poligono(p.iter().map(|&(x, y)| Punto::new(x, y))));
         vueltas_de(&t)
+    }
+
+    /// La definición, mirando todos los pares de lados.
+    fn a_lo_bruto(pts: &[Punto]) -> bool {
+        let n = pts.len();
+        let l: Vec<Lado> = (0..n).map(|i| Lado { p: pts[i], q: pts[(i + 1) % n], contorno: 0, k: i as u32 }).collect();
+        (0..n).all(|i| (i + 1..n).all(|j| j == i + 1 || (i == 0 && j == n - 1) || !se_tocan(&l[i], &l[j])))
+    }
+
+    #[test]
+    fn cadenas_como_todos_los_pares() {
+        // Flores con más o menos rizo: unas se cruzan consigo mismas y otras no.
+        let (mut si, mut no) = (0, 0);
+        for k in 0..400 {
+            let (n, rizo) = (30 + k % 170, (k % 29) as f64 * 0.09);
+            let pts: Vec<Punto> = (0..n)
+                .map(|i| {
+                    let t = i as f64 / n as f64 * std::f64::consts::TAU;
+                    let r = 50.0 + 20.0 * (5.0 * t).sin() + (k % 7) as f64 * (23.0 * t).cos();
+                    let a = t + rizo * (3.0 * t).cos();
+                    Punto::new(r * a.cos(), r * a.sin())
+                })
+                .collect();
+            let mut t = Trayecto::new();
+            t.poligono(pts.iter().copied());
+            let bruto = a_lo_bruto(&pts);
+            assert_eq!(vueltas_de(&t) != 0, bruto, "{k}");
+            if bruto { si += 1 } else { no += 1 }
+        }
+        assert!(si > 50 && no > 50, "{si} {no}");
     }
 
     #[test]
