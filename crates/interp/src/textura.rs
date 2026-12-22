@@ -1,5 +1,6 @@
 //! Rejillas de texeles que se pintan con cualquier matriz promediando el área de cada píxel.
 
+use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
 use raster::{Capa, Matriz, Pintor, Punto, Px, Reparto};
@@ -135,6 +136,21 @@ fn pesos(a: f64, b: f64, n: usize, sal: &mut Vec<(u32, f32)>) {
     }
 }
 
+/// Los `i` de `0..n` en los que `a + b·i` está entre 0 y `tope`, con un poco de margen para el redondeo.
+fn entre(a: f64, b: f64, tope: f64, n: usize) -> Range<usize> {
+    const MARGEN: f64 = 1e-3;
+    let (lo, hi) = (MARGEN - a, tope - MARGEN - a);
+    if lo > hi || !(a + b * n as f64).is_finite() {
+        return 0..0;
+    }
+    if b == 0.0 {
+        return if lo <= 0.0 && hi >= 0.0 { 0..n } else { 0..0 };
+    }
+    let (x, y) = if b > 0.0 { (lo / b, hi / b) } else { (hi / b, lo / b) };
+    let ini = x.ceil().clamp(0.0, n as f64) as usize;
+    ini..((y.floor() + 1.0).clamp(0.0, n as f64) as usize).max(ini)
+}
+
 impl Pintor for Colocada {
     fn fila(&self, x0: usize, y: usize, sal: &mut [Px]) {
         let m = &self.inv;
@@ -198,24 +214,50 @@ impl Colocada {
         let k = self.nivel_suave();
         let n = &self.t.niveles[k];
         let e = 1.0 / (1u64 << k) as f64;
-        let (w, h) = (n.ancho as f64 - 1.0, n.alto as f64 - 1.0);
         let p = m.aplicar(Punto::new(x0 as f64 + 0.5, y as f64 + 0.5));
         let (u0, v0) = (p.x * e - 0.5, p.y * e - 0.5);
         let (du, dv) = (m.a * e, m.b * e);
-        for (i, s) in sal.iter_mut().enumerate() {
+        // `q`: los cuatro texeles; `fu` y `fv`, lo que hay desde el primero.
+        let mezclar = |q: [Px; 4], fu: f32, fv: f32| {
+            suelto(
+                std::array::from_fn(|k| {
+                    let (x, y) = (q[0][k] + (q[1][k] - q[0][k]) * fu, q[2][k] + (q[3][k] - q[2][k]) * fu);
+                    x + (y - x) * fv
+                }),
+                1.0,
+            )
+        };
+        // Los que tienen los cuatro dentro, con un margen: ahí basta con ir sumando en coma fija.
+        let (w, h) = (n.ancho as f64 - 1.0, n.alto as f64 - 1.0);
+        let dentro = {
+            let (a, b) = (entre(u0, du, w, sal.len()), entre(v0, dv, h, sal.len()));
+            let ini = a.start.max(b.start);
+            ini..a.end.min(b.end).max(ini)
+        };
+        let borde = |i: usize| {
             let u = (u0 + du * i as f64).clamp(0.0, w);
             let v = (v0 + dv * i as f64).clamp(0.0, h);
             let (a, b) = (u as usize, v as usize);
-            let (fu, fv) = ((u - a as f64) as f32, (v - b as f64) as f32);
             let (c, d) = ((a + 1).min(n.ancho - 1), (b + 1).min(n.alto - 1));
+            let (fu, fv) = ((u - a as f64) as f32, (v - b as f64) as f32);
             let (b, d) = (b * n.ancho, d * n.ancho);
-            let q = [en(b + a), en(b + c), en(d + a), en(d + c)];
-            let r = std::array::from_fn(|k| {
-                let (x, y) = (q[0][k] + (q[1][k] - q[0][k]) * fu, q[2][k] + (q[3][k] - q[2][k]) * fu);
-                x + (y - x) * fv
-            });
-            *s = suelto(r, 1.0);
+            mezclar([en(b + a), en(b + c), en(d + a), en(d + c)], fu, fv)
+        };
+        let fijo = |v: f64| (v * (1u64 << 32) as f64) as i64;
+        let fraccion = |v: i64| (v as u32 >> 8) as i32 as f32 * (1.0 / (1 << 24) as f32);
+        let (iu, iv) = (fijo(du), fijo(dv));
+        let i = dentro.start as f64;
+        let (mut u, mut v) = (fijo(u0 + du * i), fijo(v0 + dv * i));
+        let (antes, resto) = sal.split_at_mut(dentro.start);
+        let (medio, fin) = resto.split_at_mut(dentro.len());
+        antes.iter_mut().enumerate().for_each(|(i, s)| *s = borde(i));
+        for s in medio {
+            let i = (v >> 32) as usize * n.ancho + (u >> 32) as usize;
+            let j = i + n.ancho;
+            *s = mezclar([en(i), en(i + 1), en(j), en(j + 1)], fraccion(u), fraccion(v));
+            (u, v) = (u + iu, v + iv);
         }
+        fin.iter_mut().enumerate().for_each(|(i, s)| *s = borde(dentro.end + i));
     }
 
     fn columnas(&self, x0: usize, n: usize) -> Columnas {

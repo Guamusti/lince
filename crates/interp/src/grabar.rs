@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use raster::{Capa, Geo, Indice, Lista, Op, Punto, Regla, Reparto, Talleres, Trayecto, pintar_en_bytes, pintar_listas};
+use raster::{Capa, Geo, Indice, Lista, Op, Punto, Px, Regla, Reparto, Talleres, Trayecto, pintar_en_bytes, pintar_en_factores, pintar_listas};
 use sintaxis::{Error, Resultado};
 
 /// Bytes de lista a partir de los que se pinta lo grabado.
@@ -104,6 +104,11 @@ impl Destino {
     /// Para la página entera, con los talleres de las anteriores.
     pub fn pagina(ancho: usize, alto: usize, talleres: Arc<Talleres>) -> Self {
         Self { libres: talleres.listas(), talleres, ..Self::new((0, 0, ancho, alto)) }
+    }
+
+    /// Para algo que se pinta aparte, con la memoria de trabajo de este.
+    pub fn otro(&self, marco: (usize, usize, usize, usize)) -> Self {
+        Self { talleres: self.talleres.clone(), ..Self::new(marco) }
     }
 
     /// Para un trozo de la página, que graba en `lista`.
@@ -270,6 +275,12 @@ impl Destino {
         self.cerrar();
         pintar_listas(&mut c, &self.previas, &self.talleres, reparto);
         Ok(c)
+    }
+
+    /// Termina y da lo que diga `valor` de cada píxel.
+    pub fn factores(mut self, reparto: Reparto, valor: impl Fn(&Px) -> f32 + Sync) -> Resultado<Vec<f32>> {
+        self.cerrar();
+        pintar_en_factores(self.capa, self.marco, &self.previas, &self.talleres, reparto, valor).ok_or_else(sin_memoria)
     }
 
     /// Termina y da la página en bytes sobre blanco: RGB (`N` = 3) o RGBA (`N` = 4). `sin_costuras`: que los

@@ -238,10 +238,11 @@ impl Continuo {
         if tabla.is_some() {
             sal.fill([0.0; 4]);
         }
-        // Solo se evalúan los píxeles que caen dentro.
-        let mut donde: Vec<u32> = Vec::with_capacity(total);
+        // Solo se evalúan los píxeles que caen dentro; con la tabla, casi ninguno.
+        let sitio = if tabla.is_some() { 0 } else { total };
+        let mut donde: Vec<u32> = Vec::with_capacity(sitio);
         let dos = matches!(self.s.clase, Clase::Funcion(..));
-        let mut ent = vec![Vec::with_capacity(total); if dos { 2 } else { 1 }];
+        let mut ent: Vec<Vec<f64>> = (0..if dos { 2 } else { 1 }).map(|_| Vec::with_capacity(sitio)).collect();
         let mut ts = vec![f64::NAN; if dos { 0 } else { ancho }];
         for fy in 0..alto {
             let y = (y0 + fy) as f64 + 0.5;

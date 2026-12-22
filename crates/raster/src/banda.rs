@@ -51,6 +51,8 @@ pub struct Taller {
     colores: Vec<Px>,
     /// Los píxeles de la banda, si no son de una capa.
     px: Vec<Px>,
+    /// Los de los grupos que ya se han compuesto.
+    sueltos: Vec<Vec<Px>>,
     /// No dibujar celdas anidadas: solo su color medio.
     solo_medias: bool,
 }
@@ -730,7 +732,8 @@ impl<'a> Banda<'a> {
         let (w, h, n) = (x1 - x0, y1 - y0, g.fino);
         let (fw, fh) = (w * n, h * n);
         let (ox, oy) = ((self.x0 + x0) * n, (self.y0 + y0) * n);
-        let mut px = vec![[0.0; 4]; fw * fh];
+        let mut px = t.suelto();
+        px.resize(fw * fh, [0.0; 4]);
         if let Some(c) = &g.capa {
             for y in 0..fh {
                 let cy = oy + y;
@@ -758,7 +761,8 @@ impl<'a> Banda<'a> {
             _ => Modo::Normal,
         };
         if !g.aislado && g.lista.funde {
-            let mut f: Vec<Px> = Vec::with_capacity(fw * fh);
+            let mut f = t.suelto();
+            f.reserve(fw * fh);
             for y in y0..y1 {
                 let i = y * self.ancho;
                 let uno = |x: usize| match &self.fondo {
@@ -783,6 +787,9 @@ impl<'a> Banda<'a> {
         }
         b.ejecutar(t, &g.lista, None, None);
         b.terminar(t);
+        if let Some(f) = b.fondo.take() {
+            t.soltar(f);
+        }
         reducir(&mut px, fw, n);
         for y in 0..h {
             let (e0, e1) = self.filas(y0 + y);
@@ -805,6 +812,7 @@ impl<'a> Banda<'a> {
                 componer(&mut self.px[i], [q[0] * k, q[1] * k, q[2] * k], q[3] * a, g.mezcla, self.fondo.as_ref().map(|f| f[i]));
             }
         }
+        t.soltar(px);
     }
 
     fn patron(&mut self, t: &mut Taller, lista: &Lista, p: &RellenoPatron, m: Option<&Matriz>) {
@@ -1472,7 +1480,22 @@ impl Talleres {
 impl Taller {
     /// Bytes que ocupa lo que más puede crecer.
     fn peso(&self) -> usize {
-        self.esc.peso() + self.corte.peso() + self.libres.peso() + (self.px.capacity() + self.colores.capacity()) * size_of::<Px>()
+        let px = self.px.capacity() + self.colores.capacity() + self.sueltos.iter().map(|v| v.capacity()).sum::<usize>();
+        self.esc.peso() + self.corte.peso() + self.libres.peso() + px * size_of::<Px>()
+    }
+
+    /// Píxeles para un grupo: ninguno, pero con la memoria de otro si la hay.
+    fn suelto(&mut self) -> Vec<Px> {
+        let mut v = self.sueltos.pop().unwrap_or_default();
+        v.clear();
+        v
+    }
+
+    fn soltar(&mut self, v: Vec<Px>) {
+        const TOPE: usize = 8;
+        if self.sueltos.len() < TOPE {
+            self.sueltos.push(v);
+        }
     }
 }
 
@@ -1813,6 +1836,53 @@ pub fn pintar_en_bytes<const N: usize>(
             };
             b.ejecutar_banda(t, listas, i, None);
             b.terminar_en::<N>(t, &mut sal);
+            t.px = px;
+        });
+    });
+    drop(trozos);
+    Some(sal)
+}
+
+/// Pinta las listas, encima de `capa` si ya hay algo, y da de cada píxel solo lo que diga `valor`: para las máscaras,
+/// que así no pasan por una capa entera. `None` si no hay memoria.
+pub fn pintar_en_factores(
+    capa: Option<Capa>,
+    (x0, y0, ancho, alto): (usize, usize, usize, usize),
+    listas: Listas,
+    talleres: &Talleres,
+    reparto: Reparto,
+    valor: impl Fn(&Px) -> f32 + Sync,
+) -> Option<Vec<f32>> {
+    let largo = ancho.checked_mul(alto)?;
+    Vec::<f32>::new().try_reserve_exact(largo).ok()?;
+    let mut sal = vec![0.0f32; largo];
+    if largo == 0 {
+        return Some(sal);
+    }
+    let trozos: Vec<Mutex<&mut [f32]>> = sal.chunks_mut(FILAS * ancho).map(Mutex::new).collect();
+    let dudas = Dudas::new(listas);
+    reparto(dudas.lotes + trozos.len(), &|i| {
+        let Some(i) = i.checked_sub(dudas.lotes) else { return dudas.mirar(i) };
+        let Ok(mut sal) = trozos[i].lock() else { return };
+        let hecho = capa.as_ref().map(|c| &c.px[i * FILAS * ancho..][..sal.len()]);
+        let pasar = |sal: &mut [f32], px: &[Px]| sal.iter_mut().zip(px).for_each(|(s, p)| *s = valor(p));
+        if listas.iter().all(|l| l.1.de(i).is_empty()) {
+            return match hecho {
+                Some(px) => pasar(&mut sal, px),
+                None => sal.fill(valor(&[0.0; 4])),
+            };
+        }
+        talleres.con(|t| {
+            let mut px = std::mem::take(&mut t.px);
+            px.clear();
+            match hecho {
+                Some(c) => px.extend_from_slice(c),
+                None => px.resize(sal.len(), [0.0; 4]),
+            }
+            let mut b = Banda::new(x0, y0 + i * FILAS, ancho, sal.len() / ancho, &mut px);
+            b.ejecutar_banda(t, listas, i, None);
+            b.terminar(t);
+            pasar(&mut sal, &px);
             t.px = px;
         });
     });

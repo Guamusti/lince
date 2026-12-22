@@ -16,7 +16,6 @@ use crate::contenido::{Guardados, Interprete};
 use crate::estado::Estado;
 use crate::grabar::Destino;
 use crate::imagen::{self, Eje, Imagen};
-use crate::repartir::por_trozos;
 use crate::sombreado::{Clase, Sombreado};
 use crate::textura::{Calada, Colocada, Texeles, Textura};
 
@@ -423,7 +422,8 @@ impl<'a> Interprete<'a> {
 
     /// Ejecuta algo grabando en otro destino y con otro estado, y devuelve el destino.
     fn aparte<R>(&mut self, marco: Marco, e: Estado, f: impl FnOnce(&mut Self) -> R) -> Resultado<(Destino, R)> {
-        let d = std::mem::replace(&mut self.destino, Destino::new(marco));
+        let otro = self.destino.otro(marco);
+        let d = std::mem::replace(&mut self.destino, otro);
         let e = std::mem::replace(&mut self.estado, e);
         let pila = std::mem::take(&mut self.pila);
         let grabado = std::mem::replace(&mut self.grabado, false);
@@ -780,8 +780,8 @@ impl<'a> Interprete<'a> {
         let repetida = s.clave.is_some_and(|r| self.activos.contains(&r));
         let mut e = Estado::new(s.ctm, caja_de(marco));
         e.alfa_relleno = 1.0;
-        let capa = if repetida || self.nivel >= TOPE_NIVEL {
-            Destino::new(marco)
+        let pintado = if repetida || self.nivel >= TOPE_NIVEL {
+            self.destino.otro(marco)
         } else {
             let f = &s.grupo;
             let ctm = s.ctm.tras(&matriz(self.doc, &f.dic));
@@ -796,16 +796,11 @@ impl<'a> Interprete<'a> {
             d
         };
         let chica = w * h < 1 << 14;
-        let capa: Capa = capa.capa_final(if chica { &uno_a_uno } else { self.reparto })?;
-        let fuera = if s.luminosidad { s.fondo } else { 0.0 };
-        let mut v = vec![0.0f32; capa.px.len()];
-        por_trozos(&mut v, 1 << 13, self.reparto, |k, v| {
-            let b = s.fondo_rgb;
-            for (v, p) in v.iter_mut().zip(&capa.px[k << 13..]) {
-                *v = if s.luminosidad { lum(std::array::from_fn(|k| p[k] + b[k] * (1.0 - p[3]))) } else { p[3] };
-            }
-        });
-        let mut fuera = fuera;
+        let (b, luz) = (s.fondo_rgb, s.luminosidad);
+        let mut v = pintado.factores(if chica { &uno_a_uno } else { self.reparto }, |p| {
+            if luz { lum(std::array::from_fn(|k| p[k] + b[k] * (1.0 - p[3]))) } else { p[3] }
+        })?;
+        let mut fuera = if luz { s.fondo } else { 0.0 };
         if let Some(f) = &s.tr {
             let mut sal = Vec::new();
             f.evaluar(v.len(), &[v.iter().map(|&v| v as f64).collect()], &mut sal);
