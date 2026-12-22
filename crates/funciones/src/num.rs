@@ -109,7 +109,7 @@ pub fn escalar(op: Op, a: f64, b: f64) -> f64 {
         Op::Distinto => bit(a != b),
         Op::Menor => bit(a < b),
         // No menor al revés: así `ge` y `lt not` son lo mismo también con un NaN, que en PostScript no existe.
-        Op::MenorIgual => bit(!(b < a)),
+        Op::MenorIgual => 1.0 - bit(b < a),
         Op::Y => bit(a != 0.0 && b != 0.0),
         Op::O => bit(a != 0.0 || b != 0.0),
         Op::Xor => bit((a != 0.0) != (b != 0.0)),

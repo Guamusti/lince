@@ -357,7 +357,7 @@ impl Codigo {
                         Op::Igual => op!(|a: T, b: T| bit(a == b)),
                         Op::Distinto => op!(|a: T, b: T| bit(a != b)),
                         Op::Menor => op!(|a: T, b: T| bit(a < b)),
-                        Op::MenorIgual => op!(|a: T, b: T| bit(!(b < a))),
+                        Op::MenorIgual => op!(|a: T, b: T| T::UNO - bit(b < a)),
                         Op::Elegir => {}
                     }
                 };
@@ -639,7 +639,7 @@ impl Codigo32 {
                                             Op::Igual => op!(|a: f32, b: f32| bit(a == b)),
                                             Op::Distinto => op!(|a: f32, b: f32| bit(a != b)),
                                             Op::Menor => op!(|a: f32, b: f32| bit(a < b)),
-                                            Op::MenorIgual => op!(|a: f32, b: f32| bit(!(b < a))),
+                                            Op::MenorIgual => op!(|a: f32, b: f32| 1.0 - bit(b < a)),
                                             _ => op!(|a: f32, b: f32| escalar(o, a as f64, b as f64) as f32),
                                         }
                                     }
