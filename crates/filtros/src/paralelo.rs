@@ -23,6 +23,8 @@ const TROZO: usize = 1 << 19;
 const TROZO_MINIMO: usize = 1 << 17;
 /// Lo que se lee de más de cada vez para acabar el último bloque.
 const EXTRA: usize = 1 << 17;
+/// Sitio para la salida de un trozo con el que se empieza.
+const SALIDA: usize = 4 << 20;
 /// Salida de un trozo a partir de la que no compensa.
 const TOPE_SALIDA: usize = 24 << 20;
 /// Desde qué tamaño comprimido merece la pena.
@@ -108,13 +110,13 @@ impl Trozo {
                 self.inf.empezar(&self.e, bit, &mut pos);
                 self.v8 = v.len();
                 self.n8 = v.len();
-                self.bytes.resize(self.bytes.len().max(VENTANA + 4 * TROZO_MINIMO), 0);
+                ampliar(&mut self.bytes, 0, SALIDA);
                 self.bytes[..v.len()].copy_from_slice(v);
             } else {
                 let Some(b) = buscar(&self.e, bit, tope_busca) else { return };
                 bit = b;
                 self.inf.empezar(&self.e, bit, &mut pos);
-                self.marcas.resize(self.marcas.len().max(VENTANA + 4 * TROZO_MINIMO), 0);
+                ampliar(&mut self.marcas, 0, SALIDA);
                 self.marcas[..VENTANA].iter_mut().zip(256..).for_each(|(m, v)| *m = v);
                 self.nm = VENTANA;
                 (self.n8, self.v8) = (0, 0);
@@ -137,9 +139,11 @@ impl Trozo {
                             break Como::Desmesurado;
                         }
                         if con_marcas(self) {
-                            self.marcas.resize(self.marcas.len() * 2, 0);
+                            let n = self.marcas.len() * 2;
+                            ampliar(&mut self.marcas, self.nm, n);
                         } else {
-                            self.bytes.resize(self.bytes.len() * 2, 0);
+                            let n = self.bytes.len() * 2;
+                            ampliar(&mut self.bytes, self.n8, n);
                         }
                     }
                     Ok(Paso::Bloque) => {
@@ -150,7 +154,7 @@ impl Trozo {
                         }
                         if con_marcas(self) && self.marcas[self.nm - VENTANA..self.nm].iter().all(|&m| m < 256) {
                             // Ya no se puede copiar nada desconocido.
-                            self.bytes.resize(self.bytes.len().max(VENTANA + 4 * TROZO_MINIMO), 0);
+                            ampliar(&mut self.bytes, 0, SALIDA);
                             self.bytes.iter_mut().zip(&self.marcas[self.nm - VENTANA..self.nm]).for_each(|(b, &m)| *b = m as u8);
                             (self.v8, self.n8) = (VENTANA, VENTANA);
                         }
@@ -193,6 +197,16 @@ impl Trozo {
         } else {
             *v = self.marcas[self.nm - VENTANA..self.nm].iter().map(|&m| tabla[m as usize]).collect();
         }
+    }
+}
+
+/// Alarga un búfer hasta `largo`. Solo conserva los `n` primeros: lo demás queda a cero sin tocarlo, y así no
+/// ocupa memoria hasta que se escribe.
+fn ampliar<T: Copy + Default>(v: &mut Vec<T>, n: usize, largo: usize) {
+    if v.len() < largo {
+        let mut nuevo = vec![T::default(); largo];
+        nuevo[..n].copy_from_slice(&v[..n]);
+        *v = nuevo;
     }
 }
 
@@ -380,6 +394,10 @@ impl Origen for FlateParalelo {
         buf[..n].copy_from_slice(&r[..n]);
         self.pos += n;
         Ok(n)
+    }
+
+    fn reparte(&self) -> bool {
+        self.serie.is_none() && !self.acabado
     }
 
     /// Una tanda entera, directamente en `buf`.

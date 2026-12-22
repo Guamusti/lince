@@ -12,9 +12,44 @@ pub const RESGUARDO: usize = 8;
 /// Bytes con los que cabe seguro la cabecera de un bloque.
 const CABECERA: usize = 400;
 
-pub trait Celda: Copy + Default + From<u8> {}
-impl Celda for u8 {}
-impl Celda for u16 {}
+pub trait Celda: Copy + Default + From<u8> {
+    /// Ocho celdas con las `d` primeras de `v` repetidas; `d` va de 1 a 7.
+    fn repetir(v: [Self; 8], d: usize) -> [Self; 8];
+}
+
+/// Para `d` celdas de `bits` bits: un uno al principio de cada repetición. Multiplicar por esto las repite.
+const fn repeticiones(bits: usize, tope: usize) -> [u128; 8] {
+    let mut t = [1; 8];
+    let mut d = 1;
+    while d < 8 {
+        let mut i = d * bits;
+        while i < tope {
+            t[d] |= 1 << i;
+            i += d * bits;
+        }
+        d += 1;
+    }
+    t
+}
+
+impl Celda for u8 {
+    #[inline(always)]
+    fn repetir(v: [u8; 8], d: usize) -> [u8; 8] {
+        const POR: [u128; 8] = repeticiones(8, 64);
+        let v = u64::from_le_bytes(v) & ((1 << (8 * (d & 7))) - 1);
+        v.wrapping_mul(POR[d & 7] as u64).to_le_bytes()
+    }
+}
+
+impl Celda for u16 {
+    #[inline(always)]
+    fn repetir(v: [u16; 8], d: usize) -> [u16; 8] {
+        const POR: [u128; 8] = repeticiones(16, 128);
+        let v = v.iter().rev().fold(0u128, |a, &c| a << 16 | c as u128) & ((1 << (16 * (d & 7))) - 1);
+        let v = v.wrapping_mul(POR[d & 7]);
+        std::array::from_fn(|i| (v >> (16 * i)) as u16)
+    }
+}
 
 /// Por qué se ha parado.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,7 +73,8 @@ const BITS_LIT: u32 = 12;
 const BITS_DIST: u32 = 9;
 
 // Entradas de las tablas: bits del código en 0..5; tipo en 5..7. Un literal lleva en 16.. sus bytes, en el 7
-// si son dos y en 8.. los bits del primero solo; una base, sus bits extra en 8.. y el valor en 16..
+// si son dos y en 8.. los bits del primero solo. Una base lleva en 0..5 los bits del código y los extra juntos, en
+// 8.. los del código solo y en 16.. el valor (en `LARGOS` y `DISTANCIAS`, en 8.. los extra).
 const TIPO: u32 = 3 << 5;
 const BASE: u32 = 1 << 5;
 const OTRA: u32 = 2 << 5;
@@ -100,7 +136,10 @@ fn tabla(largos: &[u8], bits: u32, t: &mut [u32], otras: &mut Vec<u32>, que: imp
         let c = codigo[l as usize];
         codigo[l as usize] += 1;
         let c = c.reverse_bits() >> (32 - l);
-        let e = que(s) | l;
+        let e = match que(s) {
+            e if e & TIPO == BASE => e & !(31 << 8) | l << 8 | (l + (e >> 8 & 31)),
+            e => e | l,
+        };
         if l <= bits {
             for i in (c as usize..t.len()).step_by(1 << l) {
                 t[i] = e;
@@ -130,6 +169,12 @@ pub struct Inflador {
     lit2: Vec<u32>,
     dist: Box<[u32; 1 << BITS_DIST]>,
     dist2: Vec<u32>,
+}
+
+/// El valor de una base con sus bits extra, que están en `buf` detrás del código.
+#[inline(always)]
+fn valor(x: u32, buf: u64) -> usize {
+    (x >> 16) as usize + ((buf & ((1 << (x & 31)) - 1)) >> (x >> 8 & 31)) as usize
 }
 
 #[inline(always)]
@@ -419,11 +464,9 @@ impl Inflador {
                 n -= x & 31;
                 break Ok(true);
             }
+            let largo = valor(x, buf);
             buf >>= x & 31;
-            let k = x >> 8 & 31;
-            let largo = (x >> 16) as usize + (buf & ((1 << k) - 1)) as usize;
-            buf >>= k;
-            n -= (x & 31) + k;
+            n -= x & 31;
             let mut y = dist[(buf & MD) as usize];
             if y & TIPO == OTRA {
                 y = self.dist2[(y >> 16) as usize + (buf >> BITS_DIST) as usize % (1 << (15 - BITS_DIST))];
@@ -431,11 +474,9 @@ impl Inflador {
             if y & TIPO != BASE {
                 break Err(Corrupto);
             }
+            let d = valor(y, buf);
             buf >>= y & 31;
-            let k = y >> 8 & 31;
-            let d = (y >> 16) as usize + (buf & ((1 << k) - 1)) as usize;
-            buf >>= k;
-            n -= (y & 31) + k;
+            n -= y & 31;
             if d > w {
                 break Err(Corrupto);
             }
@@ -469,20 +510,18 @@ impl Inflador {
                     self.quitar(x & 31);
                 }
                 BASE => {
-                    let (b, k) = (x & 31, x >> 8 & 31);
-                    let largo = (x >> 16) as usize + (self.buf >> b & ((1 << k) - 1)) as usize;
-                    let usados = b + k;
+                    let largo = valor(x, self.buf);
+                    let usados = x & 31;
                     let r = self.buf >> usados;
                     let mut y = self.dist[r as usize % (1 << BITS_DIST)];
                     if y & TIPO == OTRA {
                         y = self.dist2[(y >> 16) as usize + (r >> BITS_DIST) as usize % (1 << (15 - BITS_DIST))];
                     }
-                    let (b, k) = (y & 31, y >> 8 & 31);
-                    let usados = usados + b + if y & TIPO == BASE { k } else { 0 };
+                    let usados = usados + (y & 31);
                     if usados > self.n || y & TIPO != BASE && self.n < 48 {
                         return Ok(false);
                     }
-                    let d = (y >> 16) as usize + (r >> b & ((1 << k) - 1)) as usize;
+                    let d = valor(y, r);
                     if y & TIPO != BASE || d > *q {
                         return Err(Corrupto);
                     }
@@ -505,26 +544,33 @@ impl Inflador {
 /// Copia `largo` celdas de `d` más atrás; puede escribir algo de más dentro del margen.
 #[inline(always)]
 fn copiar<T: Celda>(s: &mut [T], q: usize, d: usize, largo: usize) {
-    const K: usize = 16;
+    const K: usize = 8;
+    let ocho = |s: &[T], i: usize| -> [T; K] {
+        let mut t = [T::default(); K];
+        t.copy_from_slice(&s[i..][..K]);
+        t
+    };
     if d >= K {
-        let mut i = 0;
+        // Casi todas las copias son cortas: las dos primeras se hacen sin mirar.
+        let t = ocho(s, q - d);
+        s[q..][..K].copy_from_slice(&t);
+        let t = ocho(s, q - d + K);
+        s[q + K..][..K].copy_from_slice(&t);
+        let mut i = 2 * K;
         while i < largo {
-            let mut t = [T::default(); K];
-            t.copy_from_slice(&s[q - d + i..][..K]);
+            let t = ocho(s, q - d + i);
             s[q + i..][..K].copy_from_slice(&t);
             i += K;
         }
-    } else if d == 1 {
-        let v = s[q - 1];
-        s[q..q + largo].fill(v);
     } else {
-        let (a, b) = s.split_at_mut(q);
-        let a = &a[q - d..];
-        for (i, b) in b[..largo.min(d)].iter_mut().enumerate() {
-            *b = a[i];
-        }
-        for i in q + d..q + largo {
-            s[i] = s[i - d];
+        // Las `d` celdas, repetidas hasta llenar ocho, se escriben cada tantas como repeticiones enteras caben.
+        // Aquí `d` va de 1 a 7: lo de más atrás de la salida ya se ha descartado.
+        let t = T::repetir(ocho(s, (q - d).min(s.len() - K)), d);
+        let paso = K - K % d;
+        let mut i = 0;
+        while i < largo {
+            s[q + i..][..K].copy_from_slice(&t);
+            i += paso;
         }
     }
 }

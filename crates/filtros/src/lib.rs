@@ -74,9 +74,17 @@ pub trait Origen {
         }
         Ok(k)
     }
+
+    /// Si se reparte entre los hilos la siguiente lectura: entonces no compensa hacer otra cosa a la vez.
+    fn reparte(&self) -> bool {
+        false
+    }
 }
 
 impl<O: Origen + ?Sized> Origen for Box<O> {
+    fn reparte(&self) -> bool {
+        (**self).reparte()
+    }
     fn leer(&mut self, buf: &mut [u8]) -> Result<usize, ErrorFiltro> {
         (**self).leer(buf)
     }
@@ -86,6 +94,9 @@ impl<O: Origen + ?Sized> Origen for Box<O> {
 }
 
 impl<O: Origen + ?Sized> Origen for &mut O {
+    fn reparte(&self) -> bool {
+        (**self).reparte()
+    }
     fn leer(&mut self, buf: &mut [u8]) -> Result<usize, ErrorFiltro> {
         (**self).leer(buf)
     }
