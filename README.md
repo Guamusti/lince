@@ -1,8 +1,7 @@
 # Lince
 
-Motor de PDF propio en Rust. Primero para competir en [pdf-arena](https://pdf-arena.com) y,
-después, para sustituir a pdf.js en Paper Reader compilado a WebAssembly. El contexto completo
-está en [`AGENTS.md`](AGENTS.md).
+Motor de PDF propio en Rust, sin dependencias. Compite en [pdf-arena](https://pdf-arena.com) y, compilado a
+WebAssembly, dibuja las páginas en Paper Reader. El contexto completo está en [`AGENTS.md`](AGENTS.md).
 
 Licencia MIT.
 
@@ -10,19 +9,21 @@ Licencia MIT.
 
 ```
 crates/
-  sintaxis/   lexer, objetos, parser, xref clásica, streams y árbol de páginas
-  filtros/    filtros de stream en streaming (FlateDecode)
-  funciones/  (fase 4) funciones tipo 0/2/3/4
-  raster/     geometría f64 y rasterizador de cobertura por área
-  interp/     intérprete de content streams
-  fuentes/    (fase 7) fuentes
-  lince/      API pública: Documento::abrir(fuente) → paginas(), dibujar(n, lado)
+  sintaxis/   lexer, objetos, parser, xref clásica y streams, object streams, árbol de páginas, cifrado, reparación
+  filtros/    Flate, LZW, ASCII85, ASCIIHex, RunLength, CCITT, DCT, JBIG2 y JPEG 2000, en streaming
+  funciones/  funciones tipo 0/2/3/4; el tipo 4 se compila a registros y se evalúa por lotes
+  raster/     geometría f64, cobertura exacta, trazos, recortes, mosaicos, mezcla y composición
+  fuentes/    TrueType, CFF, Type 1, CMaps, codificaciones y sustitutas de las 14 estándar
+  interp/     intérprete: estado, color, sombreados, imágenes, grupos, máscaras, patrones, texto, capas, anotaciones
+  lince/      API pública: Documento::abrir(fuente) → paginas(), dibujar(n, lado), dibujar_ventana(…)
 arena/        binario lince-arena para pdf-arena (protocolo de medir/adaptadores/comun.h)
+wasm/         el motor para el navegador, con una interfaz C mínima
+bench/        medidas por iteración frente a pdf.js y contraste con otros motores
 pruebas/      PDFs mínimos propios y contraejemplos
 ```
 
-El núcleo no toca el sistema de ficheros: lee mediante el trait `Fuente` (lecturas
-posicionales). Solo `arena/` abre ficheros.
+El núcleo no toca el sistema de ficheros ni crea hilos: lee mediante el trait `Fuente` y reparte el trabajo
+mediante el trait `Ejecutor`. Solo `arena/` abre ficheros.
 
 ## Compilar y probar
 
@@ -31,68 +32,45 @@ cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 RUSTFLAGS="-C target-cpu=native" cargo build --release -p lince-arena   # solo para medir
 target/release/lince-arena FICHERO.pdf 1000 /tmp/salida 1
+
+rustup target add wasm32-unknown-unknown
+RUSTFLAGS="-C target-feature=+simd128" cargo build --profile web -p lince-wasm --target wasm32-unknown-unknown
 ```
 
-El perfil `release` ya lleva `lto = "fat"` y `codegen-units = 1`. `target-cpu=native` va
-por `RUSTFLAGS` porque Cargo no lo admite por binario.
+`LINCE_HILOS=n` fija los hilos del adaptador.
 
-## Estado
+## Cómo dibuja
 
-### Fase 1 (hecha): esqueleto
+- La página se traduce a una lista de dibujo y se pinta por bandas de filas, en paralelo. Si la lista pesa
+  demasiado, se pinta lo que hay y se sigue.
+- **Cobertura exacta** por píxel con cualquier regla de relleno y cualquier solape: cada fila se parte en
+  franjas entre vértices y cruces. Las filas con muchísimas aristas (como las del ovillo) van por muestras,
+  128 × 8 por píxel, con el número de vueltas exacto en cada una.
+- **Rutas rápidas**: todas comprueban sus condiciones y, si no se cumplen, siguen por el camino normal.
+  - Flate en paralelo: si no se reconocen los límites de bloque, sigue en secuencia.
+  - Texto diminuto: un glifo que cabe en un píxel se pinta por su área, si nada lo recorta y no se monta con
+    otro.
+  - Mosaicos: con muchas celdas pequeñas, cada píxel sale de una tabla con la celda promediada en la huella
+    del píxel. Las celdas de menos de un cuarto de píxel se sustituyen por su color medio.
+  - Guiones de menos de 0,05 píxeles: se integran como la fracción pintada del trazo.
+- Lo que la página usa y no se puede dibujar sale como aviso.
 
-- Lexer en streaming (los tokens pueden partirse entre trozos de búfer) con ruta rápida sobre la
-  ventana del búfer, y parser iterativo con tope de anidamiento.
-- FlateDecode en streaming. Varios content streams por página, unidos.
-- Intérprete: `q Q cm`, `m l c v y h re`, `f F f* B B* b b*` (la parte de relleno),
-  `g G rg RG k K cs CS sc scn SC SCN` en gris, RGB y CMYK de dispositivo.
-- Rasterizador de área exacta por celda para segmentos rectos, no nulo y par-impar.
-- Adaptador `lince-arena` con el protocolo exacto.
+## Lo que falta
 
-### Fase 2 (hecha): sintaxis completa
+Grupos *knockout*, funciones de transferencia (`/TR`), CMaps predefinidos de chino, japonés y coreano y letras
+de esos idiomas sin fuente incrustada, campos de formulario con valor pero sin apariencia, y BrotliDecode.
 
-- Xref clásica, xref streams (con predictores PNG/TIFF) y ficheros híbridos (`/XRefStm`), con
-  cadena `/Prev` y topes frente a `/Index` que desborda.
-- Object streams, decodificados una vez y cacheados.
-- Árbol de páginas sin recursión, con herencia de `MediaBox`, `CropBox`, `Rotate` y `Resources`:
-  - Página cercana: se baja por `/Count` (hasta 32 niveles) comprobando en cada nodo que las
-    cuentas de los hijos suman la del padre y que no hay ciclos.
-  - Página lejana en un documento grande: se sacan en paralelo las fichas de los objetos que
-    parecen nodos y se baja con ellas, con las mismas comprobaciones.
-  - Si algo no cuadra: el camino normal, que indexa el árbol entero.
-- Trait `Ejecutor` para paralelizar sin depender de hilos del SO (`Hilos` en nativo).
+## Medidas
 
-Pendiente (se lee bien, se salta y sale como aviso en stderr): trazos y guiones, recortes
-(fase 3), sombreados (4), imágenes, ExtGState y transparencia (5), patrones (6), texto y
-espacios de color con nombre (7), reconstrucción de xref rota (8).
-
-Limitación conocida del rasterizador: con subpaths que se solapan dentro de un mismo píxel la
-cobertura es aproximada (suma de áreas con signo). La fase 3 lo sustituye por winding exacto.
-
-### Medidas (21-12-2026, semilla 255551909, Windows x86-64, 20 hilos)
-
-| PDF | abrir | página | dibujo |
-|---|---|---|---|
-| infinito, pág. 1 | 0,13 s | 0,006 s | en blanco: Form XObject y texto (fases 5 y 7) |
-| infinito, pág. 517 283 | 0,13 s | 0,49 s | ídem |
-| infinito, pág. 999 999 | 0,13 s | 0,56 s | ídem |
-| guiones | 0,0003 s | 0,007 s | en blanco: todo son trazos (fase 3) |
-| helipuerto | 0,0003 s | 3,5 s | en blanco: todo son trazos (fase 3) |
-
-Los tamaños de 27 páginas de infinito (con herencia lejana, giros y `/UserUnit 75000`)
-coinciden con los que calcula `generar.py`. Corpus hostil (26 casos más 150 de fuzzing): ningún
-cuelgue ni señal; 105 de los de fuzzing dan error al abrir porque su xref está rota (fase 8).
-
-`LINCE_HILOS=n` fija los hilos del adaptador, para medir.
+`bench/evolucion.html` guarda la historia entera, con las 16 sesiones de la arena. En el corpus de la arena:
+conformidad 33/33, hostiles 26/26 y fuzzing 150/150.
 
 ## Dependencias
 
-| Crate | Dónde | Por qué |
-|---|---|---|
-| `miniz_oxide` | `filtros` | Inflate de FlateDecode en streaming, en Rust puro y sin `unsafe` en nuestra parte. Sustituible por un inflate propio más adelante. |
-
-Prohibidas: hayro, pdf-rs, lopdf, tiny-skia, vello y pdfium-render.
+Ninguna. `miniz_oxide` se usa solo en los tests, para fabricar PDFs comprimidos. Prohibidas: hayro, pdf-rs,
+lopdf, tiny-skia, vello y pdfium-render.
 
 ## Nombre
 
-Crate `lince`, binario `lince-arena`. `lince` y `lynx` ya están ocupados en crates.io; no hace
-falta publicarlo ahí, porque la arena instala con `cargo install --git`.
+Crate `lince`, binario `lince-arena`. `lince` y `lynx` ya están ocupados en crates.io; no hace falta publicarlo
+ahí, porque la arena instala con `cargo install --git`.

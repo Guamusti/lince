@@ -26,6 +26,17 @@ SESIONES = [
     ("infinito p1", "singularidad_infinito.pdf", 1),
     ("infinito p517283", "singularidad_infinito.pdf", 517283),
     ("infinito p999999", "singularidad_infinito.pdf", 999999),
+    ("fractal", "singularidad_fractal.pdf", 1),
+    ("gigapixel", "singularidad_gigapixel.pdf", 1),
+    ("abismo", "singularidad_abismo.pdf", 1),
+    ("malla", "singularidad_malla.pdf", 1),
+    ("babel p1", "singularidad_babel.pdf", 1),
+    ("babel p2", "singularidad_babel.pdf", 2),
+    ("oraculo", "singularidad_oraculo.pdf", 1),
+    ("firmamento", "singularidad_firmamento.pdf", 1),
+    ("enigma", "singularidad_enigma.pdf", 1),
+    ("ovillo", "singularidad_ovillo.pdf", 1),
+    ("cebolla", "singularidad_cebolla.pdf", 1),
 ]
 LADO = 1000
 

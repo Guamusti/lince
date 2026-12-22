@@ -272,5 +272,309 @@
   },
   "version": "0.1.0",
   "tope": 120
+ },
+ {
+  "iteracion": "F7 · todo el dibujo, Flate y mosaicos propios",
+  "motor": "Lince",
+  "commit": "6f7ca77",
+  "fecha": "2026-12-22T01:33",
+  "maquina": "Windows AMD64, 20 hilos",
+  "lado": 1000,
+  "tope": 120,
+  "sesiones": {
+   "guiones": {
+    "estado": "ok",
+    "abrir": 0.000172,
+    "pagina": 0.011244,
+    "total": 0.011409,
+    "pico_mb": 3,
+    "tinta": 100.0,
+    "n": 3,
+    "semilla": null
+   },
+   "helipuerto": {
+    "estado": "ok",
+    "abrir": 0.000161,
+    "pagina": 1.460085,
+    "total": 1.460246,
+    "pico_mb": 891,
+    "tinta": 10.513,
+    "n": 3,
+    "semilla": null
+   },
+   "infinito p1": {
+    "estado": "ok",
+    "abrir": 0.110832,
+    "pagina": 2.067001,
+    "total": 2.177833,
+    "pico_mb": 649,
+    "tinta": 31.486,
+    "n": 3,
+    "semilla": null
+   },
+   "infinito p517283": {
+    "estado": "ok",
+    "abrir": 0.10876,
+    "pagina": 2.444959,
+    "total": 2.554307,
+    "pico_mb": 1201,
+    "tinta": 27.429,
+    "n": 3,
+    "semilla": null
+   },
+   "infinito p999999": {
+    "estado": "ok",
+    "abrir": 0.108574,
+    "pagina": 2.385305,
+    "total": 2.493879,
+    "pico_mb": 1192,
+    "tinta": 25.327,
+    "n": 3,
+    "semilla": null
+   },
+   "fractal": {
+    "estado": "ok",
+    "abrir": 0.000167,
+    "pagina": 1.185721,
+    "total": 1.185888,
+    "pico_mb": 124,
+    "tinta": 97.545,
+    "n": 3,
+    "semilla": null
+   },
+   "gigapixel": {
+    "estado": "ok",
+    "abrir": 0.000163,
+    "pagina": 2.201732,
+    "total": 2.201888,
+    "pico_mb": 623,
+    "tinta": 100.0,
+    "n": 3,
+    "semilla": null
+   },
+   "abismo": {
+    "estado": "ok",
+    "abrir": 0.000167,
+    "pagina": 3.320904,
+    "total": 3.321071,
+    "pico_mb": 1100,
+    "tinta": 100.0,
+    "n": 3,
+    "semilla": null
+   },
+   "malla": {
+    "estado": "ok",
+    "abrir": 0.000184,
+    "pagina": 0.779451,
+    "total": 0.77961,
+    "pico_mb": 466,
+    "tinta": 99.968,
+    "n": 3,
+    "semilla": null
+   },
+   "babel p1": {
+    "estado": "ok",
+    "abrir": 0.000162,
+    "pagina": 0.037955,
+    "total": 0.038117,
+    "pico_mb": 33,
+    "tinta": 85.16,
+    "n": 3,
+    "semilla": null
+   },
+   "babel p2": {
+    "estado": "ok",
+    "abrir": 0.000165,
+    "pagina": 0.07643,
+    "total": 0.076588,
+    "pico_mb": 141,
+    "tinta": 85.16,
+    "n": 3,
+    "semilla": null
+   },
+   "oraculo": {
+    "estado": "ok",
+    "abrir": 0.000159,
+    "pagina": 0.099886,
+    "total": 0.10004,
+    "pico_mb": 27,
+    "tinta": 100.0,
+    "n": 3,
+    "semilla": null
+   },
+   "firmamento": {
+    "estado": "ok",
+    "abrir": 0.000168,
+    "pagina": 0.244818,
+    "total": 0.244982,
+    "pico_mb": 32,
+    "tinta": 100.0,
+    "n": 3,
+    "semilla": null
+   },
+   "enigma": {
+    "estado": "ok",
+    "abrir": 0.000158,
+    "pagina": 1.390127,
+    "total": 1.390292,
+    "pico_mb": 57,
+    "tinta": 100.0,
+    "n": 3,
+    "semilla": null
+   },
+   "ovillo": {
+    "estado": "ok",
+    "abrir": 0.000164,
+    "pagina": 0.621968,
+    "total": 0.622125,
+    "pico_mb": 714,
+    "tinta": 72.539,
+    "n": 3,
+    "semilla": null
+   },
+   "cebolla": {
+    "estado": "ok",
+    "abrir": 0.000162,
+    "pagina": 0.982585,
+    "total": 0.982747,
+    "pico_mb": 780,
+    "tinta": 69.566,
+    "n": 3,
+    "semilla": null
+   }
+  },
+  "version": "0.1.0"
+ },
+ {
+  "iteracion": "pdf.js 4.10.38 (Paper Reader), 16 sesiones",
+  "motor": "pdf.js",
+  "commit": null,
+  "fecha": "2026-12-22T11:01",
+  "maquina": "Windows AMD64, 20 hilos",
+  "lado": 1000,
+  "tope": 120,
+  "sesiones": {
+   "guiones": {
+    "estado": "ok",
+    "abrir": 0.043306,
+    "pagina": 0.067358,
+    "total": 0.110664,
+    "pico_mb": 81,
+    "tinta": 0.0,
+    "n": 1,
+    "semilla": null
+   },
+   "helipuerto": {
+    "estado": "tope",
+    "error": null,
+    "pico_mb": 19627,
+    "semilla": null
+   },
+   "infinito p1": {
+    "estado": "tope",
+    "error": null,
+    "pico_mb": 3208,
+    "semilla": null
+   },
+   "infinito p517283": {
+    "estado": "tope",
+    "error": null,
+    "pico_mb": 3283,
+    "semilla": null
+   },
+   "infinito p999999": {
+    "estado": "tope",
+    "error": null,
+    "pico_mb": 3442,
+    "semilla": null
+   },
+   "fractal": {
+    "estado": "tope",
+    "error": null,
+    "pico_mb": 111,
+    "semilla": null
+   },
+   "gigapixel": {
+    "estado": "error",
+    "error": "Create skia surface failed",
+    "pico_mb": 15185,
+    "semilla": null
+   },
+   "abismo": {
+    "estado": "ok",
+    "abrir": 0.044591,
+    "pagina": 90.980671,
+    "total": 91.025262,
+    "pico_mb": 24328,
+    "tinta": 100.0,
+    "n": 1,
+    "semilla": null
+   },
+   "malla": {
+    "estado": "ok",
+    "abrir": 0.046191,
+    "pagina": 30.16408,
+    "total": 30.210271,
+    "pico_mb": 3663,
+    "tinta": 99.975,
+    "n": 1,
+    "semilla": null
+   },
+   "babel p1": {
+    "estado": "tope",
+    "error": null,
+    "pico_mb": 9578,
+    "semilla": null
+   },
+   "babel p2": {
+    "estado": "tope",
+    "error": null,
+    "pico_mb": 9586,
+    "semilla": null
+   },
+   "oraculo": {
+    "estado": "ok",
+    "abrir": 0.051284,
+    "pagina": 0.008904,
+    "total": 0.060188,
+    "pico_mb": 77,
+    "tinta": 100.0,
+    "n": 1,
+    "semilla": null
+   },
+   "firmamento": {
+    "estado": "ok",
+    "abrir": 0.050172,
+    "pagina": 0.007503,
+    "total": 0.057676,
+    "pico_mb": 76,
+    "tinta": 100.0,
+    "n": 1,
+    "semilla": null
+   },
+   "enigma": {
+    "estado": "ok",
+    "abrir": 0.043819,
+    "pagina": 0.008707,
+    "total": 0.052526,
+    "pico_mb": 68,
+    "tinta": 100.0,
+    "n": 1,
+    "semilla": null
+   },
+   "ovillo": {
+    "estado": "tope",
+    "error": null,
+    "pico_mb": 395,
+    "semilla": null
+   },
+   "cebolla": {
+    "estado": "tope",
+    "error": null,
+    "pico_mb": 490,
+    "semilla": null
+   }
+  },
+  "version": "4.10.38"
  }
 ]
