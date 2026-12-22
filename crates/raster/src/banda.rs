@@ -40,6 +40,8 @@ pub struct Taller {
     corte: Corte,
     tmp: Tmp,
     colores: Vec<Px>,
+    /// Los píxeles de la banda, si no son de una capa.
+    px: Vec<Px>,
     /// No dibujar celdas anidadas: solo su color medio.
     solo_medias: bool,
 }
@@ -187,12 +189,24 @@ impl<'a> Banda<'a> {
         Some(Caja::new(c.x0 - self.x0 as f64, c.y0 - self.y0 as f64, c.x1 - self.x0 as f64, c.y1 - self.y0 as f64))
     }
 
-    /// Carga en el escáner las aristas de un path, relativas a la ventana `v`.
-    fn cargar(&self, esc: &mut Escaner, lista: &Lista, g: &Geo, m: Option<&Matriz>, v: (usize, usize, usize, usize)) {
+    /// Carga en el escáner las aristas de un path, relativas a la ventana `v`. `marcas`: si los subpaths
+    /// marcados como simples van aparte.
+    fn cargar(
+        &self,
+        esc: &mut Escaner,
+        lista: &Lista,
+        g: &Geo,
+        m: Option<&Matriz>,
+        v: (usize, usize, usize, usize),
+        marcas: bool,
+    ) {
         esc.limpiar();
         let (ox, oy) = ((self.x0 + v.0) as f64, (self.y0 + v.1) as f64);
         let alto = (v.3 - v.1) as f64;
-        for s in lista.subs(g) {
+        let espejo = m.is_some_and(|m| m.a * m.d - m.b * m.c < 0.0);
+        for (k, s) in lista.subs(g).enumerate() {
+            let vueltas = lista.vueltas.get(g.sub0 as usize + k).filter(|_| marcas).map_or(0, |&v| v as i32);
+            esc.vueltas = if espejo { -vueltas } else { vueltas };
             match m {
                 None => esc.poligono(s.iter().map(|p| Punto::new(p.x - ox, p.y - oy)), alto),
                 Some(m) => esc.poligono(
@@ -240,7 +254,7 @@ impl<'a> Banda<'a> {
             return;
         }
         let mut esc = std::mem::take(&mut t.esc);
-        self.cargar(&mut esc, lista, g, m, v);
+        self.cargar(&mut esc, lista, g, m, v, g.forma == Forma::General);
         esc.rellenar(v.2 - v.0, v.3 - v.1, g.regla, g.forma != Forma::General, |f, x, c| {
             self.fila(t, v.1 + f, v.0 + x, c, tinta)
         });
@@ -318,7 +332,7 @@ impl<'a> Banda<'a> {
                 (Some(r), _) => t.corte.rect((r.x0, r.x1), (r.y0, r.y1), v.1, alto),
                 (None, Some((g, regla))) => {
                     // Las x quedan relativas a la banda.
-                    self.cargar(&mut t.esc, lista, g, m, (0, v.1, v.2, v.3));
+                    self.cargar(&mut t.esc, lista, g, m, (0, v.1, v.2, v.3), false);
                     t.corte.path(&t.esc.aristas, regla, g.forma != Forma::General, alto);
                 }
                 _ => {}
@@ -708,40 +722,110 @@ fn filas_de(lista: &Lista, op: &Op) -> Option<(f64, f64)> {
     }
 }
 
+/// Las operaciones que tocan cada banda, por orden, y si alguna pinta.
+fn por_bandas(lista: &Lista, y0: usize, alto: usize) -> Vec<(Vec<u32>, bool)> {
+    let n = alto.div_ceil(FILAS);
+    let mut v: Vec<(Vec<u32>, bool)> = vec![(Vec::new(), false); n];
+    for (i, op) in lista.ops.iter().enumerate() {
+        let filas = filas_de(lista, op);
+        let (a, b) = filas.map_or((0, n), |(a, b)| {
+            let y = |v: f64| ((v - y0 as f64) / FILAS as f64).clamp(-1.0, n as f64 + 1.0);
+            (y(a).floor().max(0.0) as usize, (y(b).floor() + 1.0).max(0.0) as usize)
+        });
+        for (v, pinta) in &mut v[a.min(n)..b.min(n)] {
+            v.push(i as u32);
+            *pinta |= filas.is_some();
+        }
+    }
+    v
+}
+
+/// Los talleres libres: cada hilo reaprovecha la memoria de trabajo de una banda a otra.
+#[derive(Default)]
+struct Talleres(Mutex<Vec<Taller>>);
+
+impl Talleres {
+    fn con(&self, f: impl FnOnce(&mut Taller)) {
+        let mut t = self.0.lock().ok().and_then(|mut v| v.pop()).unwrap_or_default();
+        f(&mut t);
+        if let Ok(mut v) = self.0.lock() {
+            v.push(t);
+        }
+    }
+}
+
 /// Pinta la lista sobre la capa, por bandas.
 pub fn pintar_lista(capa: &mut Capa, lista: &Lista, reparto: Reparto) {
     if capa.ancho == 0 || capa.alto == 0 || lista.ops.is_empty() {
         return;
     }
-    let n = capa.alto.div_ceil(FILAS);
-    let mut por_banda: Vec<Vec<u32>> = vec![Vec::new(); n];
-    for (i, op) in lista.ops.iter().enumerate() {
-        let (a, b) = match filas_de(lista, op) {
-            None => (0, n),
-            Some((y0, y1)) => {
-                let y = |v: f64| ((v - capa.y0 as f64) / FILAS as f64).clamp(-1.0, n as f64 + 1.0);
-                (y(y0).floor().max(0.0) as usize, (y(y1).floor() + 1.0).max(0.0) as usize)
-            }
-        };
-        for v in &mut por_banda[a.min(n)..b.min(n)] {
-            v.push(i as u32);
-        }
-    }
+    let bandas = por_bandas(lista, capa.y0, capa.alto);
     let (ancho, x0, y0) = (capa.ancho, capa.x0, capa.y0);
     let trozos: Vec<Mutex<&mut [Px]>> = capa.px.chunks_mut(FILAS * ancho).map(Mutex::new).collect();
-    // Cada hilo reaprovecha la memoria de trabajo de una banda a otra.
-    let talleres: Mutex<Vec<Taller>> = Mutex::new(Vec::new());
-    reparto(n, &|i| {
+    let talleres = Talleres::default();
+    reparto(bandas.len(), &|i| {
         let Ok(mut px) = trozos[i].lock() else { return };
+        let (cuales, true) = &bandas[i] else { return };
         let alto = px.len() / ancho;
-        let mut t = talleres.lock().ok().and_then(|mut v| v.pop()).unwrap_or_default();
-        let mut b = Banda::new(x0, y0 + i * FILAS, ancho, alto, &mut px);
-        b.ejecutar(&mut t, lista, Some(&por_banda[i]), None);
-        b.terminar();
-        if let Ok(mut v) = talleres.lock() {
-            v.push(t);
-        }
+        talleres.con(|t| {
+            let mut b = Banda::new(x0, y0 + i * FILAS, ancho, alto, &mut px);
+            b.ejecutar(t, lista, Some(cuales), None);
+            b.terminar();
+        });
     });
+}
+
+/// Pinta la lista, encima de `capa` si ya hay algo, y da bytes sobre blanco: RGB con `N` = 3 y RGBA opaco
+/// con `N` = 4. Cada banda se pasa a bytes en cuanto está, sin guardar la página en coma flotante. `None`
+/// si no hay memoria.
+pub fn pintar_en_bytes<const N: usize>(
+    capa: Option<Capa>,
+    (x0, y0, ancho, alto): (usize, usize, usize, usize),
+    lista: &Lista,
+    reparto: Reparto,
+) -> Option<Vec<u8>> {
+    let largo = ancho.checked_mul(alto)?.checked_mul(N)?;
+    let mut sal = Vec::new();
+    sal.try_reserve_exact(largo).ok()?;
+    sal.resize(largo, 255u8);
+    if largo == 0 {
+        return Some(sal);
+    }
+    let bandas = por_bandas(lista, y0, alto);
+    let trozos: Vec<Mutex<&mut [u8]>> = sal.chunks_mut(FILAS * ancho * N).map(Mutex::new).collect();
+    let talleres = Talleres::default();
+    reparto(bandas.len(), &|i| {
+        let Ok(mut sal) = trozos[i].lock() else {
+            return;
+        };
+        let (cuales, pinta) = &bandas[i];
+        if !pinta && capa.is_none() {
+            return; // blanca
+        }
+        let n = sal.len() / N;
+        talleres.con(|t| {
+            let mut px = std::mem::take(&mut t.px);
+            px.clear();
+            match &capa {
+                Some(c) => px.extend_from_slice(&c.px[i * FILAS * ancho..][..n]),
+                None => px.resize(n, [0.0; 4]),
+            }
+            if *pinta {
+                let mut b = Banda::new(x0, y0 + i * FILAS, ancho, n / ancho, &mut px);
+                b.ejecutar(t, lista, Some(cuales), None);
+                b.terminar();
+            }
+            for (s, p) in sal.as_chunks_mut::<N>().0.iter_mut().zip(&px) {
+                let f = 1.0 - p[3];
+                // El alfa sale 1, que es lo que toca sobre un fondo opaco.
+                let v = p.map(|v| ((v + f).clamp(0.0, 1.0) * 255.0 + 0.5) as i32 as u8);
+                s.copy_from_slice(&v[..N]);
+            }
+            t.px = px;
+        });
+    });
+    drop(trozos);
+    Some(sal)
 }
 
 /// Aristas de un path cualquiera, para quien quiera su cobertura sin lista.

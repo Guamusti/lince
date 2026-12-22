@@ -1,6 +1,6 @@
 //! Rejillas de texeles que se pintan con cualquier matriz promediando el área de cada píxel.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use raster::{Capa, Matriz, Pintor, Punto, Px};
 
@@ -74,7 +74,20 @@ pub struct Colocada {
     pub t: Arc<Textura>,
     /// De píxeles a texeles del nivel 0.
     inv: Matriz,
+    /// Los texeles de cada columna de píxeles, si la imagen no gira: valen para todas las filas.
+    columnas: OnceLock<Option<Columnas>>,
 }
+
+/// Los texeles que pisa cada píxel de una fila, seguidos.
+struct Columnas {
+    x0: usize,
+    t: Vec<(u32, f32)>,
+    /// Dónde acaban en `t` los de cada píxel, y cuánto pesan entre todos.
+    fin: Vec<(u32, f32)>,
+}
+
+/// Columnas que se guardan como mucho; una imagen más ancha las calcula en cada fila.
+const TOPE_COLUMNAS: f64 = 16384.0;
 
 impl Colocada {
     /// `m`: del cuadrado unidad (con la primera fila de texeles arriba, en y = 1) a píxeles.
@@ -82,12 +95,12 @@ impl Colocada {
         let n = &t.niveles[0];
         let (w, h) = (n.ancho as f64, n.alto as f64);
         let inv = Matriz::new(w, 0.0, 0.0, -h, 0.0, h).tras(&m.inversa()?);
-        Some(Colocada { t, inv })
+        Some(Colocada::directa(t, inv))
     }
 
     /// Con la matriz de píxeles a texeles ya hecha.
     pub fn directa(t: Arc<Textura>, inv: Matriz) -> Colocada {
-        Colocada { t, inv }
+        Colocada { t, inv, columnas: OnceLock::new() }
     }
 }
 
@@ -152,40 +165,86 @@ impl Pintor for Colocada {
 }
 
 impl Colocada {
-    /// Sin giro: área exacta, por ejes separados.
+    fn columnas(&self, x0: usize, n: usize) -> Columnas {
+        let (m, ancho) = (&self.inv, self.t.niveles[0].ancho);
+        let (mut t, mut fin) = (Vec::new(), Vec::with_capacity(n));
+        let mut ini = 0;
+        for i in 0..n {
+            let x = (x0 + i) as f64;
+            pesos(m.a * x + m.e, m.a * (x + 1.0) + m.e, ancho, &mut t);
+            fin.push((t.len() as u32, t[ini..].iter().map(|t| t.1).sum()));
+            ini = t.len();
+        }
+        Columnas { x0, t, fin }
+    }
+
+    /// Las de todos los píxeles que toca la imagen.
+    fn todas(&self) -> Option<Columnas> {
+        let (m, w) = (&self.inv, self.t.niveles[0].ancho as f64);
+        let (a, b) = (-m.e / m.a, (w - m.e) / m.a);
+        let (a, b) = (a.min(b).floor().max(0.0), a.max(b).ceil().min(1e9));
+        (b > a && b - a <= TOPE_COLUMNAS).then(|| self.columnas(a as usize, (b - a) as usize))
+    }
+
+    /// Sin giro: área exacta, por ejes separados. Primero se juntan las filas de texeles que pisa la de
+    /// píxeles, y luego las columnas de cada píxel.
     fn recta(&self, x0: usize, y: usize, sal: &mut [Px]) {
         let n = &self.t.niveles[0];
         let m = &self.inv;
+        sal.fill([0.0; 4]);
         let mut filas = Vec::new();
         pesos(m.d * y as f64 + m.f, m.d * (y as f64 + 1.0) + m.f, n.alto, &mut filas);
-        let mut cols = Vec::new();
-        let mut fin = Vec::with_capacity(sal.len());
-        for i in 0..sal.len() {
-            let x = (x0 + i) as f64;
-            pesos(m.a * x + m.e, m.a * (x + 1.0) + m.e, n.ancho, &mut cols);
-            fin.push(cols.len());
-        }
-        sal.fill([0.0; 4]);
-        let mut peso = vec![0.0f32; sal.len()];
+        let suya;
+        let (c, sal) = match self.columnas.get_or_init(|| self.todas()) {
+            Some(c) => {
+                // Fuera de la imagen no hay nada que pintar.
+                let desde = c.x0.saturating_sub(x0).min(sal.len());
+                let hasta = (c.x0 + c.fin.len()).saturating_sub(x0).clamp(desde, sal.len());
+                (c, &mut sal[desde..hasta])
+            }
+            None => {
+                suya = self.columnas(x0, sal.len());
+                (&suya, sal)
+            }
+        };
+        let i0 = x0.saturating_sub(c.x0);
+        let fin = &c.fin[i0..][..sal.len()];
+        let ini = if i0 > 0 { c.fin[i0 - 1].0 as usize } else { 0 };
+        let t = &c.t[ini..fin.last().map_or(ini, |f| f.0 as usize)];
+        let (Some(p), Some(u)) = (t.first(), t.last()) else {
+            return;
+        };
+        // La imagen puede ir de derecha a izquierda.
+        let (u0, u1) = (p.0.min(u.0) as usize, p.0.max(u.0) as usize + 1);
+        let mut junta = vec![[0.0f32; 4]; u1 - u0];
         for &(v, pv) in &filas {
-            let mut ini = 0;
-            for ((s, w), &f) in sal.iter_mut().zip(&mut peso).zip(&fin) {
-                let mut c = [0.0f32; 4];
-                for &(u, pu) in &cols[ini..f] {
-                    let t = n.en(u as usize, v as usize);
-                    for j in 0..4 {
-                        c[j] += t[j] * pu;
+            let r = v as usize * n.ancho + u0..v as usize * n.ancho + u1;
+            match &n.t {
+                Texeles::Bytes(t) => {
+                    let pv = pv * (1.0 / 255.0);
+                    for (s, t) in junta.iter_mut().zip(&t[r]) {
+                        let a = t[3] as f32 * (1.0 / 255.0) * pv;
+                        let c = [t[0] as f32 * a, t[1] as f32 * a, t[2] as f32 * a, 255.0 * a];
+                        s.iter_mut().zip(c).for_each(|(s, c)| *s += c);
                     }
-                    *w += pu * pv;
                 }
-                for j in 0..4 {
-                    s[j] += c[j] * pv;
+                Texeles::Reales(t) => {
+                    for (s, t) in junta.iter_mut().zip(&t[r]) {
+                        s.iter_mut().zip(t).for_each(|(s, t)| *s += t * pv);
+                    }
                 }
-                ini = f;
             }
         }
-        for (s, w) in sal.iter_mut().zip(peso) {
-            *s = suelto(*s, w);
+        let alto: f32 = filas.iter().map(|f| f.1).sum();
+        let mut desde = ini;
+        for (s, &(f, ancho)) in sal.iter_mut().zip(fin) {
+            let mut c = [0.0f32; 4];
+            for &(u, pu) in &t[desde - ini..f as usize - ini] {
+                let j = &junta[u as usize - u0];
+                c.iter_mut().zip(j).for_each(|(c, j)| *c += j * pu);
+            }
+            *s = suelto(c, ancho * alto);
+            desde = f as usize;
         }
     }
 }

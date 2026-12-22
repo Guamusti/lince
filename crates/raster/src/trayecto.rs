@@ -11,6 +11,8 @@ pub struct Trayecto {
     /// Marca los puntos interiores de las curvas aplanadas: ahí un trazo no lleva unión. Vacío si
     /// el path no tiene curvas (y si no, tan largo como `puntos` o más corto: lo que falta, `false`).
     suaves: Vec<bool>,
+    /// Las vueltas de los subpaths marcados como simples; los demás, y los que falten, 0.
+    vueltas: Vec<i8>,
 }
 
 /// Tolerancia de aplanado de curvas, en píxeles.
@@ -31,6 +33,7 @@ impl Trayecto {
         self.puntos.clear();
         self.suaves.clear();
         self.subs.clear();
+        self.vueltas.clear();
         self.abierto = None;
     }
 
@@ -120,6 +123,21 @@ impl Trayecto {
         self.subs.iter().map(|&(i, f, c)| (&self.puntos[i..f], c))
     }
 
+    /// Marca unos subpaths, que juntos tienen que ser un path simple con esas [`vueltas`](crate::vueltas_de) y no
+    /// solaparse con ningún otro del path. Con 0 les quita la marca.
+    pub fn marcar(&mut self, subs: std::ops::Range<usize>, vueltas: i8) {
+        let subs = subs.start..subs.end.min(self.subs.len());
+        if vueltas != 0 && self.vueltas.len() < subs.end {
+            self.vueltas.resize(subs.end, 0);
+        }
+        let n = self.vueltas.len();
+        self.vueltas[subs.start.min(n)..subs.end.min(n)].fill(vueltas);
+    }
+
+    pub(crate) fn vueltas(&self, sub: usize) -> i8 {
+        self.vueltas.get(sub).copied().unwrap_or(0)
+    }
+
     /// Si el punto `i` es interior de una curva aplanada.
     pub fn suave(&self, i: usize) -> bool {
         self.suaves.get(i).copied().unwrap_or(false)
@@ -146,6 +164,8 @@ impl Trayecto {
             subs: self.subs.clone(),
             abierto: self.abierto,
             suaves: self.suaves.clone(),
+            // Con un espejo cambiarían de signo.
+            vueltas: Vec::new(),
         }
     }
 

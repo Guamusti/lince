@@ -5,13 +5,14 @@ use std::sync::Arc;
 
 use filtros::{ErrorFiltro, Origen, Propio, leer_todo};
 use raster::{
-    Caja, Capa, Extra, Matriz, Mezcla, Op, Pluma, Punto, Regla, Remate, Reparto, Taller, Tinta, Trayecto, Union, trazar,
+    Caja, Extra, Matriz, Mezcla, Op, Pluma, Punto, Regla, Remate, Reparto, Taller, Tinta, Trayecto, Union, trazar,
 };
 use sintaxis::{Dic, Documento, Flujo, Lector, Lexer, Nombre, Objeto, Pagina, Parser, Ref, Resultado, Token};
 
 use crate::capas::Ocultos;
 use crate::color::Espacio;
 use crate::estado::Estado;
+use crate::fuente::CacheFuentes;
 use crate::grabar::{Destino, grabar_recorte};
 use crate::imagen;
 use crate::objetos::Cache;
@@ -213,7 +214,7 @@ pub struct Interprete<'a> {
     /// En un mosaico sin color propio, los operadores de color no hacen nada.
     pub sin_color: bool,
     pub cache: Cache,
-    pub fuentes: Fuentes,
+    pub fuentes: Fuentes<'a>,
     /// Memoria de los trazos, que se reaprovecha.
     taller: (Taller, Trayecto),
     pub ocultos: Arc<Ocultos>,
@@ -223,7 +224,14 @@ pub struct Interprete<'a> {
 }
 
 impl<'a> Interprete<'a> {
-    pub fn new(doc: &'a Documento, reparto: Reparto<'a>, base: Matriz, ancho: usize, alto: usize) -> Self {
+    pub fn new(
+        doc: &'a Documento,
+        fuentes: &'a CacheFuentes,
+        reparto: Reparto<'a>,
+        base: Matriz,
+        ancho: usize,
+        alto: usize,
+    ) -> Self {
         let visible = Caja::new(0.0, 0.0, ancho as f64, alto as f64);
         Self {
             doc,
@@ -242,7 +250,7 @@ impl<'a> Interprete<'a> {
             activos: Vec::new(),
             sin_color: false,
             cache: Cache::default(),
-            fuentes: Fuentes::default(),
+            fuentes: Fuentes::new(fuentes),
             taller: Default::default(),
             ocultos: Arc::new(Ocultos::cargar(doc)),
             marcas: Vec::new(),
@@ -878,21 +886,24 @@ pub struct Opciones {
     pub apagadas: Option<Vec<Ref>>,
 }
 
-/// Dibuja el contenido de una página en una capa de `ancho` × `alto`, con `base` como matriz de usuario
-/// a píxel. Devuelve también los avisos de lo que la página usa y aún no se dibuja.
-pub fn dibujar_pagina(
+/// Dibuja el contenido de una página en `ancho` × `alto` píxeles, con `base` como matriz de usuario a
+/// píxel, y da sus bytes sobre blanco: RGB (`N` = 3) o RGBA (`N` = 4). `fuentes` se conserva entre las páginas
+/// de un documento. Devuelve también los avisos de lo que la página usa y aún no se dibuja.
+#[allow(clippy::too_many_arguments)]
+pub fn dibujar_pagina<const N: usize>(
     doc: &Documento,
+    fuentes: &CacheFuentes,
     pagina: &Pagina,
     base: Matriz,
     ancho: usize,
     alto: usize,
     opciones: &Opciones,
     reparto: Reparto,
-) -> Resultado<(Capa, Avisos)> {
+) -> Resultado<(Vec<u8>, Avisos)> {
     let dic = doc.dic_pagina(pagina)?;
     let flujos = flujos_de(doc, dic.como_dic().and_then(|d| d.get(b"Contents")))?;
     let origen = Contenidos::new(doc, flujos);
-    let mut it = Interprete::new(doc, reparto, base, ancho, alto);
+    let mut it = Interprete::new(doc, fuentes, reparto, base, ancho, alto);
     it.recursos = pagina.recursos.clone();
     if let Some(v) = &opciones.apagadas {
         it.ocultos = Arc::new(Ocultos::fijas(v));
@@ -914,5 +925,5 @@ pub fn dibujar_pagina(
         it.avisos.insert("algún content stream no se pudo leer entero");
     }
     let avisos = std::mem::take(&mut it.avisos);
-    Ok((it.destino.capa_final(reparto)?, avisos))
+    Ok((it.destino.bytes::<N>(reparto)?, avisos))
 }

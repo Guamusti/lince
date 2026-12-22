@@ -1,12 +1,14 @@
 //! Texto (ISO 32000-1, 9): estado, matrices y pintado de cadenas.
 
+use std::collections::VecDeque;
+use std::ops::Range;
 use std::sync::Arc;
 
 use raster::{Caja, Matriz, Regla, Trayecto};
 use sintaxis::{Objeto, Resultado};
 
 use crate::contenido::Interprete;
-use crate::fuente::{CacheFuentes, Dibujo, Fuente, contornear};
+use crate::fuente::{CacheFuentes, Dibujo, Fuente, Glifo, contornear};
 
 /// Aviso de texto que no se ve porque falta su fuente.
 pub const SIN_LETRA: &str = "letras de una fuente que no está en el fichero";
@@ -51,11 +53,17 @@ struct Objetivo {
     recorte: Option<Trayecto>,
 }
 
-#[derive(Default)]
-pub struct Fuentes {
-    cache: CacheFuentes,
+pub struct Fuentes<'a> {
+    cache: &'a CacheFuentes,
     t: Objetivo,
     escrito: Escrito,
+}
+
+impl<'a> Fuentes<'a> {
+    pub fn new(cache: &'a CacheFuentes) -> Self {
+        cache.aligerar();
+        Fuentes { cache, t: Objetivo::default(), escrito: Escrito::default() }
+    }
 }
 
 /// Lo que lleva pintado un operador de texto.
@@ -67,6 +75,11 @@ struct Escrito {
     /// Si se pueden apartar motas, y la caja de todo lo escrito mientras se pueda.
     motear: bool,
     caja: Option<Caja>,
+    /// Lo avanzado desde que empezó el operador, en el espacio de la matriz de texto que había.
+    pos: (f64, f64),
+    /// Los últimos glifos del path (su caja en ese espacio y sus subpaths), y la caja de todos los anteriores.
+    ultimos: VecDeque<(Caja, Range<usize>)>,
+    primeros: Option<Caja>,
     /// Dos letras se montan: sus áreas no se suman, y hay que repetir el operador sin motas.
     montadas: bool,
 }
@@ -89,6 +102,9 @@ impl Escrito {
     fn limpiar(&mut self, motear: bool) {
         self.t.vaciar();
         self.motas.clear();
+        self.ultimos.clear();
+        self.primeros = None;
+        self.pos = (0.0, 0.0);
         (self.motear, self.caja, self.montadas) = (motear, None, false);
     }
 
@@ -103,14 +119,52 @@ impl Escrito {
         libre
     }
 
+    /// Añade un glifo al path. Si es simple y su caja (en el espacio de `pos`) no pisa la de ningún otro, lo marca: pintarlo así cuesta
+    /// mucho menos. Los que se pisan van sin marca, por el camino que resuelve cualquier solape.
+    fn contornear(&mut self, g: &Glifo, m: &Matriz, caja: &Caja) {
+        const ULTIMOS: usize = 6;
+        let ini = self.t.subs.len();
+        contornear(&mut self.t, g, m);
+        let subs = ini..self.t.subs.len();
+        let pisa = |c: &Caja| caja.x0 < c.x1 && c.x0 < caja.x1 && caja.y0 < c.y1 && c.y0 < caja.y1;
+        let mut libre = true;
+        if self.primeros.as_ref().is_some_and(pisa) {
+            // No se sabe a cuál.
+            libre = false;
+            self.t.marcar(0..ini, 0);
+        }
+        for (_, s) in self.ultimos.iter().filter(|(c, _)| pisa(c)) {
+            libre = false;
+            self.t.marcar(s.clone(), 0);
+        }
+        let v = if libre { g.vueltas() } else { 0 };
+        if v != 0 {
+            self.t.marcar(subs.clone(), if m.a * m.d - m.b * m.c < 0.0 { -v } else { v });
+        }
+        if self.ultimos.len() == ULTIMOS
+            && let Some((c, _)) = self.ultimos.pop_front()
+        {
+            self.primeros = Some(self.primeros.map_or(c, |p| p.unir(&c)));
+        }
+        self.ultimos.push_back((*caja, subs));
+    }
+
+    /// Un rectángulo que no se solapa con nada, y que en este orden sube por la izquierda.
+    fn mota(&mut self, c: &Caja) {
+        self.t.rectangulo(c);
+        let n = self.t.subs.len();
+        self.t.marcar(n - 1..n, -1);
+    }
+
     /// Pasa las motas al path: rectángulos de la misma área en el mismo píxel, que cubren lo mismo.
     fn posar(&mut self) {
         let Some((c, area)) = self.motas.iter().copied().reduce(|a, b| (a.0.unir(&b.0), a.1 + b.1)) else { return };
         if en_un_pixel(&c) {
-            self.t.rectangulo(&con_area(&c, area));
+            self.mota(&con_area(&c, area));
         } else {
-            for (c, area) in &self.motas {
-                self.t.rectangulo(&con_area(c, *area));
+            for i in 0..self.motas.len() {
+                let (c, area) = self.motas[i];
+                self.mota(&con_area(&c, area));
             }
         }
         self.motas.clear();
@@ -240,6 +294,7 @@ impl Interprete<'_> {
                                 let d = -v / 1000.0 * e.tam;
                                 let (dx, dy) = if f.vertical() { (0.0, d) } else { (d * e.ancho, 0.0) };
                                 self.fuentes.t.avanzar(dx, dy);
+                                t.pos = (t.pos.0 + dx, t.pos.1 + dy);
                             }
                         }
                     }
@@ -283,7 +338,12 @@ impl Interprete<'_> {
                             if t.motear && en_un_pixel(&caja) && self.estado.visible.contiene(&caja) {
                                 t.motas.push((caja, g.area() * (m.a * m.d - m.b * m.c).abs()));
                             } else {
-                                contornear(&mut t.t, &g, &m);
+                                // Ahí las letras van derechas aunque la línea esté girada.
+                                let suya = Matriz::mover(t.pos.0, t.pos.1)
+                                    .tras(&fuera)
+                                    .tras(&Matriz::mover(-l.origen.0, -l.origen.1));
+                                let suya = suya.tras(&Matriz::new(k, 0.0, 0.0, 1.0, 0.0, 0.0));
+                                t.contornear(&g, &m, &Caja::new(x0, y0, x1, y1).por(&suya));
                             }
                         }
                     }
@@ -294,6 +354,7 @@ impl Interprete<'_> {
             let d = l.avance * tam + letra + if l.blanco { palabra } else { 0.0 };
             let (dx, dy) = if vertical { (0.0, d) } else { (d * ancho, 0.0) };
             self.fuentes.t.avanzar(dx, dy);
+            t.pos = (t.pos.0 + dx, t.pos.1 + dy);
         }
         Ok(())
     }

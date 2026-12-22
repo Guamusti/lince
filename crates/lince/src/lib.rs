@@ -15,6 +15,7 @@ use std::sync::Arc;
 
 use raster::Matriz;
 
+use interp::CacheFuentes;
 pub use interp::{Avisos, Opciones};
 pub use sintaxis::{Ejecutor, Error, Fuente, FuenteMemoria, Ref, Resultado, Secuencial};
 
@@ -98,6 +99,7 @@ pub fn encajar(w: f64, h: f64, lado: u32) -> (u32, u32) {
 pub struct Documento {
     doc: sintaxis::Documento,
     ejecutor: Arc<dyn Ejecutor>,
+    fuentes: CacheFuentes,
 }
 
 impl Documento {
@@ -107,13 +109,21 @@ impl Documento {
     }
 
     pub fn abrir_con(fuente: Arc<dyn Fuente>, ejecutor: Arc<dyn Ejecutor>) -> Resultado<Self> {
-        Ok(Self { doc: sintaxis::Documento::abrir(fuente)?.con_ejecutor(ejecutor.clone()), ejecutor })
+        Ok(Self {
+            doc: sintaxis::Documento::abrir(fuente)?.con_ejecutor(ejecutor.clone()),
+            ejecutor,
+            fuentes: CacheFuentes::default(),
+        })
     }
 
     /// Abre un PDF cifrado con su contraseña, la de usuario o la de propietario.
     pub fn abrir_con_clave(fuente: Arc<dyn Fuente>, clave: &[u8]) -> Resultado<Self> {
         let ejecutor = ejecutor_por_defecto();
-        Ok(Self { doc: sintaxis::Documento::abrir_con_clave(fuente, clave)?.con_ejecutor(ejecutor.clone()), ejecutor })
+        Ok(Self {
+            doc: sintaxis::Documento::abrir_con_clave(fuente, clave)?.con_ejecutor(ejecutor.clone()),
+            ejecutor,
+            fuentes: CacheFuentes::default(),
+        })
     }
 
     /// Número de páginas.
@@ -140,8 +150,8 @@ impl Documento {
         let (wpt, hpt) = p.tamano_pt();
         let (wpx, hpx) = encajar(wpt, hpt, lado_px);
         let base = matriz_dispositivo(&p, wpx, hpx);
-        let (capa, avisos) = self.capa(&p, base, wpx, hpx, &Opciones::default())?;
-        Ok(Imagen { ancho: wpx, alto: hpx, rgb: capa.rgb8_sobre_blanco(), avisos })
+        let (rgb, avisos) = self.bytes::<3>(&p, base, wpx, hpx, &Opciones::default())?;
+        Ok(Imagen { ancho: wpx, alto: hpx, rgb, avisos })
     }
 
     /// Dibuja lo que se ve de la página `n` en una ventana de `ancho` × `alto` píxeles, con `m`
@@ -153,13 +163,19 @@ impl Documento {
         if ancho == 0 || alto == 0 || ancho.max(alto) > TOPE_LADO || !m.es_finita() {
             return Err(Error::new("ventana que no se puede dibujar"));
         }
-        let (capa, avisos) = self.capa(&p, m, ancho, alto, o)?;
-        Ok((capa.rgba8_sobre_blanco(), avisos))
+        self.bytes::<4>(&p, m, ancho, alto, o)
     }
 
-    fn capa(&self, p: &sintaxis::Pagina, m: Matriz, w: u32, h: u32, o: &Opciones) -> Resultado<(raster::Capa, Avisos)> {
+    fn bytes<const N: usize>(
+        &self,
+        p: &sintaxis::Pagina,
+        m: Matriz,
+        w: u32,
+        h: u32,
+        o: &Opciones,
+    ) -> Resultado<(Vec<u8>, Avisos)> {
         let reparto = |n: usize, f: &(dyn Fn(usize) + Sync)| self.ejecutor.para_cada(n, f);
-        interp::dibujar_pagina(&self.doc, p, m, w as usize, h as usize, o, &reparto)
+        interp::dibujar_pagina::<N>(&self.doc, &self.fuentes, p, m, w as usize, h as usize, o, &reparto)
     }
 }
 

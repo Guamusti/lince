@@ -14,14 +14,16 @@ mod geom;
 mod lista;
 mod mezcla;
 mod recorte;
+mod simple;
 mod tabla;
 mod trayecto;
 mod trazo;
 
-pub use banda::{Reparto, cobertura_de, pintar_lista};
+pub use banda::{Reparto, cobertura_de, pintar_en_bytes, pintar_lista};
 pub use cobertura::Regla;
 pub use geom::{Caja, Matriz, Punto};
 pub use lista::{Capa, Celda, Extra, Forma, Geo, Grupo, Lista, Mascara, Op, Pintor, RellenoPatron, Tinta};
 pub use mezcla::{Mezcla, Px, lum};
+pub use simple::vueltas_de;
 pub use trayecto::Trayecto;
 pub use trazo::{Pluma, Remate, Taller, Union, trazar};

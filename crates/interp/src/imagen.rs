@@ -333,8 +333,65 @@ impl Imagen {
         }
     }
 
+    /// Texel a texel, sin sumar nada. Las filas que falten quedan transparentes.
+    fn entera(&self, mut o: Box<dyn Origen + Send>, reparto: Reparto) -> Resultado<Textura> {
+        let sin = || Error::new("sin memoria para la imagen");
+        let (por, w) = (self.por_fila(), self.ancho);
+        let n = w.checked_mul(self.alto).filter(|&n| n <= TOPE_ENTERA).ok_or_else(sin)?;
+        let mut v: Vec<[u8; 4]> = Vec::new();
+        v.try_reserve_exact(n).map_err(|_| sin())?;
+        v.resize(n, [0; 4]);
+        const FILAS: usize = 16;
+        let filas = (BLOQUE / por).clamp(1, self.alto);
+        let mut datos = Vec::new();
+        datos.try_reserve_exact(filas * por).map_err(|_| sin())?;
+        datos.resize(filas * por, 0);
+        for sal in v.chunks_mut(filas * w) {
+            let quiere = sal.len() / w * por;
+            let mut hay = 0;
+            while hay < quiere {
+                match o.leer(&mut datos[hay..quiere]) {
+                    Ok(0) | Err(_) => break,
+                    Ok(k) => hay += k,
+                }
+            }
+            // Lo que falte de una fila cortada queda a cero.
+            let n = hay.div_ceil(por);
+            datos[hay..n * por].fill(0);
+            let partes: Vec<Mutex<&mut [[u8; 4]]>> = sal[..n * w].chunks_mut(FILAS * w).map(Mutex::new).collect();
+            reparto(partes.len(), &|k| {
+                let Ok(mut sal) = partes[k].lock() else {
+                    return;
+                };
+                let (mut rgb, mut alfa) = (Vec::new(), Vec::new());
+                for (sal, datos) in sal.chunks_exact_mut(w).zip(datos[k * FILAS * por..].chunks_exact(por)) {
+                    let rgb: &[u8] = if matches!(self.conv, Conversion::Directa) && self.clave.is_none() {
+                        datos
+                    } else {
+                        self.convertir(datos, &mut rgb, &mut alfa);
+                        &rgb
+                    };
+                    for (s, p) in sal.iter_mut().zip(rgb.as_chunks::<3>().0) {
+                        *s = [p[0], p[1], p[2], 255];
+                    }
+                    if self.clave.is_some() {
+                        // Lo que no se pinta tampoco deja su color.
+                        sal.iter_mut().zip(&alfa).filter(|(_, a)| **a == 0).for_each(|(s, _)| *s = [0; 4]);
+                    }
+                }
+            });
+            if hay < quiere {
+                break;
+            }
+        }
+        Ok(Textura::sola(w, self.alto, Texeles::Bytes(v)))
+    }
+
     /// Entera, o reducida un número entero de veces por lado.
     pub fn cargar(&self, o: Box<dyn Origen + Send>, entre: (usize, usize), reparto: Reparto) -> Resultado<Textura> {
+        if entre == (1, 1) {
+            return self.entera(o, reparto);
+        }
         let (w, h) = (self.ancho.div_ceil(entre.0), self.alto.div_ceil(entre.1));
         self.reducir(o, &Eje::entero(w, self.ancho), &Eje::entero(h, self.alto), reparto)
     }

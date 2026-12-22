@@ -1,6 +1,6 @@
 //! Graba la lista de dibujo, con un tope de memoria: cuando se llena, se pinta y se sigue.
 
-use raster::{Capa, Geo, Lista, Op, Punto, Regla, Reparto, Trayecto, pintar_lista};
+use raster::{Capa, Geo, Lista, Op, Punto, Regla, Reparto, Trayecto, pintar_en_bytes, pintar_lista};
 use sintaxis::{Error, Resultado};
 
 /// Bytes de lista a partir de los que se pinta lo grabado.
@@ -104,6 +104,11 @@ impl Destino {
         };
         pintar_lista(&mut c, &self.lista, reparto);
         Ok(c)
+    }
+
+    /// Termina y da la página en bytes sobre blanco: RGB (`N` = 3) o RGBA (`N` = 4).
+    pub fn bytes<const N: usize>(self, reparto: Reparto) -> Resultado<Vec<u8>> {
+        pintar_en_bytes::<N>(self.capa, self.marco, &self.lista, reparto).ok_or_else(sin_memoria)
     }
 }
 

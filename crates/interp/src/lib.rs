@@ -15,3 +15,4 @@ mod texto;
 mod textura;
 
 pub use contenido::{Avisos, Opciones, dibujar_pagina};
+pub use fuente::CacheFuentes;

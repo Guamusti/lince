@@ -1,8 +1,10 @@
 //! De aristas a cobertura, fila a fila, dentro de una banda de filas.
 //!
-//! Dos caminos que dan lo mismo donde los dos valen:
+//! Tres caminos que dan lo mismo donde los dos valen:
 //!
 //! - **Convexo**: la suma de áreas con signo de cada arista es la cobertura exacta.
+//! - **Simple** (véase `simple`): lo mismo, con el signo que haga positiva el área de dentro. Se puede sumar en
+//!   la misma fila que lo general.
 //! - **General**: cada fila se parte en franjas entre vértices y cruces; dentro de una franja las
 //!   aristas no se cortan, así que la regla de relleno decide qué trapecios están dentro y su área
 //!   se suma exacta. Si una fila tiene demasiadas franjas y aristas, se pasa a una rejilla de
@@ -87,6 +89,10 @@ struct Trozo {
 #[derive(Default)]
 pub struct Escaner {
     pub aristas: Vec<Arista>,
+    /// Las de los paths simples, con `dir` positiva a la izquierda de lo de dentro.
+    simples: Vec<Arista>,
+    /// Las vueltas del path simple que se está añadiendo; 0 si no lo es.
+    pub vueltas: i32,
     /// Lados horizontales: y, x mínima y x máxima. No encierran área, pero unen en x lo que tienen a los lados.
     planas: Vec<[f64; 3]>,
     acc: Vec<f64>,
@@ -168,6 +174,8 @@ fn sumar(acc: &mut [f64], w: usize, r: &mut (usize, usize), xa: f64, xb: f64, d:
 impl Escaner {
     pub fn limpiar(&mut self) {
         self.aristas.clear();
+        self.simples.clear();
+        self.vueltas = 0;
         self.planas.clear();
     }
 
@@ -188,9 +196,14 @@ impl Escaner {
         if (a.y <= 0.0 && b.y <= 0.0) || (a.y >= alto && b.y >= alto) {
             return;
         }
-        if let Some(e) = Arista::entre(a, b) {
-            self.aristas.push(e);
-        } else if a.x != b.x && a.y.fract() != 0.0 {
+        if let Some(mut e) = Arista::entre(a, b) {
+            if self.vueltas != 0 {
+                e.dir *= self.vueltas;
+                self.simples.push(e);
+            } else {
+                self.aristas.push(e);
+            }
+        } else if self.vueltas == 0 && a.x != b.x && a.y.fract() != 0.0 {
             self.planas.push([a.y, a.x.min(b.x), a.x.max(b.x)]);
         }
     }
@@ -205,25 +218,25 @@ impl Escaner {
         convexa: bool,
         mut salida: impl FnMut(usize, usize, &[f32]),
     ) {
-        if self.aristas.is_empty() || ancho == 0 || alto == 0 {
+        if (self.aristas.is_empty() && self.simples.is_empty()) || ancho == 0 || alto == 0 {
             return;
         }
         let fila = ancho + 3;
         self.compactas.iter_mut().for_each(Vec::clear);
-        if self.acc.len() < fila {
-            self.acc.resize(fila, 0.0);
-        }
         if self.cob.len() < fila {
             self.cob.resize(fila, 0.0);
         }
-        if convexa {
-            if self.acc.len() < fila * alto {
-                self.acc.resize(fila * alto, 0.0);
-            }
-            self.rango.clear();
-            self.rango.resize(alto, (usize::MAX, 0));
+        // Lo que se suma sin más va a todas las filas a la vez.
+        let mixta = !convexa && !self.simples.is_empty();
+        let filas = if convexa || mixta { alto } else { 1 };
+        if self.acc.len() < fila * filas {
+            self.acc.resize(fila * filas, 0.0);
+        }
+        self.rango.clear();
+        self.rango.resize(filas, (usize::MAX, 0));
+        if convexa || mixta {
             let (mut fa, mut fb) = (alto, 0);
-            for e in &self.aristas {
+            for e in if convexa { &self.aristas } else { &self.simples } {
                 let y0 = e.y0.max(0.0);
                 let y1 = e.y1.min(alto as f64);
                 let ya = y0 as usize;
@@ -239,17 +252,22 @@ impl Escaner {
                     (x, y) = (xs, s);
                 }
             }
-            for f in fa..fb {
-                let r = self.rango[f];
-                emitir(&mut self.acc[f * fila..][..fila], &mut self.cob, r, ancho, |x, c| salida(f, x, c));
+            if convexa || self.aristas.is_empty() {
+                for f in fa..fb {
+                    let r = self.rango[f];
+                    emitir(&mut self.acc[f * fila..][..fila], &mut self.cob, r, ancho, |x, c| salida(f, x, c));
+                }
+                return;
             }
-            return;
         }
         if self.aristas.len() > TOPE_FILA / 4 {
             // Tantas aristas que casi todas las filas serán densas: sin listas por fila.
             self.compactar(alto);
             for f in 0..alto {
                 self.fila_densa(f as f64, regla, ancho);
+                if mixta {
+                    juntar(&mut self.acc[f * fila..][..fila], &mut self.cob[..ancho]);
+                }
                 salida(f, 0, &self.cob[..ancho]);
             }
             return;
@@ -274,18 +292,25 @@ impl Escaner {
             }
         }
         for f in 0..alto {
+            let k = if mixta { f } else { 0 };
+            let mut r = if mixta { self.rango[f] } else { (usize::MAX, 0) };
             if self.por_fila[f].is_empty() {
+                if mixta {
+                    emitir(&mut self.acc[k * fila..][..fila], &mut self.cob, r, ancho, |x, c| salida(f, x, c));
+                }
                 continue;
             }
             let idx = std::mem::take(&mut self.por_fila[f]);
-            let mut r = (usize::MAX, 0);
-            if self.fila_exacta(f as f64, &idx, regla, ancho, &mut r) {
-                emitir(&mut self.acc[..fila], &mut self.cob, r, ancho, |x, c| salida(f, x, c));
+            if self.fila_exacta(f as f64, &idx, regla, k * fila, ancho, &mut r) {
+                emitir(&mut self.acc[k * fila..][..fila], &mut self.cob, r, ancho, |x, c| salida(f, x, c));
             } else {
                 if self.compactas.iter().all(Vec::is_empty) {
                     self.compactar(alto);
                 }
                 self.fila_densa(f as f64, regla, ancho);
+                if mixta {
+                    juntar(&mut self.acc[k * fila..][..fila], &mut self.cob[..ancho]);
+                }
                 salida(f, 0, &self.cob[..ancho]);
             }
             self.por_fila[f] = idx;
@@ -296,8 +321,16 @@ impl Escaner {
     ///
     /// Las aristas se separan en grupos que no se tocan en x dentro de la fila, contando los lados horizontales.
     /// Entre dos grupos no pasa ningún lado, así que el número de vueltas es el mismo de arriba abajo y cada
-    /// grupo se resuelve por su cuenta.
-    fn fila_exacta(&mut self, y: f64, idx: &[u32], regla: Regla, w: usize, r: &mut (usize, usize)) -> bool {
+    /// grupo se resuelve por su cuenta. `base`: dónde empieza en `acc` la fila.
+    fn fila_exacta(
+        &mut self,
+        y: f64,
+        idx: &[u32],
+        regla: Regla,
+        base: usize,
+        w: usize,
+        r: &mut (usize, usize),
+    ) -> bool {
         if idx.len() > TOPE_FILA / 16 {
             return false;
         }
@@ -368,7 +401,7 @@ impl Escaner {
                     for t in g {
                         let e = &self.aristas[t.i as usize];
                         let d = t.yb - t.ya;
-                        sumar(&mut self.acc, w, r, e.x(t.ya), e.x(t.yb), if ahora { d } else { -d });
+                        sumar(&mut self.acc[base..], w, r, e.x(t.ya), e.x(t.yb), if ahora { d } else { -d });
                     }
                 }
                 v0 += dir;
@@ -393,7 +426,7 @@ impl Escaner {
                     }
                 }
                 if !self.activas.is_empty() {
-                    franja(&mut self.activas, a, b, regla, v0, &mut self.acc, w, r, &mut cruces);
+                    franja(&mut self.activas, a, b, regla, v0, &mut self.acc[base..], w, r, &mut cruces);
                 }
             }
             v0 += neto.round() as i32;
@@ -522,6 +555,16 @@ fn franja(
             sumar(acc, w, r, e.xa, e.xb, if ahora { d } else { -d });
         }
     }
+}
+
+/// Añade a unas coberturas ya hechas lo sumado en una fila, y la deja a cero.
+fn juntar(acc: &mut [f64], cob: &mut [f32]) {
+    let mut s = 0.0;
+    for (a, c) in acc.iter_mut().zip(cob.iter_mut()) {
+        s += *a;
+        *c = (*c + s.abs() as f32).min(1.0);
+    }
+    acc.fill(0.0);
 }
 
 /// Suma acumulada de una fila; la deja a cero.

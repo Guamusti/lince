@@ -2,6 +2,7 @@
 
 use std::sync::{Arc, Mutex, OnceLock};
 
+use crate::simple::vueltas;
 use crate::tabla::Tabla;
 use crate::{Caja, Matriz, Mezcla, Px, Punto, Regla, Trayecto};
 
@@ -133,6 +134,8 @@ pub struct Lista {
     pub ops: Vec<Op>,
     pub pts: Vec<Punto>,
     pub fines: Vec<u32>,
+    /// Por cada uno de `fines`, sus vueltas si va marcado como simple. Lo que falte, 0.
+    pub vueltas: Vec<i8>,
     pub discos: Vec<[f32; 2]>,
     /// Si contiene algo atado a los píxeles (grupos, texturas): no se puede repetir transformada.
     pub fija: bool,
@@ -141,6 +144,9 @@ pub struct Lista {
     /// Bytes de lo que cuelga de las operaciones (listas y capas de los grupos).
     pub anidado: usize,
 }
+
+/// Puntos de un path hasta los que se mira si es simple.
+const TOPE_SIMPLE: usize = 1 << 14;
 
 /// Si los puntos forman un polígono convexo (o degenerado sin cruces).
 fn es_convexo(p: &[Punto]) -> bool {
@@ -212,7 +218,7 @@ impl Lista {
         let mut caja = Caja::VACIA;
         let (pt0, sub0) = (self.pts.len(), self.fines.len());
         let mut utiles = 0;
-        for &(i, f, _) in &t.subs[subs.clone()] {
+        for (k, &(i, f, _)) in t.subs[subs.clone()].iter().enumerate() {
             if f - i < 3 {
                 continue;
             }
@@ -220,11 +226,17 @@ impl Lista {
                 if !p.es_finito() {
                     self.pts.truncate(pt0);
                     self.fines.truncate(sub0);
+                    self.vueltas.truncate(sub0);
                     return None;
                 }
                 caja.meter(p);
             }
             self.pts.extend_from_slice(&t.puntos[i..f]);
+            let v = t.vueltas(subs.start + k);
+            if v != 0 {
+                self.vueltas.resize(self.fines.len(), 0);
+                self.vueltas.push(v);
+            }
             self.fines.push(self.pts.len() as u32);
             utiles += 1;
         }
@@ -245,6 +257,23 @@ impl Lista {
         } else {
             Forma::General
         };
+        // Lo que no se cruza ni se solapa se suma sin más. Averiguarlo cuesta menos que una banda por el
+        // camino general.
+        if forma == Forma::General && self.vueltas.len() <= sub0 && self.pts.len() - pt0 <= TOPE_SIMPLE {
+            let v = vueltas(self.pts[pt0..].len(), {
+                let mut ini = pt0;
+                let pts = &self.pts;
+                self.fines[sub0..].iter().map(move |&f| {
+                    let s = &pts[ini..f as usize];
+                    ini = f as usize;
+                    s
+                })
+            });
+            if v != 0 {
+                self.vueltas.resize(sub0, 0);
+                self.vueltas.resize(self.fines.len(), v);
+            }
+        }
         Some(Geo { sub0: sub0 as u32, sub1: self.fines.len() as u32, pt0: pt0 as u32, regla, forma, caja })
     }
 
@@ -270,6 +299,7 @@ impl Lista {
         self.ops.clear();
         self.pts.clear();
         self.fines.clear();
+        self.vueltas.clear();
         self.discos.clear();
         self.anidado = 0;
     }
@@ -293,27 +323,5 @@ impl Capa {
         px.try_reserve_exact(n).ok()?;
         px.resize(n, [0.0; 4]);
         Some(Capa { x0, y0, ancho, alto, px })
-    }
-
-    /// RGBA de 8 bits, opaco, sobre blanco.
-    pub fn rgba8_sobre_blanco(&self) -> Vec<u8> {
-        let mut v = vec![255u8; self.px.len() * 4];
-        for (s, p) in v.as_chunks_mut::<4>().0.iter_mut().zip(&self.px) {
-            let f = 1.0 - p[3];
-            for c in 0..3 {
-                s[c] = ((p[c] + f).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-            }
-        }
-        v
-    }
-
-    /// RGB de 8 bits sobre blanco.
-    pub fn rgb8_sobre_blanco(&self) -> Vec<u8> {
-        let mut v = Vec::with_capacity(self.px.len() * 3);
-        for p in &self.px {
-            let f = 1.0 - p[3];
-            v.extend(p[..3].iter().map(|c| ((c + f).clamp(0.0, 1.0) * 255.0 + 0.5) as u8));
-        }
-        v
     }
 }

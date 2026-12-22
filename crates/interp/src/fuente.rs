@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use fuentes::{CMap, Codificacion, Contorno, Estilo, Programa, Seg, estandar, unicode_de, unicode_de_glifo};
-use raster::{Matriz, Punto, Regla, Trayecto, cobertura_de};
+use raster::{Matriz, Punto, Regla, Trayecto, cobertura_de, vueltas_de};
 use sintaxis::{Dic, Documento, Objeto, Ref};
 
 use crate::color::{entero, numeros};
@@ -21,9 +21,27 @@ pub struct Glifo {
     /// x0, y0, x1, y1 de los puntos de control.
     pub caja: [f64; 4],
     area: OnceLock<f64>,
+    vueltas: OnceLock<i8>,
 }
 
 impl Glifo {
+    /// Las [`vueltas_de`] de su contorno, en unidades de texto, si es simple.
+    pub fn vueltas(&self) -> i8 {
+        *self.vueltas.get_or_init(|| {
+            let [x0, y0, x1, y1] = self.caja;
+            let lado = (x1 - x0).max(y1 - y0);
+            if !(lado > 0.0 && lado.is_finite()) {
+                return 0;
+            }
+            // Fija la tolerancia de las curvas: una diezmilésima del glifo.
+            let s = 256.0 / lado;
+            let mut t = Trayecto::new();
+            contornear(&mut t, self, &Matriz::new(s, 0.0, 0.0, s, -x0 * s, -y0 * s));
+            t.terminar();
+            vueltas_de(&t)
+        })
+    }
+
     /// Área de lo que pinta (regla no nula), en unidades de texto al cuadrado.
     pub fn area(&self) -> f64 {
         *self.area.get_or_init(|| {
@@ -280,7 +298,7 @@ impl Fuente {
         let g = m.entry(g).or_insert_with(|| {
             let c = p.contorno(g);
             let caja = c.caja().unwrap_or([0.0; 4]);
-            Arc::new(Glifo { c, caja, area: OnceLock::new() })
+            Arc::new(Glifo { c, caja, area: OnceLock::new(), vueltas: OnceLock::new() })
         });
         Some(g.clone())
     }
@@ -466,13 +484,32 @@ fn tipo3(doc: &Documento, d: &Dic) -> Option<Tipo3> {
     })
 }
 
-/// Fuentes ya cargadas de la página.
+/// Fuentes ya cargadas del documento: casi siempre son las mismas en todas las páginas.
 #[derive(Default)]
-pub struct CacheFuentes(HashMap<Ref, Option<Arc<Fuente>>>);
+pub struct CacheFuentes(Mutex<HashMap<Ref, Option<Arc<Fuente>>>>);
+
+/// Fuentes que se guardan de una página a otra.
+const TOPE_FUENTES: usize = 48;
 
 impl CacheFuentes {
-    pub fn abrir(&mut self, doc: &Documento, o: &Objeto) -> Option<Arc<Fuente>> {
-        let Some(r) = o.como_ref() else { return Fuente::cargar(doc, o).map(Arc::new) };
-        self.0.entry(r).or_insert_with(|| Fuente::cargar(doc, o).map(Arc::new)).clone()
+    /// Al empezar una página: si ya son muchas, se olvidan todas.
+    pub fn aligerar(&self) {
+        if let Ok(mut c) = self.0.lock()
+            && c.len() > TOPE_FUENTES
+        {
+            c.clear();
+        }
+    }
+
+    pub fn abrir(&self, doc: &Documento, o: &Objeto) -> Option<Arc<Fuente>> {
+        let Some(r) = o.como_ref() else {
+            return Fuente::cargar(doc, o).map(Arc::new);
+        };
+        if let Some(f) = self.0.lock().ok()?.get(&r) {
+            return f.clone();
+        }
+        let f = Fuente::cargar(doc, o).map(Arc::new);
+        self.0.lock().ok()?.insert(r, f.clone());
+        f
     }
 }
