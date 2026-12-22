@@ -381,6 +381,43 @@ impl Malla {
         }
     }
 
+    /// Recorre los triángulos `ini..fin` sin dividir en cada uno cuando la malla es una retícula.
+    #[inline]
+    fn recorrer(&self, ini: usize, fin: usize, mut f: impl FnMut(usize, [usize; 3])) {
+        match &self.tris {
+            Tris::Lista(t) => {
+                for (k, tri) in t[ini..fin].iter().enumerate() {
+                    f(ini + k, tri.map(|v| v as usize));
+                }
+            }
+            &Tris::Reticula(ancho) => {
+                let cols = ancho - 1;
+                let c0 = ini / 2;
+                let (mut fila, mut col) = (c0 / cols, c0 % cols);
+                let mut k = ini;
+                while k < fin {
+                    let v = fila * ancho + col;
+                    if k.is_multiple_of(2) {
+                        f(k, [v, v + 1, v + ancho]);
+                        k += 1;
+                        if k < fin {
+                            f(k, [v + 1, v + ancho + 1, v + ancho]);
+                            k += 1;
+                        }
+                    } else {
+                        f(k, [v + 1, v + ancho + 1, v + ancho]);
+                        k += 1;
+                    }
+                    col += 1;
+                    if col == cols {
+                        col = 0;
+                        fila += 1;
+                    }
+                }
+            }
+        }
+    }
+
     /// Dibuja la malla en un marco de píxeles (x0, y0, ancho, alto).
     fn pintar(
         &self,
@@ -434,30 +471,42 @@ impl Malla {
                 let Ok(mut t) = trozos[i].lock() else { return };
                 for (g, c) in t.iter_mut().enumerate() {
                     let ini = (i * T + g) * GRUPO;
-                    for v in (ini..(ini + GRUPO).min(n)).flat_map(|k| self.tri(k)) {
-                        *c = (c.0.min(pos[v][1]), c.1.max(pos[v][1]));
-                    }
+                    let fin = (ini + GRUPO).min(n);
+                    self.recorrer(ini, fin, |_, v| {
+                        for v in v {
+                            *c = (c.0.min(pos[v][1]), c.1.max(pos[v][1]));
+                        }
+                    });
                 }
             });
         }
+        let libres: Mutex<Vec<Vec<u32>>> = Mutex::new(Vec::new());
         let trozos: Vec<_> = capa.px.chunks_mut(FILAS * ancho).map(Mutex::new).collect();
         reparto(trozos.len(), &|b| {
             let Ok(mut px) = trozos[b].lock() else { return };
             let filas = px.len() / ancho;
             let w = ancho * SS;
-            let mut quien = vec![0u32; w * filas * SS];
+            let largo = w * filas * SS;
+            let mut quien = libres.lock().ok().and_then(|mut v| v.pop()).unwrap_or_default();
+            quien.clear();
+            quien.resize(largo, 0);
             let y0 = (b * FILAS) as i32 * por_fila;
             let y1 = y0 + filas as i32 * por_fila;
             for (g, c) in cajas.iter().enumerate() {
                 if c.1 < y0 || c.0 >= y1 {
                     continue;
                 }
-                for k in g * GRUPO..((g + 1) * GRUPO).min(n) {
-                    let t = self.tri(k).map(|v| [pos[v][0], pos[v][1] - y0]);
+                let ini = g * GRUPO;
+                let fin = (ini + GRUPO).min(n);
+                self.recorrer(ini, fin, |k, v| {
+                    let t = v.map(|v| [pos[v][0], pos[v][1] - y0]);
                     marcar(t, w as i32, (filas * SS) as i32, &mut quien, k as u32 + 1);
-                }
+                });
             }
             self.colorear(&pos, y0, &quien, &mut px, ancho, esp, f);
+            if let Ok(mut v) = libres.lock() {
+                v.push(quien);
+            }
         });
         drop(trozos);
         Some(capa)

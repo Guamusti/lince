@@ -186,13 +186,17 @@ impl Imagen {
         // Suma de color por alfa, de alfa y de pesos.
         let suma: Mutex<Vec<[f32; 5]>> = Mutex::new(vec![[0.0; 5]; celdas]);
         let cols: Vec<(usize, f32, f32)> = (0..self.ancho).map(|i| ex.de(i)).collect();
-        // Tramos de columnas que caen enteras en una celda: se suman en enteros.
-        let mut tramos: Vec<(usize, usize, usize)> = Vec::new(); // celda, desde, hasta
-        for (i, c) in cols.iter().enumerate() {
-            match tramos.last_mut() {
-                Some(t) if c.2 == 0.0 && t.0 == c.0 && t.2 == i && cols[t.1].1 == c.1 => t.2 = i + 1,
-                _ if c.2 == 0.0 => tramos.push((c.0, i, i + 1)),
-                _ => {}
+        // Tramos de columnas que caen enteras en una celda: se suman en enteros, y aparte solo los bordes.
+        let mut tramos: Vec<(usize, usize, usize, f32)> = Vec::new(); // celda, desde, hasta, peso
+        let mut bordes: Vec<(usize, usize, f32, f32)> = Vec::new(); // columna, celda, peso, peso siguiente
+        for (i, &(c, w, z)) in cols.iter().enumerate() {
+            if z == 0.0 {
+                match tramos.last_mut() {
+                    Some(t) if t.0 == c && t.2 == i && t.3 == w => t.2 = i + 1,
+                    _ => tramos.push((c, i, i + 1, w)),
+                }
+            } else {
+                bordes.push((i, c, w, z));
             }
         }
         let lee = |o: &mut Box<dyn Origen + Send>, b: &mut [u8]| -> usize {
@@ -205,6 +209,13 @@ impl Imagen {
             }
             n
         };
+        struct Trabajo {
+            fila: Vec<[f32; 5]>,
+            pend: Vec<(usize, Vec<[f32; 5]>)>,
+            rgb: Vec<u8>,
+            alfa: Vec<u8>,
+        }
+        let talleres: Mutex<Vec<Trabajo>> = Mutex::new(Vec::new());
         let mut actual = reservar(filas * por)?;
         let mut otro = if self.alto > filas { reservar(filas * por)? } else { vec![] };
         let mut hay = lee(&mut o, &mut actual);
@@ -231,7 +242,30 @@ impl Imagen {
                     k
                 };
                 let r = k * PARTE..((k + 1) * PARTE).min(n);
-                self.sumar(&actual, r, y0, &cols, &tramos, ex, ey, &suma);
+                let mut t = talleres.lock().ok().and_then(|mut v| v.pop()).unwrap_or_else(|| Trabajo {
+                    fila: vec![[0.0; 5]; ex.n],
+                    pend: Vec::new(),
+                    rgb: Vec::new(),
+                    alfa: Vec::new(),
+                });
+                self.sumar(
+                    &actual,
+                    r,
+                    y0,
+                    &cols,
+                    &tramos,
+                    &bordes,
+                    ex,
+                    ey,
+                    &suma,
+                    &mut t.fila,
+                    &mut t.pend,
+                    &mut t.rgb,
+                    &mut t.alfa,
+                );
+                if let Ok(mut v) = talleres.lock() {
+                    v.push(t);
+                }
             });
             let l = leido.into_inner().map_or(0, |l| l.2);
             if !sigue {
@@ -262,51 +296,73 @@ impl Imagen {
         filas: std::ops::Range<usize>,
         y0: usize,
         cols: &[(usize, f32, f32)],
-        tramos: &[(usize, usize, usize)],
+        tramos: &[(usize, usize, usize, f32)],
+        bordes: &[(usize, usize, f32, f32)],
         ex: &Eje,
         ey: &Eje,
         suma: &Mutex<Vec<[f32; 5]>>,
+        fila: &mut [[f32; 5]],
+        pend: &mut Vec<(usize, Vec<[f32; 5]>)>,
+        rgb_buf: &mut Vec<u8>,
+        alfa: &mut Vec<u8>,
     ) {
         let por = self.por_fila();
-        let (mut rgb, mut alfa) = (Vec::new(), Vec::new());
-        let mut fila = vec![[0.0f32; 5]; ex.n];
-        // Lo sumado hasta ahora para una fila del destino y para la siguiente.
-        let mut pend: Vec<(usize, Vec<[f32; 5]>)> = Vec::new();
+        let sin_clave = self.clave.is_none();
+        let mut usadas = 0usize;
         for y in filas {
             let datos = &datos[y * por..][..por];
-            let rgb: &[u8] = if matches!(self.conv, Conversion::Directa) && self.clave.is_none() {
+            let rgb: &[u8] = if matches!(self.conv, Conversion::Directa) && sin_clave {
                 datos
             } else {
-                self.convertir(datos, &mut rgb, &mut alfa);
-                &rgb
+                self.convertir(datos, rgb_buf, alfa);
+                rgb_buf
             };
             fila.fill([0.0; 5]);
-            if self.clave.is_none() {
-                for &(c, a, b) in tramos {
+            if sin_clave {
+                for &(c, a, b, w) in tramos {
                     let mut s = [0u32; 3];
                     for p in rgb[3 * a..3 * b].as_chunks::<3>().0 {
                         s[0] += p[0] as u32;
                         s[1] += p[1] as u32;
                         s[2] += p[2] as u32;
                     }
-                    let w = cols[a].1;
                     let f = &mut fila[c];
                     let n = (b - a) as f32;
-                    for (f, v) in f.iter_mut().zip([s[0] as f32, s[1] as f32, s[2] as f32, n, n]) {
-                        *f += v * w;
+                    f[0] += s[0] as f32 * w;
+                    f[1] += s[1] as f32 * w;
+                    f[2] += s[2] as f32 * w;
+                    f[3] += n * w;
+                    f[4] += n * w;
+                }
+                for &(i, c, w, z) in bordes {
+                    let p = &rgb[3 * i..3 * i + 3];
+                    let (r, g, b) = (p[0] as f32, p[1] as f32, p[2] as f32);
+                    if w > 0.0 && c < ex.n {
+                        let f = &mut fila[c];
+                        f[0] += r * w;
+                        f[1] += g * w;
+                        f[2] += b * w;
+                        f[3] += w;
+                        f[4] += w;
+                    }
+                    if z > 0.0 && c + 1 < ex.n {
+                        let f = &mut fila[c + 1];
+                        f[0] += r * z;
+                        f[1] += g * z;
+                        f[2] += b * z;
+                        f[3] += z;
+                        f[4] += z;
                     }
                 }
-            }
-            for (i, &(c, w, z)) in cols.iter().enumerate() {
-                if self.clave.is_none() && z == 0.0 {
-                    continue; // ya va en los tramos
-                }
-                let a = if self.clave.is_some() { alfa[i] as f32 / 255.0 } else { 1.0 };
-                let p = &rgb[3 * i..3 * i + 3];
-                let v = [p[0] as f32 * a, p[1] as f32 * a, p[2] as f32 * a, a, 1.0];
-                for (c, w) in [(c, w), (c + 1, z)] {
-                    if w > 0.0 && c < ex.n {
-                        fila[c].iter_mut().zip(v).for_each(|(f, v)| *f += v * w);
+            } else {
+                for (i, &(c, w, z)) in cols.iter().enumerate() {
+                    let a = alfa[i] as f32 * (1.0 / 255.0);
+                    let p = &rgb[3 * i..3 * i + 3];
+                    let v = [p[0] as f32 * a, p[1] as f32 * a, p[2] as f32 * a, a, 1.0];
+                    for (c, w) in [(c, w), (c + 1, z)] {
+                        if w > 0.0 && c < ex.n {
+                            fila[c].iter_mut().zip(v).for_each(|(f, v)| *f += v * w);
+                        }
                     }
                 }
             }
@@ -315,19 +371,34 @@ impl Imagen {
                 if w <= 0.0 || f >= ey.n {
                     continue;
                 }
-                let k = pend.iter().position(|p| p.0 == f).unwrap_or_else(|| {
-                    pend.push((f, vec![[0.0; 5]; ex.n]));
-                    pend.len() - 1
+                let k = pend[..usadas].iter().position(|p| p.0 == f).unwrap_or_else(|| {
+                    if usadas == pend.len() {
+                        pend.push((f, vec![[0.0; 5]; ex.n]));
+                    } else {
+                        pend[usadas].0 = f;
+                        pend[usadas].1.fill([0.0; 5]);
+                    }
+                    let k = usadas;
+                    usadas += 1;
+                    k
                 });
-                for (s, v) in pend[k].1.iter_mut().zip(&fila) {
-                    s.iter_mut().zip(v).for_each(|(s, v)| *s += v * w);
+                for (s, v) in pend[k].1.iter_mut().zip(fila.iter()) {
+                    s[0] += v[0] * w;
+                    s[1] += v[1] * w;
+                    s[2] += v[2] * w;
+                    s[3] += v[3] * w;
+                    s[4] += v[4] * w;
                 }
             }
         }
         if let Ok(mut s) = suma.lock() {
-            for (f, v) in pend {
+            for (f, v) in &pend[..usadas] {
                 for (s, v) in s[f * ex.n..].iter_mut().zip(v) {
-                    s.iter_mut().zip(v).for_each(|(s, v)| *s += v);
+                    s[0] += v[0];
+                    s[1] += v[1];
+                    s[2] += v[2];
+                    s[3] += v[3];
+                    s[4] += v[4];
                 }
             }
         }

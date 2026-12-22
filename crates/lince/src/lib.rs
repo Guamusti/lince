@@ -50,18 +50,20 @@ impl Ejecutor for Hilos {
             return Secuencial.para_cada(n, f);
         }
         let siguiente = AtomicUsize::new(0);
-        std::thread::scope(|s| {
-            for _ in 0..hilos {
-                s.spawn(|| {
-                    loop {
-                        let i = siguiente.fetch_add(1, Ordering::Relaxed);
-                        if i >= n {
-                            break;
-                        }
-                        f(i);
-                    }
-                });
+        let correr = || {
+            loop {
+                let i = siguiente.fetch_add(1, Ordering::Relaxed);
+                if i >= n {
+                    break;
+                }
+                f(i);
             }
+        };
+        std::thread::scope(|s| {
+            for _ in 1..hilos {
+                s.spawn(correr);
+            }
+            correr();
         });
     }
 }
