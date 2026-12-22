@@ -119,6 +119,21 @@ impl Sueltos {
     }
 }
 
+/// La dirección con la que sale de `p` una curva aplanada, por sus dos puntos siguientes: la derivada en `p` de la
+/// parábola que pasa por los tres, sin lo que [`Trayecto::curva`] separa los de dentro (`b` es de dentro o el final).
+/// `None` si no están a la misma distancia más o menos: un guion ha cortado la curva.
+fn tangente(p: Punto, a: Punto, b: Punto, dentro: bool) -> Option<Punto> {
+    let (l1, l2) = (largo(a.x - p.x, a.y - p.y), largo(b.x - a.x, b.y - a.y));
+    if !(l1 < 2.0 * l2 && l2 < 2.0 * l1) {
+        return None;
+    }
+    let k = if dentro { 3.0 / 13.0 } else { 4.0 / 14.0 };
+    let eje = |p: f64, a: f64, b: f64| 4.0 * a - 3.0 * p - b + k * (p - 2.0 * a + b);
+    let (x, y) = (eje(p.x, a.x, b.x), eje(p.y, a.y, b.y));
+    let l = largo(x, y);
+    (l > 0.0).then(|| Punto::new(x / l, y / l))
+}
+
 impl Trazador<'_> {
     /// Saca el polígono que hay en `pieza` y la vacía.
     fn emitir(&mut self) {
@@ -292,7 +307,23 @@ impl Trazador<'_> {
                 self.izq.push(mas(p, normal(u), 1.0));
                 self.der.push(mas(p, normal(u), -1.0));
                 self.cortar_tira();
-                self.union(p, u, v, suaves(idx));
+                if suaves(idx) {
+                    self.union(p, u, v, true);
+                } else {
+                    // En una esquina entre curvas mandan sus tangentes, no las cuerdas: un pico de inglete largo
+                    // cambia mucho con el ángulo, y hasta puede dejar de pintarse.
+                    let en = |k: isize| {
+                        let j = idx as isize + k;
+                        let j = if cerrado { j.rem_euclid(n as isize) } else { j };
+                        usize::try_from(j).ok().filter(|&j| j < n)
+                    };
+                    let punta = |s: isize, d: Punto| {
+                        let (Some(a), Some(b)) = (en(s), en(2 * s)) else { return d };
+                        if suaves(a) { tangente(p, pts[a], pts[b], suaves(b)).unwrap_or(d) } else { d }
+                    };
+                    let (e, s) = (punta(-1, Punto::new(-u.x, -u.y)), punta(1, v));
+                    self.union(p, Punto::new(-e.x, -e.y), s, false);
+                }
                 if !ultimo {
                     self.izq.push(mas(p, normal(v), 1.0));
                     self.der.push(mas(p, normal(v), -1.0));

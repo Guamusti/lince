@@ -387,3 +387,43 @@ fn anillos_sueltos_y_montados() {
         }
     }
 }
+
+/// El pico de inglete entre dos curvas sale de sus tangentes, aunque se aplanen en pocos trozos.
+#[test]
+fn inglete_entre_curvas() {
+    let mut r = Azar(2463534242);
+    let pluma = Pluma { grosor: 3.0, remate: Remate::Plano, union: Union::Inglete, limite_inglete: 12.0, guiones: vec![], fase: 0.0 };
+    for caso in 0..60 {
+        // Una curva entra en el vértice con una dirección, y la otra sale casi por donde vino.
+        let v = Punto::new(30.0, 30.0);
+        let (a, abre) = (r.f(0.0, 6.28), r.f(0.2, 0.5));
+        let mut curva = |a: f64| {
+            let (l, m) = (r.f(3.0, 9.0), r.f(-7.0, 7.0));
+            let (d, n) = (Punto::new(a.cos(), a.sin()), Punto::new(-a.sin(), a.cos()));
+            let p = |x: f64, y: f64| Punto::new(v.x + d.x * x + n.x * y, v.y + d.y * x + n.y * y);
+            [v, p(l, 0.0), p(l + 6.0, m), p(l + 9.0, m * 1.5)]
+        };
+        let (c1, c2) = (curva(a), curva(a + abre));
+        let mut corta = Trayecto::new();
+        corta.mover(c1[3]);
+        corta.curva(c1[2], c1[1], c1[0]);
+        corta.curva(c2[1], c2[2], c2[3]);
+        corta.terminar();
+        let mut larga = Trayecto::new();
+        larga.mover(c1[3]);
+        let en = |c: &[Punto; 4], t: f64| {
+            let s = 1.0 - t;
+            let k = [s * s * s, 3.0 * s * s * t, 3.0 * s * t * t, t * t * t];
+            Punto::new((0..4).map(|i| c[i].x * k[i]).sum(), (0..4).map(|i| c[i].y * k[i]).sum())
+        };
+        (0..400).rev().for_each(|i| larga.linea(en(&c1, i as f64 / 400.0)));
+        (1..=400).for_each(|i| larga.linea(en(&c2, i as f64 / 400.0)));
+        larga.terminar();
+        let cubre = |t: &Trayecto| {
+            let mut s = Trayecto::new();
+            trazar(t, 0..1, &Matriz::IDENTIDAD, &pluma, &Caja::TODO, &mut Default::default(), &mut s);
+            cobertura_de(&s, 60, 60, Regla::NoNulo)
+        };
+        iguales(&cubre(&corta), &cubre(&larga), 0.25, &format!("caso {caso}"));
+    }
+}
