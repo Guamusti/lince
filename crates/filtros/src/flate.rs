@@ -1,51 +1,102 @@
-//! FlateDecode (zlib, RFC 1950/1951), en streaming con `miniz_oxide`.
+//! FlateDecode (zlib, RFC 1950/1951), en streaming.
 
-use miniz_oxide::inflate::stream::{InflateState, inflate};
-use miniz_oxide::{DataFormat, MZError, MZFlush, MZStatus};
-
+use crate::inflador::{Inflador, MARGEN, Paso, RESGUARDO, VENTANA};
 use crate::{ErrorFiltro, Origen};
 
-const TAM_ENTRADA: usize = 64 * 1024;
+const ENTRADA: usize = 64 << 10;
+/// Salida que se junta antes de darla; con la ventana, que quepa en la caché.
+const SALIDA: usize = 96 << 10;
 
-/// Descomprime de una vez unos datos Flate que ya están en memoria, con un tope de salida. Da
-/// exactamente lo mismo que leer [`Flate`] entero: la descompresión de una vez solo se usa si el
-/// stream está completo y bien formado; si está truncado o corrupto (ahí la de una vez rellena
-/// con ceros e inventa datos), se descomprime por trozos.
+/// Lo que ocupa la cabecera zlib, si lo es.
+pub(crate) fn cabecera_zlib(d: &[u8]) -> Result<usize, ErrorFiltro> {
+    if d.len() < 2 || d[0] & 15 == 8 { Ok(d.len().min(2)) } else { Err(corrupto()) }
+}
+
+fn corrupto() -> ErrorFiltro {
+    ErrorFiltro("FlateDecode: datos corruptos".into())
+}
+
+/// Descomprime de una vez unos datos Flate que ya están en memoria, con un tope de salida. Da lo mismo que
+/// leer [`Flate`] entero: si están cortados o estropeados, lo que haya salido hasta ahí.
 pub fn inflar(datos: &[u8], tope: usize) -> Result<Vec<u8>, ErrorFiltro> {
-    use miniz_oxide::inflate::{TINFLStatus, decompress_to_vec_zlib_with_limit};
-    match decompress_to_vec_zlib_with_limit(datos, tope) {
-        Ok(v) => Ok(v),
-        Err(e) if e.status == TINFLStatus::HasMoreOutput => {
-            Err(ErrorFiltro(format!("el stream pasa del tope de {tope} bytes")))
+    let mut inf = Inflador::new();
+    let (mut pos, mut q) = (cabecera_zlib(datos)?, 0);
+    let mut sal = vec![0u8; datos.len().saturating_mul(4).min(tope).min(1 << 28) + 2 * MARGEN];
+    loop {
+        match inf.avanzar(datos, &mut pos, true, &mut sal, &mut q) {
+            Err(_) if q == 0 => return Err(corrupto()),
+            Err(_) | Ok(Paso::Fin | Paso::Falta) => break,
+            Ok(Paso::Lleno) if q <= tope => sal.resize(sal.len() * 2, 0),
+            Ok(_) => {}
         }
-        Err(_) => crate::leer_todo(&mut Flate::new(crate::EnMemoria::new(datos)), tope),
+        if q > tope {
+            break;
+        }
     }
+    if q > tope {
+        return Err(ErrorFiltro(format!("el stream pasa del tope de {tope} bytes")));
+    }
+    sal.truncate(q);
+    Ok(sal)
 }
 
 /// Descomprime Flate de otro origen, trozo a trozo.
 pub struct Flate<O: Origen> {
     origen: O,
-    estado: Box<InflateState>,
-    entrada: Box<[u8]>,
+    inf: Inflador,
+    /// Entrada: lo leído, por dónde va y si ya no hay más.
+    e: Vec<u8>,
+    pos: usize,
+    todo: bool,
+    /// Salida: `ini..q` está por entregar; lo de antes es la ventana.
+    s: Vec<u8>,
     ini: usize,
-    fin: usize,
-    origen_agotado: bool,
-    terminado: bool,
-    atascado: u32,
+    q: usize,
+    empezado: bool,
+    acabado: bool,
+    algo: bool,
 }
 
 impl<O: Origen> Flate<O> {
     pub fn new(origen: O) -> Self {
         Self {
             origen,
-            estado: InflateState::new_boxed(DataFormat::Zlib),
-            entrada: vec![0u8; TAM_ENTRADA].into_boxed_slice(),
+            inf: Inflador::new(),
+            e: vec![],
+            pos: 0,
+            todo: false,
+            s: vec![0; VENTANA + SALIDA],
             ini: 0,
-            fin: 0,
-            origen_agotado: false,
-            terminado: false,
-            atascado: 0,
+            q: 0,
+            empezado: false,
+            acabado: false,
+            algo: false,
         }
+    }
+
+    /// Sigue un stream ya empezado: el origen da desde el byte donde empieza un bloque, en su bit `bit`, y
+    /// `ventana` es lo último que salió.
+    pub(crate) fn desde(origen: O, bit: usize, ventana: &[u8]) -> Self {
+        let mut f = Self::new(origen);
+        f.s[..ventana.len()].copy_from_slice(ventana);
+        (f.ini, f.q, f.empezado, f.algo) = (ventana.len(), ventana.len(), true, true);
+        if f.cargar().is_ok() {
+            f.inf.empezar(&f.e, bit, &mut f.pos);
+        }
+        f
+    }
+
+    /// Trae más entrada, conservando algo de lo ya usado.
+    fn cargar(&mut self) -> Result<(), ErrorFiltro> {
+        let quita = self.pos.saturating_sub(RESGUARDO);
+        self.e.drain(..quita);
+        self.pos -= quita;
+        let hay = self.e.len();
+        self.e.resize(hay + ENTRADA, 0);
+        let r = self.origen.leer(&mut self.e[hay..]);
+        self.e.truncate(hay + r.as_ref().map_or(0, |&n| n));
+        self.todo = r? == 0;
+        Ok(())
     }
 }
 
@@ -54,49 +105,43 @@ impl<O: Origen> Origen for Flate<O> {
         if buf.is_empty() {
             return Ok(0);
         }
-        loop {
-            if self.terminado {
+        while self.ini == self.q {
+            if self.acabado {
                 return Ok(0);
             }
-            if self.ini == self.fin && !self.origen_agotado {
-                self.ini = 0;
-                self.fin = self.origen.leer(&mut self.entrada)?;
-                if self.fin == 0 {
-                    self.origen_agotado = true;
+            if !self.empezado {
+                while self.e.len() < 2 && !self.todo {
+                    self.cargar()?;
                 }
+                self.pos = cabecera_zlib(&self.e)?;
+                self.empezado = true;
             }
-            // Sin MZFlush::Finish: con la entrada truncada, Finish da error antes de entregar
-            // todo lo que sí se puede descomprimir.
-            let r = inflate(&mut self.estado, &self.entrada[self.ini..self.fin], buf, MZFlush::None);
-            self.ini += r.bytes_consumed;
-            match r.status {
-                Ok(MZStatus::StreamEnd) => self.terminado = true,
-                Ok(_) | Err(MZError::Buf) => {}
-                Err(e) => {
-                    // Datos corruptos: lo que haya salido vale; si no salió nada, error.
-                    self.terminado = true;
-                    if r.bytes_written == 0 {
-                        return Err(ErrorFiltro(format!("FlateDecode: datos corruptos ({e:?})")));
-                    }
+            if self.q + MARGEN > self.s.len() {
+                self.s.copy_within(self.q - VENTANA..self.q, 0);
+                (self.ini, self.q) = (VENTANA, VENTANA);
+            }
+            loop {
+                match self.inf.avanzar(&self.e, &mut self.pos, self.todo, &mut self.s, &mut self.q) {
+                    // Lo que haya salido antes de estropearse vale; si no salió nada, error.
+                    Err(_) if self.q == self.ini && !self.algo => return Err(corrupto()),
+                    Err(_) | Ok(Paso::Fin) => self.acabado = true,
+                    Ok(Paso::Falta) if self.todo => self.acabado = true,
+                    Ok(Paso::Falta) => match self.cargar() {
+                        Err(e) if !self.algo && self.q == self.ini => return Err(e),
+                        Err(_) => self.acabado = true,
+                        Ok(()) => continue,
+                    },
+                    Ok(Paso::Bloque) => continue,
+                    Ok(Paso::Lleno) => {}
                 }
+                break;
             }
-            if r.bytes_written > 0 {
-                return Ok(r.bytes_written);
-            }
-            if r.bytes_consumed == 0 && self.ini == self.fin && self.origen_agotado {
-                // Entrada agotada sin fin de stream (truncado): se termina con lo entregado.
-                self.terminado = true;
-                continue;
-            }
-            if r.bytes_consumed == 0 && self.ini < self.fin {
-                self.atascado += 1;
-                if self.atascado > 4 {
-                    self.terminado = true;
-                }
-            } else {
-                self.atascado = 0;
-            }
+            self.algo |= self.q > self.ini;
         }
+        let n = buf.len().min(self.q - self.ini);
+        buf[..n].copy_from_slice(&self.s[self.ini..self.ini + n]);
+        self.ini += n;
+        Ok(n)
     }
 }
 

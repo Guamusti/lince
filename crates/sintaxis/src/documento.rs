@@ -5,10 +5,10 @@ use std::collections::HashMap;
 use std::ops::Deref;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use filtros::{Cabecera, EnMemoria, Origen, inflar, leer_todo};
+use filtros::{Cabecera, EnMemoria, FlateParalelo, MINIMO_PARALELO, Origen, inflar, leer_todo};
 
 use crate::cifrado::Cifrado;
-use crate::flujos::{aplicar_filtros, fin_con_largo};
+use crate::flujos::{FLATE_HECHO, aplicar_filtros, fin_con_largo};
 use crate::ejecutor::{Ejecutor, Secuencial};
 use crate::paginas::{self, Arbol, Busqueda, Ficha, Pagina, Resumido};
 use crate::xref::{Entrada, Xref, leer_exacto};
@@ -631,7 +631,44 @@ impl Documento {
 
     /// Un stream decodificado, en streaming.
     pub fn abrir_flujo(&self, f: &Flujo) -> Resultado<Box<dyn Origen + Send>> {
+        if let Some((o, dic)) = self.flate_paralelo(f)? {
+            return self.filtrar(o, &dic);
+        }
         self.filtrar(self.flujo_crudo(f)?, &f.dic)
+    }
+
+    /// Si un stream empieza por un Flate grande y hay hilos, lo descomprime entre todos. Da también el
+    /// diccionario con lo que falta por aplicar.
+    fn flate_paralelo(&self, f: &Flujo) -> Resultado<Option<(Box<dyn Origen + Send>, Dic)>> {
+        if self.ejecutor.hilos() < 2 || self.cifrado.is_some() {
+            return Ok(None);
+        }
+        let Some(filtro) = f.dic.get(b"Filter").map(|o| self.resolver(o)).transpose()? else { return Ok(None) };
+        let mut filtros = match &*filtro {
+            Objeto::Array(a) => a.clone(),
+            o => vec![o.clone()],
+        };
+        let Some(primero) = filtros.first_mut() else { return Ok(None) };
+        let nombre = self.resolver(primero)?.como_nombre().cloned();
+        if !nombre.is_some_and(|n| n.es(b"FlateDecode") || n.es(b"Fl")) {
+            return Ok(None);
+        }
+        let largo = f.dic.get(b"Length").and_then(|o| self.resolver(o).ok()).and_then(|v| v.como_entero());
+        let fin = fin_con_largo(&self.fuente, f.inicio, largo)?;
+        if fin - f.inicio < MINIMO_PARALELO {
+            return Ok(None);
+        }
+        *primero = Objeto::Nombre(crate::Nombre::new(FLATE_HECHO));
+        let mut dic = f.dic.clone();
+        dic.poner(crate::Nombre::new(b"Filter"), Objeto::Array(filtros));
+        let (fuente, ini, ejecutor) = (self.fuente.clone(), f.inicio, self.ejecutor.clone());
+        let leer = Arc::new(move |p: u64, b: &mut [u8]| {
+            let n = (b.len() as u64).min((fin - ini).saturating_sub(p)) as usize;
+            fuente.leer_en(ini + p, &mut b[..n]).unwrap_or(0)
+        });
+        let hilos = ejecutor.hilos();
+        let o = FlateParalelo::new(leer, fin - ini, Arc::new(move |n, g| ejecutor.para_cada(n, g)), hilos)?;
+        Ok(Some((Box::new(o), dic)))
     }
 
     /// Aplica los filtros de un diccionario (con sus nombres o abreviados, como en las imágenes en línea).

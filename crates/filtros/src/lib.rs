@@ -10,9 +10,11 @@
 mod ccitt;
 mod dct;
 mod flate;
+mod inflador;
 mod jbig2;
 mod jpx;
 mod mq;
+mod paralelo;
 mod predictor;
 mod simples;
 
@@ -21,6 +23,7 @@ pub use dct::{Dct, cabecera_jpeg};
 pub use flate::{Flate, inflar};
 pub use jbig2::Jbig2;
 pub use jpx::{Jpx, ParametrosJpx, cabecera_jpx};
+pub use paralelo::{FlateParalelo, LeerEn, MINIMO as MINIMO_PARALELO, Repartir};
 pub use predictor::{Parametros, Predictor};
 pub use simples::{A85, Bytes, Hex, Lzw, PorGolpes, Tiradas};
 

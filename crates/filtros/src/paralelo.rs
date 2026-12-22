@@ -1,0 +1,434 @@
+//! Inflate en paralelo de streams grandes, sin saber nada de cómo se comprimieron.
+//!
+//! La entrada se parte en trozos iguales. En cada uno se busca el primer sitio que pueda ser el comienzo de un
+//! bloque y se decodifica desde ahí sin conocer los 32 KB anteriores: lo que se copia de ellos queda apuntado
+//! con marcas (256 + su posición en la ventana). Después, en orden, se comprueba que cada trozo empieza
+//! justo donde acaba el anterior; los que casan se completan con la ventana de verdad, y desde el primero que no
+//! casa se vuelve a empezar. El primer trozo de cada tanda siempre va sobre seguro, así que el resultado es
+//! exactamente el de decodificar en secuencia. Si no compensa (bloques enormes, o de los que no se
+//! reconocen, o salida desmesurada), se sigue en secuencia.
+
+use std::sync::{Arc, Mutex};
+
+use crate::inflador::{Inflador, MARGEN, Paso, RESGUARDO, VENTANA};
+use crate::{ErrorFiltro, Flate, Origen};
+
+/// Lee a partir de una posición y dice cuántos bytes puso.
+pub type LeerEn = Arc<dyn Fn(u64, &mut [u8]) -> usize + Send + Sync>;
+/// Reparte `n` tareas entre hilos y espera a que acaben.
+pub type Repartir = Arc<dyn Fn(usize, &(dyn Fn(usize) + Sync)) + Send + Sync>;
+
+/// Entrada de cada trozo.
+const TROZO: usize = 1 << 19;
+const TROZO_MINIMO: usize = 1 << 17;
+/// Lo que se lee de más de cada vez para acabar el último bloque.
+const EXTRA: usize = 1 << 17;
+/// Salida de un trozo a partir de la que no compensa.
+const TOPE_SALIDA: usize = 24 << 20;
+/// Desde qué tamaño comprimido merece la pena.
+pub const MINIMO: u64 = 1 << 20;
+
+#[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
+enum Como {
+    /// No se ha podido empezar.
+    #[default]
+    Nada,
+    /// Acaba entre dos bloques.
+    Bien,
+    /// Acaba el stream: por su final, o porque ahí se corta o se estropea.
+    Fin,
+    /// Salía demasiado.
+    Desmesurado,
+}
+
+struct Trozo {
+    e: Vec<u8>,
+    /// Celdas con marcas; las primeras son la ventana desconocida.
+    marcas: Vec<u16>,
+    nm: usize,
+    /// Lo que sigue cuando ya no quedan marcas a la vista; las `v8` primeras son su ventana.
+    bytes: Vec<u8>,
+    v8: usize,
+    n8: usize,
+    /// Bits de la entrada en que empieza y acaba.
+    ini: u64,
+    fin: u64,
+    como: Como,
+    inf: Inflador,
+}
+
+impl Trozo {
+    fn new() -> Trozo {
+        Trozo {
+            e: vec![],
+            marcas: vec![],
+            nm: 0,
+            bytes: vec![],
+            v8: 0,
+            n8: 0,
+            ini: 0,
+            fin: 0,
+            como: Como::Nada,
+            inf: Inflador::new(),
+        }
+    }
+
+    fn salida(&self) -> usize {
+        self.nm.saturating_sub(VENTANA) + (self.n8 - self.v8)
+    }
+
+    /// Alarga la entrada, que empieza en `base`. Da si ya llega al final.
+    fn leer(&mut self, leer: &LeerEn, base: u64, largo: u64, n: usize) -> bool {
+        let hay = self.e.len();
+        let n = (largo - base - hay as u64).min(n as u64) as usize;
+        self.e.resize(hay + n, 0);
+        let mut k = 0;
+        while k < n {
+            match leer(base + (hay + k) as u64, &mut self.e[hay + k..]) {
+                0 => break,
+                l => k += l,
+            }
+        }
+        self.e.truncate(hay + k);
+        k < n || base + self.e.len() as u64 >= largo
+    }
+
+    /// Decodifica desde `desde` (bit exacto si se da la ventana; si no, el primer bloque que haya a partir
+    /// de ahí) hasta el primer bloque reconocible después de `hasta`.
+    fn decodificar(&mut self, leer: &LeerEn, desde: u64, hasta: u64, largo: u64, ventana: Option<&[u8]>) {
+        let base = desde / 8;
+        self.e.clear();
+        (self.nm, self.n8, self.v8, self.como) = (0, 0, 0, Como::Nada);
+        let mut todo = self.leer(leer, base, largo, (hasta - base) as usize + EXTRA);
+        let mut pos = 0;
+        let mut bit = (desde - base * 8) as usize;
+        let tope_busca = ((hasta - base) as usize * 8).min(self.e.len() * 8);
+        loop {
+            if let Some(v) = ventana {
+                self.inf.empezar(&self.e, bit, &mut pos);
+                self.v8 = v.len();
+                self.n8 = v.len();
+                self.bytes.resize(self.bytes.len().max(VENTANA + 4 * TROZO_MINIMO), 0);
+                self.bytes[..v.len()].copy_from_slice(v);
+            } else {
+                let Some(b) = buscar(&self.e, bit, tope_busca) else { return };
+                bit = b;
+                self.inf.empezar(&self.e, bit, &mut pos);
+                self.marcas.resize(self.marcas.len().max(VENTANA + 4 * TROZO_MINIMO), 0);
+                self.marcas[..VENTANA].iter_mut().zip(256..).for_each(|(m, v)| *m = v);
+                self.nm = VENTANA;
+                (self.n8, self.v8) = (0, 0);
+            }
+            let mut bloques = 0;
+            let con_marcas = |t: &Trozo| t.v8 == 0 && ventana.is_none();
+            let como = loop {
+                let r = if con_marcas(self) {
+                    self.inf.avanzar(&self.e, &mut pos, todo, &mut self.marcas, &mut self.nm)
+                } else {
+                    self.inf.avanzar(&self.e, &mut pos, todo, &mut self.bytes, &mut self.n8)
+                };
+                match r {
+                    Err(_) => break if bloques == 0 && ventana.is_none() { Como::Nada } else { Como::Fin },
+                    Ok(Paso::Fin) => break Como::Fin,
+                    Ok(Paso::Falta) if todo => break Como::Fin,
+                    Ok(Paso::Falta) => todo = self.leer(leer, base, largo, EXTRA),
+                    Ok(Paso::Lleno) => {
+                        if self.salida() > TOPE_SALIDA {
+                            break Como::Desmesurado;
+                        }
+                        if con_marcas(self) {
+                            self.marcas.resize(self.marcas.len() * 2, 0);
+                        } else {
+                            self.bytes.resize(self.bytes.len() * 2, 0);
+                        }
+                    }
+                    Ok(Paso::Bloque) => {
+                        bloques += 1;
+                        let b = self.inf.bit(pos);
+                        if b as u64 + base * 8 >= hasta * 8 && parece_bloque(&self.e, b) {
+                            break Como::Bien;
+                        }
+                        if con_marcas(self) && self.marcas[self.nm - VENTANA..self.nm].iter().all(|&m| m < 256) {
+                            // Ya no se puede copiar nada desconocido.
+                            self.bytes.resize(self.bytes.len().max(VENTANA + 4 * TROZO_MINIMO), 0);
+                            self.bytes.iter_mut().zip(&self.marcas[self.nm - VENTANA..self.nm]).for_each(|(b, &m)| *b = m as u8);
+                            (self.v8, self.n8) = (VENTANA, VENTANA);
+                        }
+                    }
+                }
+            };
+            if como == Como::Nada && ventana.is_none() {
+                // No era un bloque: se sigue buscando.
+                bit += 1;
+                continue;
+            }
+            self.como = como;
+            self.ini = base * 8 + bit as u64;
+            self.fin = base * 8 + self.inf.bit(pos) as u64;
+            return;
+        }
+    }
+
+    /// Escribe la salida con la ventana de verdad (`tabla`: los 256 bytes y la ventana detrás).
+    fn completar(&self, tabla: &[u8], sal: &mut [u8]) {
+        let m = &self.marcas[VENTANA.min(self.nm)..self.nm];
+        let (a, b) = sal.split_at_mut(m.len());
+        a.iter_mut().zip(m).for_each(|(s, &m)| *s = tabla[m as usize]);
+        b.copy_from_slice(&self.bytes[self.v8..self.n8]);
+    }
+
+    /// Los últimos bytes de la salida, precedida de la ventana de `tabla`, a la ventana siguiente.
+    fn ventana(&self, tabla: &[u8], v: &mut Vec<u8>) {
+        if self.nm == 0 || self.v8 > 0 {
+            // La ventana de los bytes ya son bytes de verdad.
+            *v = self.bytes[self.n8.saturating_sub(VENTANA)..self.n8].to_vec();
+        } else {
+            *v = self.marcas[self.nm - VENTANA..self.nm].iter().map(|&m| tabla[m as usize]).collect();
+        }
+    }
+}
+
+/// Los 64 bits que hay a partir de un bit (los de más allá del final, ceros; al menos 57 de fiar).
+#[inline]
+fn bits_en(e: &[u8], bit: usize) -> u64 {
+    let p = bit / 8;
+    let mut b = [0; 8];
+    match e.get(p..p + 8) {
+        Some(s) => b.copy_from_slice(s),
+        None => b.iter_mut().zip(e.get(p..).unwrap_or(&[])).for_each(|(b, &e)| *b = e),
+    }
+    u64::from_le_bytes(b) >> (bit % 8)
+}
+
+/// Si en ese bit hay una cabecera de bloque dinámico, no último y con el primer código completo.
+fn parece_bloque(e: &[u8], bit: usize) -> bool {
+    let v = bits_en(e, bit);
+    if v & 7 != 4 || v >> 3 & 31 > 29 || v >> 8 & 31 > 29 {
+        return false;
+    }
+    let n = (v >> 13 & 15) as usize + 4;
+    // Longitudes de tres bits: los códigos tienen que llenar el árbol entero.
+    let mut w = u128::from(v >> 17 & ((1 << 39) - 1)) | u128::from(bits_en(e, bit + 56)) << 39;
+    let mut s = 0u32;
+    for _ in 0..n {
+        s += (128 >> (w as u32 & 7)) & 127;
+        w >>= 3;
+    }
+    s == 128
+}
+
+/// El primer bit de `desde..hasta` donde puede empezar un bloque dinámico.
+fn buscar(e: &[u8], desde: usize, hasta: usize) -> Option<usize> {
+    (desde..hasta).find(|&b| parece_bloque(e, b))
+}
+
+/// Un stream Flate grande que se descomprime por tandas de trozos en paralelo.
+pub struct FlateParalelo {
+    leer: LeerEn,
+    largo: u64,
+    repartir: Repartir,
+    hilos: usize,
+    trozos: Vec<Mutex<Trozo>>,
+    /// Por dónde va, en bits, y los últimos bytes que han salido.
+    bit: u64,
+    ventana: Vec<u8>,
+    sal: Vec<u8>,
+    pos: usize,
+    acabado: bool,
+    /// Tandas seguidas que no han compensado.
+    malas: u32,
+    serie: Option<Flate<Resto>>,
+}
+
+/// Lo que queda de la entrada, en secuencia.
+struct Resto {
+    leer: LeerEn,
+    pos: u64,
+    largo: u64,
+}
+
+impl Origen for Resto {
+    fn leer(&mut self, buf: &mut [u8]) -> Result<usize, ErrorFiltro> {
+        let n = (self.largo - self.pos).min(buf.len() as u64) as usize;
+        let n = if n == 0 { 0 } else { (self.leer)(self.pos, &mut buf[..n]) };
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl FlateParalelo {
+    /// `largo`: bytes comprimidos. Error si no son zlib.
+    pub fn new(leer: LeerEn, largo: u64, repartir: Repartir, hilos: usize) -> Result<FlateParalelo, ErrorFiltro> {
+        let mut c = [0; 2];
+        leer(0, &mut c);
+        Ok(FlateParalelo {
+            bit: crate::flate::cabecera_zlib(&c)? as u64 * 8,
+            leer,
+            largo,
+            repartir,
+            hilos: hilos.max(1),
+            trozos: vec![],
+            ventana: vec![],
+            sal: vec![],
+            pos: 0,
+            acabado: false,
+            malas: 0,
+            serie: None,
+        })
+    }
+
+    /// Descomprime otra tanda en `sal`.
+    fn tanda(&mut self) {
+        let base = self.bit / 8;
+        let quedan = self.largo.saturating_sub(base) as usize;
+        let por = (quedan / (2 * self.hilos)).clamp(TROZO_MINIMO, TROZO);
+        let n = quedan.div_ceil(por).clamp(1, 3 * self.hilos);
+        while self.trozos.len() < n {
+            self.trozos.push(Mutex::new(Trozo::new()));
+        }
+        let (leer, largo, bit, ventana, trozos) = (&self.leer, self.largo, self.bit, &self.ventana, &self.trozos);
+        (self.repartir)(n, &|i| {
+            let Ok(mut t) = trozos[i].lock() else { return };
+            let ini = base + (i * por) as u64;
+            let fin = (ini + por as u64).min(largo);
+            if i == 0 {
+                t.decodificar(leer, bit, fin, largo, Some(ventana));
+            } else {
+                t.decodificar(leer, ini * 8, fin, largo, None);
+            }
+        });
+        // Los que casan uno detrás de otro, con la ventana de cada uno.
+        let mut buenos: Vec<(usize, usize, Vec<u8>)> = Vec::new();
+        let mut tabla: Vec<u8> = (0..=255).collect();
+        tabla.resize(256 + VENTANA, 0);
+        let (mut total, mut i) = (0, 0);
+        let mut desmesurado = false;
+        while i < n {
+            let Ok(t) = self.trozos[i].lock() else { break };
+            if i > 0 && (t.como == Como::Nada || t.ini != self.bit) {
+                // Un bloque más largo que un trozo se salta los que caen dentro.
+                i += 1;
+                continue;
+            }
+            if t.como == Como::Desmesurado {
+                desmesurado = i == 0;
+                break;
+            }
+            let v = &self.ventana;
+            tabla[256..256 + VENTANA - v.len()].fill(0);
+            tabla[256 + VENTANA - v.len()..].copy_from_slice(v);
+            buenos.push((i, t.salida(), tabla.clone()));
+            total += t.salida();
+            self.bit = t.fin;
+            t.ventana(&tabla, &mut self.ventana);
+            if t.como == Como::Fin {
+                self.acabado = true;
+                break;
+            }
+            i += 1;
+        }
+        self.sal.resize(total, 0);
+        self.pos = 0;
+        let mut resto = &mut self.sal[..];
+        let mut partes = Vec::new();
+        for b in &buenos {
+            let (a, r) = resto.split_at_mut(b.1);
+            partes.push(Mutex::new(a));
+            resto = r;
+        }
+        let trozos = &self.trozos;
+        (self.repartir)(buenos.len(), &|k| {
+            let (i, _, tabla) = &buenos[k];
+            if let (Ok(t), Ok(mut s)) = (trozos[*i].lock(), partes[k].lock()) {
+                t.completar(tabla, &mut s);
+            }
+        });
+        let mala = n > 4 && buenos.len() * 4 < n && !self.acabado;
+        self.malas = if mala { self.malas + 1 } else { 0 };
+        if desmesurado || self.malas > 2 {
+            let resto = Resto { leer: self.leer.clone(), pos: self.bit / 8, largo: self.largo };
+            self.serie = Some(Flate::desde(resto, (self.bit % 8) as usize, &self.ventana));
+            self.trozos = vec![];
+        }
+    }
+}
+
+impl Origen for FlateParalelo {
+    fn leer(&mut self, buf: &mut [u8]) -> Result<usize, ErrorFiltro> {
+        while self.pos == self.sal.len() {
+            if let Some(s) = &mut self.serie {
+                return s.leer(buf);
+            }
+            if self.acabado || buf.is_empty() {
+                return Ok(0);
+            }
+            self.tanda();
+        }
+        let r = &self.sal[self.pos..];
+        let n = r.len().min(buf.len());
+        buf[..n].copy_from_slice(&r[..n]);
+        self.pos += n;
+        Ok(n)
+    }
+}
+
+const _: () = assert!(RESGUARDO >= 8 && MARGEN > 258 + 16);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::leer_todo;
+
+    fn paralelo(d: Vec<u8>) -> Vec<u8> {
+        let largo = d.len() as u64;
+        let leer: LeerEn = Arc::new(move |p, b| {
+            let r = &d[(p as usize).min(d.len())..];
+            let n = r.len().min(b.len());
+            b[..n].copy_from_slice(&r[..n]);
+            n
+        });
+        let repartir: Repartir = Arc::new(|n, f| {
+            std::thread::scope(|s| {
+                (0..n).for_each(|i| _ = s.spawn(move || f(i)));
+            });
+        });
+        leer_todo(&mut FlateParalelo::new(leer, largo, repartir, 4).expect("zlib"), usize::MAX).expect("paralelo")
+    }
+
+    fn texto(n: usize) -> Vec<u8> {
+        let mut x = 1u32;
+        let mut v = Vec::new();
+        while v.len() < n {
+            x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+            v.extend(format!("{} {} l ", x >> 20, x >> 28).into_bytes());
+        }
+        v
+    }
+
+    #[test]
+    fn igual_que_en_secuencia() {
+        let t = texto(12 << 20);
+        let c = miniz_oxide::deflate::compress_to_vec_zlib(&t, 6);
+        assert!(paralelo(c.clone()) == t);
+        // Cortado, lo mismo que en secuencia.
+        let c = c[..c.len() * 2 / 3].to_vec();
+        let s = leer_todo(&mut Flate::new(crate::EnMemoria::new(&c)), usize::MAX).expect("serie");
+        assert!(s.len() > 6 << 20 && t.starts_with(&s));
+        assert!(paralelo(c) == s);
+    }
+
+    #[test]
+    fn sin_bloques_que_reconocer() {
+        // Bloques fijos (nivel 1 de miniz), crudos (nivel 0) y una bomba: se sigue en secuencia.
+        let mut azar = texto(3 << 20);
+        let mut x = 9u32;
+        azar.iter_mut().for_each(|b| {
+            x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+            *b = (x >> 24) as u8;
+        });
+        for (t, nivel) in [(azar, 0), (vec![7; 300 << 20], 6), (texto(4 << 20), 1)] {
+            let c = miniz_oxide::deflate::compress_to_vec_zlib(&t, nivel);
+            assert!(paralelo(c) == t, "nivel {nivel}");
+        }
+    }
+}

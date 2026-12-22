@@ -6,7 +6,16 @@ const EXACTA: &[u8] = include_bytes!("sin_perdida.jp2");
 const APROXIMADA: &[u8] = include_bytes!("con_perdida.j2k");
 
 fn leer(d: &[u8], reduccion: u32) -> Result<Vec<u8>, filtros::ErrorFiltro> {
-    leer_todo(&mut Jpx::new(EnMemoria::new(d), ParametrosJpx { reduccion, ..Default::default() }), 1 << 24)
+    leer_todo(
+        &mut Jpx::new(
+            EnMemoria::new(d),
+            ParametrosJpx {
+                reduccion,
+                ..Default::default()
+            },
+        ),
+        1 << 24,
+    )
 }
 
 fn formula(x: usize, y: usize) -> [u8; 3] {
@@ -19,19 +28,31 @@ fn sin_perdida_sale_exacta() {
     assert_eq!((c.ancho, c.alto, c.canales, c.niveles), (75, 53, 3, 3));
     let v = leer(EXACTA, 0).expect("imagen");
     assert_eq!(v.len(), 75 * 53 * 3);
-    for (i, p) in v.chunks_exact(3).enumerate() {
-        assert_eq!(p, formula(i % 75, i / 75), "píxel {i}");
+    for (i, p) in v.as_chunks::<3>().0.iter().enumerate() {
+        assert_eq!(*p, formula(i % 75, i / 75), "píxel {i}");
     }
 }
 
 #[test]
 fn con_perdida_se_parece() {
     let v = leer(APROXIMADA, 0).expect("imagen");
-    let e: f64 = v.chunks_exact(3).enumerate().flat_map(|(i, p)| {
-        let f = formula(i % 75, i / 75);
-        (0..3).map(move |k| (p[k] as f64 - f[k] as f64).powi(2)).collect::<Vec<_>>()
-    }).sum();
-    assert!((e / v.len() as f64).sqrt() < 12.0, "error {}", (e / v.len() as f64).sqrt());
+    let e: f64 = v
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .enumerate()
+        .flat_map(|(i, p)| {
+            let f = formula(i % 75, i / 75);
+            (0..3)
+                .map(move |k| (p[k] as f64 - f[k] as f64).powi(2))
+                .collect::<Vec<_>>()
+        })
+        .sum();
+    assert!(
+        (e / v.len() as f64).sqrt() < 12.0,
+        "error {}",
+        (e / v.len() as f64).sqrt()
+    );
 }
 
 #[test]

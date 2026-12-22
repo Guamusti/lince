@@ -7,6 +7,9 @@ use filtros::{A85, Bytes, Dct, Fax, Flate, Hex, Jbig2, Jpx, Lzw, Origen, Paramet
 use crate::xref::leer_exacto;
 use crate::{Fuente, Objeto, Resultado, error};
 
+/// Nombre interno de un Flate que ya se ha aplicado: solo le falta el predictor.
+pub const FLATE_HECHO: &[u8] = b"FlateDecode hecho";
+
 /// Aplica `/Filter` y `/DecodeParms` (ya resueltos) sobre los bytes crudos de un stream.
 pub fn aplicar_filtros(
     crudo: Box<dyn Origen + Send>,
@@ -40,6 +43,8 @@ pub fn aplicar_filtros(
             Ok(if p.predictor > 1 { Box::new(Predictor::new(z, p)?) } else { z })
         };
         o = match nombre.bytes() {
+            // Ya descomprimido en paralelo por `Documento::abrir_flujo`.
+            FLATE_HECHO => predecir(o)?,
             b"FlateDecode" | b"Fl" => predecir(Box::new(Flate::new(o)))?,
             b"LZWDecode" | b"LZW" => predecir(Box::new(PorGolpes::new(Lzw::new(o, ent(b"EarlyChange", 1) != 0))))?,
             b"ASCIIHexDecode" | b"AHx" => Box::new(PorGolpes::new(Hex(Bytes::new(o)))),
