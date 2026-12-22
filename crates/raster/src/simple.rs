@@ -98,6 +98,24 @@ fn partir(lados: &[Lado]) -> Vec<Cadena> {
     v
 }
 
+/// Si dos cadenas van una detrás de otra y solo comparten el punto en que se unen. Es lo normal: al cambiar de
+/// sentido en un solo eje, en el otro cada una queda a un lado del punto. `false` si hay que mirarlo.
+fn solo_se_siguen(lados: &[Lado], contornos: &[(Punto, u32, i32)], a: &Cadena, b: &Cadena) -> bool {
+    let sigue = |a: &Cadena, b: &Cadena| {
+        let (u, v) = (&lados[a.fin - 1], &lados[b.ini]);
+        let n = contornos[u.contorno as usize].1;
+        // Las cajas solo coinciden en la recta que pasa por el punto, y el último lado de `a` sale de ella: como no
+        // cambia de sentido, `a` ya no vuelve.
+        u.contorno == v.contorno
+            && (u.k + 1 == v.k || (v.k == 0 && u.k == n - 1))
+            && (((a.x1 <= b.x0 || b.x1 <= a.x0) && u.p.x != u.q.x) || ((a.y1 <= b.y0 || b.y1 <= a.y0) && u.p.y != u.q.y))
+    };
+    // Con dos cadenas en el contorno se unen por los dos extremos.
+    let dos = lados[a.ini].contorno == lados[b.ini].contorno
+        && (a.fin - a.ini) + (b.fin - b.ini) == contornos[lados[a.ini].contorno as usize].1 as usize;
+    !dos && (sigue(a, b) || sigue(b, a))
+}
+
 /// Si dos cadenas (o partes suyas) se tocan en algo que no sea el extremo que comparten los lados seguidos.
 fn chocan(
     lados: &[Lado],
@@ -189,7 +207,7 @@ pub(crate) fn vueltas<'a>(n: usize, subs: impl Iterator<Item = &'a [Punto]>) -> 
                 return 0;
             }
             pasos -= 1;
-            if a.x0 <= b.x1 && b.x0 <= a.x1 && chocan(&lados, &contornos, (a.ini, a.fin), (b.ini, b.fin), &mut pasos) {
+            if a.x0 <= b.x1 && b.x0 <= a.x1 && !solo_se_siguen(&lados, &contornos, a, b) && chocan(&lados, &contornos, (a.ini, a.fin), (b.ini, b.fin), &mut pasos) {
                 return 0;
             }
         }
