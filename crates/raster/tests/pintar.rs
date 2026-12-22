@@ -1,6 +1,6 @@
 //! Las rutas rápidas del rasterizador contra el camino general y contra muestreo a lo bruto.
 
-use raster::{Caja, Capa, Lista, Matriz, Op, Pluma, Punto, Regla, Remate, Tinta, Trayecto, Union, cobertura_de, pintar_lista, trazar};
+use raster::{Caja, Capa, Lista, Matriz, Op, Pluma, Punto, Regla, Remate, Tinta, Trayecto, Union, Indice, cobertura_de, pintar_listas, trazar};
 
 struct Azar(u64);
 impl Azar {
@@ -203,7 +203,9 @@ fn guiones_en_rectangulo_cerrado_doblan_la_esquina() {
 fn pintar(l: &mut Lista, w: usize, h: usize) -> Capa {
     let mut c = Capa::new(0, 0, w, h).expect("capa");
     l.mirar(&|n, f| (0..n).for_each(f));
-    pintar_lista(&mut c, l, &|n, f| (0..n).for_each(f));
+    let l = std::mem::take(l);
+    let i = Indice::new(&l, 0, h);
+    pintar_listas(&mut c, &[(l, i)], &|n, f| (0..n).for_each(f));
     c
 }
 
@@ -311,6 +313,78 @@ fn escalones_dentro_de_una_fila() {
         for regla in [Regla::NoNulo, Regla::ParImpar] {
             let bruto = a_lo_bruto(&t, 9, 3, regla, 64);
             iguales(&cobertura_de(&t, 9, 3, regla), &bruto, 0.05, &format!("peine {caso}"));
+        }
+    }
+}
+
+/// Pinta un path por el camino menudo (si lo acepta) y por el normal, y los compara.
+fn menudo_y_normal(t: &Trayecto, acepta: bool, que: &str) {
+    let (mut a, mut b) = (Lista::default(), Lista::default());
+    assert_eq!(a.menudo(t, [0.0; 3], 0.75), acepta, "{que}");
+    if !acepta {
+        assert!(a.is_empty(), "{que}");
+        return;
+    }
+    let g = b.geo(t, Regla::NoNulo).expect("geo");
+    b.ops.push(Op::Pintar(g, Tinta::lisa([0.0; 3], 0.75)));
+    let (a, b) = (pintar(&mut a, 40, 40), pintar(&mut b, 40, 40));
+    let peor = a.px.iter().zip(&b.px).map(|(p, q)| (p[3] - q[3]).abs()).fold(0.0, f32::max);
+    assert!(peor < 1e-5, "{que}: {peor}");
+}
+
+#[test]
+fn menudos_igual_que_el_camino_normal() {
+    let mut z = Azar(99);
+    for _ in 0..500 {
+        // Triángulos en los dos sentidos, también asomando por los bordes.
+        let (x, y) = (z.f(-3.0, 41.0), z.f(-3.0, 41.0));
+        let t = poli(&[(x, y), (x + z.f(-2.0, 2.0), y + z.f(0.1, 2.0)), (x + z.f(-2.0, 2.0), y - z.f(0.1, 2.0))]);
+        menudo_y_normal(&t, true, "triángulo");
+    }
+    // Cóncavo, pero sin cruces: una L.
+    menudo_y_normal(&poli(&[(5.2, 5.1), (8.7, 5.1), (8.7, 6.4), (6.3, 6.4), (6.3, 8.8), (5.2, 8.8)]), true, "ele");
+    // Con cruces, con doble vuelta y demasiado grande, no.
+    menudo_y_normal(&poli(&[(5.0, 5.0), (8.0, 8.0), (8.0, 5.0), (5.0, 8.0)]), false, "lazo");
+    menudo_y_normal(&poli(&[(5.0, 5.0), (8.0, 5.0), (8.0, 8.0), (5.0, 5.0), (8.0, 5.0), (8.0, 8.0)]), false, "doble");
+    menudo_y_normal(&poli(&[(5.0, 5.0), (18.0, 5.0), (8.0, 8.0)]), false, "grande");
+    // Dos piezas sin demostrar que son simples.
+    let mut t = poli(&[(5.0, 5.0), (8.0, 5.0), (8.0, 8.0)]);
+    t.poligono([(6.0, 5.0), (9.0, 5.0), (9.0, 8.0)].map(|p| Punto::new(p.0, p.1)));
+    menudo_y_normal(&t, false, "dos piezas");
+}
+
+/// Los trazos de anillos sueltos se marcan como simples; montados, no. Tienen que cubrir lo mismo de las dos formas.
+#[test]
+fn anillos_sueltos_y_montados() {
+    let p = pluma(1.0, Remate::Plano, Union::Inglete);
+    let todo = Caja { x0: -10.0, y0: -10.0, x1: 60.0, y1: 60.0 };
+    let rects = |paso: f64, al_reves: bool| {
+        let mut t = Trayecto::new();
+        for i in 0..16 {
+            let (x, y) = (3.0 + (i % 4) as f64 * paso, 3.0 + (i / 4) as f64 * paso);
+            let mut v = [(x, y), (x + 5.3, y + 0.2), (x + 5.0, y + 5.1), (x, y + 5.0)].map(|p| Punto::new(p.0, p.1));
+            if al_reves && i % 3 == 0 {
+                v.reverse();
+            }
+            t.poligono(v);
+        }
+        t
+    };
+    for m in [Matriz::IDENTIDAD, Matriz::new(1.0, 0.0, 0.0, -1.0, 0.0, 40.0), Matriz::new(1.1, 0.2, 0.0, -0.8, 0.0, 35.0)] {
+        for (paso, sueltos) in [(8.5, true), (5.4, false)] {
+            for al_reves in [false, true] {
+                let t = rects(paso, al_reves);
+                let (mut taller, mut sal) = (Default::default(), Trayecto::new());
+                let mut en_px = Trayecto::new();
+                for (s, _) in t.subtrayectos() {
+                    en_px.poligono(s.iter().map(|&q| m.aplicar(q)));
+                }
+                trazar(&en_px, 0..en_px.subs.len(), &m, &p, &todo, &mut taller, &mut sal);
+                // Torcidos, las cajas de una fila tocan las de la siguiente.
+                assert_eq!(sal.marcado(), sueltos && m.b == 0.0, "paso {paso}, {m:?}");
+                let bruto = a_lo_bruto(&sal, 40, 40, Regla::NoNulo, 32);
+                iguales(&cobertura_de(&sal, 40, 40, Regla::NoNulo), &bruto, 0.04, "anillos");
+            }
         }
     }
 }

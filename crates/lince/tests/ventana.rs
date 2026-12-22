@@ -55,8 +55,8 @@ fn campos_y_capas() {
     // La firma no la pone el lector: se sigue dibujando.
     assert_eq!(ver(&d, &Opciones { sin_campos: true, ..Default::default() }), [false, true, true]);
     let apagadas = Some(vec![Ref { num: capa, generacion: 0 }]);
-    assert_eq!(ver(&d, &Opciones { sin_campos: false, apagadas }), [true, true, false]);
-    assert_eq!(ver(&d, &Opciones { sin_campos: false, apagadas: Some(vec![]) }), [true, true, true]);
+    assert_eq!(ver(&d, &Opciones { apagadas, ..Default::default() }), [true, true, false]);
+    assert_eq!(ver(&d, &Opciones { apagadas: Some(vec![]), ..Default::default() }), [true, true, true]);
 }
 
 #[test]

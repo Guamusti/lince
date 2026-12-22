@@ -1,0 +1,179 @@
+//! Interpretar el contenido a trozos y en paralelo tiene que dar los mismos bytes que en secuencia, también con lo que
+//! no se sabe repartir. Con un solo hilo no se reparte nada.
+
+mod comun;
+
+use std::fmt::Write;
+use std::sync::Arc;
+
+use comun::Pdf;
+use lince::{Documento, FuenteMemoria, Hilos};
+
+const LADO: usize = 200;
+
+struct Azar(u64);
+impl Azar {
+    fn hasta(&mut self, n: u64) -> u64 {
+        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (self.0 >> 33) % n
+    }
+    fn coord(&mut self) -> f64 {
+        self.hasta(200_000) as f64 / 1000.0
+    }
+}
+
+fn pdf(contenidos: &[&str]) -> Vec<u8> {
+    let mut p = Pdf::new();
+    let cat = p.reservar();
+    let pags = p.reservar();
+    let f = p.obj("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>");
+    let form = p.flujo(" /Type /XObject /Subtype /Form /BBox [0 0 30 30]", b"0 1 0 rg 0 0 20 10 re f");
+    let c: String = contenidos.iter().map(|c| format!("{} 0 R ", p.flujo_flate(c.as_bytes()))).collect();
+    let pag = p.obj(format!(
+        "<< /Type /Page /Parent {pags} 0 R /MediaBox [0 0 {LADO} {LADO}] /Contents [{c}] /Resources << /Font << /F {f} 0 R >> /XObject << /X {form} 0 R >> /ExtGState << /G << /ca 0.5 /CA 0.25 /LW 3 >> >> >> >>"
+    ));
+    p.poner(pags, format!("<< /Type /Pages /Kids [{pag} 0 R] /Count 1 >>"));
+    p.poner(cat, format!("<< /Type /Catalog /Pages {pags} 0 R >>"));
+    p.terminar(cat)
+}
+
+fn iguales(que: &str, contenidos: &[&str]) -> Vec<u8> {
+    let bytes = pdf(contenidos);
+    let con = |hilos| {
+        let d = Documento::abrir_con(Arc::new(FuenteMemoria(bytes.clone())), Arc::new(Hilos(hilos))).expect("abrir");
+        d.dibujar(1, LADO as u32).expect("dibujar").rgb
+    };
+    let (uno, varios) = (con(1), con(4));
+    assert!(uno.iter().any(|&v| v < 200), "{que}: no se ha pintado nada");
+    let peor = uno.iter().zip(&varios).map(|(a, b)| a.abs_diff(*b)).max();
+    assert_eq!(peor, Some(0), "{que}");
+    uno
+}
+
+/// Dibujos sueltos de todas clases, con el estado cambiando por el camino. Más de 1 MB.
+fn mezcla(semilla: u64, mut raro: impl FnMut(&mut Azar, &mut String, usize)) -> String {
+    let (mut z, mut s) = (Azar(semilla), String::new());
+    let mut abiertos = 0;
+    for i in 0.. {
+        if s.len() > 1_600_000 {
+            break;
+        }
+        let (x, y) = (z.coord(), z.coord());
+        let _ = match z.hasta(16) {
+            0 => write!(s, "{:.2} {:.2} 0 rg ", x / 200.0, y / 200.0),
+            1 => writeln!(s, "{:.2} G {:.1} w", x / 200.0, y / 100.0),
+            2 if abiertos < 5 => {
+                abiertos += 1;
+                writeln!(s, "q 0.99 0.01 -0.01 0.99 {:.2} {:.2} cm", x / 100.0 - 1.0, y / 100.0 - 1.0)
+            }
+            3 if abiertos > 0 => {
+                abiertos -= 1;
+                writeln!(s, "Q")
+            }
+            4 => writeln!(s, "BT /F {:.1} Tf {x} {y} Td (a \\) (b) %) Tj ET", 1.0 + y / 40.0),
+            5 => writeln!(s, "BT {x} {y} Td [(Hg) -200 <4142>] TJ ET % nota Q Q"),
+            6 => writeln!(s, "[{:.1} 2] 1 d {} J {} j", 1.0 + x / 50.0, z.hasta(3), z.hasta(3)),
+            7 => writeln!(s, "[] 0 d"),
+            8 => writeln!(s, "q {x} {y} 40 30 re W n 0.5 g 0 0 200 200 re f Q"),
+            9 => writeln!(s, "{x} {y} m {} {y} l {x} {} l b*", x + 9.0, y + 9.0),
+            10 => writeln!(s, "{x} {y} m {} {y} {x} {} {} {} c S", x + 9.0, y + 9.0, x + 5.0, y - 4.0),
+            _ => writeln!(s, "{x} {y} 1.5 {:.2} re f", y / 60.0),
+        };
+        raro(&mut z, &mut s, i);
+    }
+    s
+}
+
+#[test]
+fn estado_texto_y_recortes() {
+    let mut vistos = Vec::new();
+    for semilla in 1..4 {
+        vistos.push(iguales("mezcla", &[&mezcla(semilla, |_, _, _| {})]));
+    }
+    assert!(vistos[0] != vistos[1]);
+}
+
+#[test]
+fn lo_que_no_se_reparte_corta_la_cadena() {
+    let casos: [(&str, &str); 9] = [
+        ("formulario", "q 1 0 0 1 50 50 cm /X Do Q\n"),
+        ("contenido marcado", "/Span <</MCID 0>> BDC 3 3 20 20 re f EMC\n"),
+        ("imagen en línea", "q 20 0 0 20 9 9 cm BI /W 1 /H 1 /BPC 8 /CS /G ID \x55 EI Q\n"),
+        ("Q de más", "Q Q Q Q Q Q Q Q 1 0 0 rg\n"),
+        ("texto que recorta", "q BT /F 90 Tf 7 Tr 9 60 Td (Hola) Tj ET 0 0 200 200 re f Q\n"),
+        ("operador desconocido", "1 2 3 patata\n"),
+        ("número raro", "1-2 --3 40 40 re f 5 5 30. .5 re f\n"),
+        ("paréntesis sin cerrar", "BT (f 10 10 m ( ET Q\n"),
+        ("path sin pintar", "10 10 m 60 60 l 3 w 90 10 l S\n"),
+    ];
+    for (que, raro) in casos {
+        for cuando in [300, 9000] {
+            iguales(que, &[&mezcla(7, |_, s, i| if i == cuando { s.push_str(raro) })]);
+        }
+    }
+}
+
+#[test]
+fn partido_entre_varios_contenidos() {
+    let s = mezcla(11, |_, _, _| {});
+    let por = |c: char, n: usize| s[n..].find(c).map_or(n, |k| n + k + 1);
+    let (a, b) = (por(' ', 400_000), por('\n', 1_100_000));
+    iguales("tres trozos", &[&s[..a], &s[a..b], &s[b..]]);
+}
+
+/// Un solo path con todo dentro, que los trozos tienen que juntar.
+#[test]
+fn path_repartido_entre_trozos() {
+    let mut z = Azar(5);
+    let mut lineas = String::from("0.2 w 100 100 m\n");
+    let mut rects = String::new();
+    let mut sueltas = String::from("2 J 0.3 w\n");
+    let mut discos = String::from("1 J 0.4 w\n");
+    while lineas.len() < 1_300_000 {
+        let _ = writeln!(lineas, "{} {} l", z.coord(), z.coord());
+    }
+    while rects.len() < 1_300_000 {
+        let _ = writeln!(rects, "{} {} 0.3 0.2 re", z.coord(), z.coord());
+    }
+    while sueltas.len() < 1_300_000 {
+        let (x, y) = (z.coord(), z.coord());
+        let _ = writeln!(sueltas, "{x} {y} m {} {y} l {x} {} l h", x + 0.5, y + 0.4);
+        let _ = writeln!(discos, "{x} {y} m {x} {y} l");
+    }
+    for fin in ["f", "f*", "S", "s", "B", "h W n 0 0 200 200 re f"] {
+        iguales(fin, &[&format!("{lineas}{fin}\n 1 0 0 rg 5 5 20 20 re f")]);
+        iguales(fin, &[&format!("{rects}{fin}\n 1 0 0 rg 5 5 20 20 re f")]);
+        iguales(fin, &[&format!("{sueltas}{fin}\n 1 0 0 rg 5 5 20 20 re f")]);
+    }
+    iguales("discos", &[&format!("{discos}S")]);
+    iguales("sin pintar", &[&format!("0 0 90 90 re f {lineas}")]);
+}
+
+/// Los recortes que se olvidan en los resúmenes: muchos en el mismo nivel, sin `q`.
+#[test]
+fn recortes_encadenados() {
+    let mut s = String::new();
+    let mut i = 0;
+    while s.len() < 1_300_000 {
+        let r = 90.0 - i as f64 * 0.001;
+        let _ = write!(s, "{:.3} 100 m 100 {:.3} l {:.3} 100 l 100 {:.3} l h W n ", 100.0 - r, 100.0 + r, 100.0 + r, 100.0 - r);
+        let _ = writeln!(s, "{:.3} 0 0.5 rg 0 0 200 200 re f", (i % 100) as f64 / 100.0);
+        i += 1;
+    }
+    iguales("cebolla", &[&s]);
+}
+
+#[test]
+fn ajustes_que_se_acumulan() {
+    let mut s = String::from("/G gs 1 0 0 RG 0 0 1 rg\n");
+    let mut z = Azar(3);
+    while s.len() < 1_300_000 {
+        let i = s.len();
+        let (x, y) = (z.coord(), z.coord());
+        let _ = writeln!(s, "{x} {y} m {} {y} l S {x} {y} 0.4 0.4 re f", x + 2.0);
+        if i % 1000 < 40 {
+            let _ = writeln!(s, "1 0 0 1 0.001 0 cm /G gs {:.2} 0 0 0 k", x / 200.0);
+        }
+    }
+    iguales("gs y cm", &[&s]);
+}

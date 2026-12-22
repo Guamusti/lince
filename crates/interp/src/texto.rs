@@ -4,7 +4,7 @@ use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 use std::sync::Arc;
 
-use raster::{Caja, Matriz, Regla, Trayecto};
+use raster::{Caja, Matriz, Menudo, Mezcla, Regla, Trayecto};
 use sintaxis::{Nombre, Objeto, Resultado};
 
 use crate::contenido::Interprete;
@@ -29,6 +29,13 @@ pub struct EstadoTexto {
 impl Default for EstadoTexto {
     fn default() -> Self {
         EstadoTexto { fuente: None, tam: 0.0, letra: 0.0, palabra: 0.0, ancho: 1.0, linea: 0.0, sube: 0.0, modo: 0 }
+    }
+}
+
+impl EstadoTexto {
+    /// Si las letras se añaden al recorte.
+    pub fn recorta(&self) -> bool {
+        self.modo >= 4
     }
 }
 
@@ -66,6 +73,11 @@ pub struct Fuentes<'a> {
 impl<'a> Fuentes<'a> {
     pub fn new(cache: &'a CacheFuentes) -> Self {
         cache.aligerar();
+        Self::seguir(cache)
+    }
+
+    /// En mitad de una página.
+    pub fn seguir(cache: &'a CacheFuentes) -> Self {
         Fuentes {
             cache,
             t: Objetivo::default(),
@@ -74,6 +86,12 @@ impl<'a> Fuentes<'a> {
             por_nombre: HashMap::new(),
             ultima: None,
         }
+    }
+}
+
+impl<'a> Fuentes<'a> {
+    pub fn cache(&self) -> &'a CacheFuentes {
+        self.cache
     }
 }
 
@@ -309,8 +327,7 @@ impl Interprete<'_> {
             s.limpiar(false);
             self.cadena(&f, bytes, ver, &mut s)?;
         }
-        s.posar();
-        let r = self.pintar_texto(&mut s.t);
+        let r = self.pintar_escrito(&mut s);
         self.fuentes.escrito = s;
         r
     }
@@ -331,10 +348,37 @@ impl Interprete<'_> {
             s.limpiar(false);
             self.escribir(&f, &o, ver, &mut s)?;
         }
-        s.posar();
-        let r = self.pintar_texto(&mut s.t);
+        let r = self.pintar_escrito(&mut s);
         self.fuentes.escrito = s;
         r
+    }
+
+    fn pintar_escrito(&mut self, s: &mut Escrito) -> Resultado<()> {
+        if self.pintar_menudo(s) {
+            return self.destino.quiza(self.reparto);
+        }
+        s.posar();
+        self.pintar_texto(&mut s.t)
+    }
+
+    /// Pinta un operador en el que hay motas, si todo él ocupa unos pocos píxeles y es de un color liso.
+    fn pintar_menudo(&mut self, s: &mut Escrito) -> bool {
+        let e = &self.estado;
+        let c = &e.relleno;
+        if e.mascara.is_some() || e.mezcla != Mezcla::Normal || c.patron.is_some() || c.espacio.es_nada() {
+            return false;
+        }
+        s.t.terminar();
+        // Las letras no se montan: si además cada una es simple, las áreas se suman.
+        let Some(mut m) = s.caja.as_ref().filter(|_| s.t.marcado()).and_then(Menudo::new) else { return false };
+        for (c, area) in &s.motas {
+            m.mota(c.x0, c.y0, *area);
+        }
+        for (k, (p, _)) in s.t.subtrayectos().enumerate() {
+            m.contorno(p, s.t.vueltas(k) as f64);
+        }
+        m.pintar(&mut self.destino.lista, c.rgb, e.alfa_relleno);
+        true
     }
 
     fn pintar_texto(&mut self, t: &mut Trayecto) -> Resultado<()> {

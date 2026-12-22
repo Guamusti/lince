@@ -134,8 +134,18 @@ pub enum Op {
     Pintar(Geo, Tinta),
     /// Discos de menos de un píxel, cada uno una pintura aparte: rango en `discos`, y radio.
     Discos(u32, u32, f32, Tinta),
+    /// Pinturas que caben en un píxel, cada una aparte: rango en `motas`.
+    Motas(u32, u32, Tinta),
     Grupo(Box<Grupo>),
     Patron(Box<RellenoPatron>),
+}
+
+/// Algo que cae entero en un píxel: cuál, y qué parte de él cubre.
+#[derive(Debug, Clone, Copy)]
+pub struct Mota {
+    pub x: u32,
+    pub y: u32,
+    pub cubre: f32,
 }
 
 #[derive(Default)]
@@ -146,6 +156,7 @@ pub struct Lista {
     /// Por cada uno de `fines`, sus vueltas si va marcado como simple. Lo que falte, 0.
     pub vueltas: Vec<i8>,
     pub discos: Vec<[f32; 2]>,
+    pub motas: Vec<Mota>,
     /// Si contiene algo atado a los píxeles (grupos, texturas): no se puede repetir transformada.
     pub fija: bool,
     /// Si algún modo de fusión no es Normal.
@@ -167,7 +178,7 @@ const TOPE_PERDIDO: usize = 1 << 13;
 const TOPE_SIMPLE: usize = 1 << 14;
 
 /// Si los puntos forman un polígono convexo (o degenerado sin cruces).
-fn es_convexo(p: &[Punto]) -> bool {
+pub(crate) fn es_convexo(p: &[Punto]) -> bool {
     let n = p.len();
     if n < 3 {
         return true;
@@ -373,7 +384,7 @@ impl Lista {
 
     /// Bytes que ocupa, más o menos.
     pub fn peso(&self) -> usize {
-        self.ops.len() * size_of::<Op>() + self.pts.len() * 16 + self.fines.len() * 4 + self.discos.len() * 8 + self.dudosos.len() * 12 + self.anidado
+        self.ops.len() * size_of::<Op>() + self.pts.len() * 16 + self.fines.len() * 4 + (self.discos.len() + self.dudosos.len() + self.motas.len()) * 12 + self.anidado
     }
 
     pub fn vaciar(&mut self) {
@@ -382,6 +393,7 @@ impl Lista {
         self.fines.clear();
         self.vueltas.clear();
         self.discos.clear();
+        self.motas.clear();
         self.dudosos.clear();
         self.anidado = 0;
     }

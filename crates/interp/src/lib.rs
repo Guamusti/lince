@@ -13,6 +13,7 @@ mod objetos;
 mod sombreado;
 mod texto;
 mod textura;
+mod trozos;
 
 pub use contenido::{Avisos, Opciones, dibujar_pagina};
 pub use fuente::CacheFuentes;

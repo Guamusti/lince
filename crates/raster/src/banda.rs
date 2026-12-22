@@ -3,7 +3,7 @@
 use std::sync::{Arc, Mutex};
 
 use crate::cobertura::Escaner;
-use crate::lista::{Capa, Celda, EnTabla, Extra, Forma, Geo, Grupo, Lista, Op, RellenoPatron, Tinta};
+use crate::lista::{Mota, Capa, Celda, EnTabla, Extra, Forma, Geo, Grupo, Lista, Op, RellenoPatron, Tinta};
 use crate::mezcla::{Px, componer, normal};
 use crate::recorte::{Corte, Libres, Nivel, Tmp};
 use crate::tabla::{Rejilla, Tabla, Tabulado};
@@ -337,6 +337,23 @@ impl<'a> Banda<'a> {
             self.fila(t, v.1 + f, v.0 + x, c, tinta)
         });
         t.esc = esc;
+    }
+
+    fn motas(&mut self, motas: &[Mota], tinta: &Tinta) {
+        let (x0, y0, x1, y1) = self.ventana();
+        for m in motas {
+            let (x, y) = ((m.x as usize).wrapping_sub(self.x0), (m.y as usize).wrapping_sub(self.y0));
+            if x < x0 || y < y0 || x >= x1 || y >= y1 {
+                continue;
+            }
+            let (e0, e1) = self.filas(y);
+            if x >= e0 && x < e1 {
+                if self.pend[y].is_some() {
+                    self.volcar(y);
+                }
+                normal(&mut self.px[y * self.ancho + x], tinta.rgb, m.cubre * tinta.alfa);
+            }
+        }
     }
 
     fn discos(&mut self, pts: &[[f32; 2]], r: f32, tinta: &Tinta) {
@@ -678,6 +695,25 @@ impl<'a> Banda<'a> {
         }
     }
 
+    /// Ejecuta en orden las operaciones que tocan la banda `k` del lienzo.
+    fn ejecutar_banda(&mut self, t: &mut Taller, listas: Listas, k: usize) {
+        for (lista, indice) in listas {
+            let pinta = indice.de(k);
+            let mut j = 0;
+            for e in &indice.estado {
+                let i = j;
+                while j < pinta.len() && pinta[j] < *e {
+                    j += 1;
+                }
+                if i < j {
+                    self.ejecutar(t, lista, Some(&pinta[i..j]), None);
+                }
+                self.ejecutar(t, lista, Some(std::slice::from_ref(e)), None);
+            }
+            self.ejecutar(t, lista, Some(&pinta[j..]), None);
+        }
+    }
+
     /// Ejecuta las operaciones `cuales` (o todas) con una transformación opcional.
     fn ejecutar(&mut self, t: &mut Taller, lista: &Lista, cuales: Option<&[u32]>, m: Option<&Matriz>) {
         let mut una = |b: &mut Self, op: &Op| match op {
@@ -689,6 +725,7 @@ impl<'a> Banda<'a> {
             }
             Op::Pintar(g, tinta) => b.pintar(t, lista, g, m, tinta),
             Op::Discos(i, f, r, tinta) => b.discos(&lista.discos[*i as usize..*f as usize], *r, tinta),
+            Op::Motas(i, f, tinta) => b.motas(&lista.motas[*i as usize..*f as usize], tinta),
             Op::Grupo(g) => b.grupo(t, g),
             Op::Patron(p) => b.patron(t, lista, p, m),
         };
@@ -825,6 +862,11 @@ fn filas_de(lista: &Lista, op: &Op) -> Option<(f64, f64)> {
         Op::Pintar(g, _) => Some((g.caja.y0, g.caja.y1)),
         Op::Patron(p) => Some((p.geo.caja.y0, p.geo.caja.y1)),
         Op::Grupo(g) => Some((g.y0 as f64, g.y1 as f64)),
+        Op::Motas(i, f, _) => {
+            let v = &lista.motas[*i as usize..*f as usize];
+            let (a, b) = v.iter().fold((u32::MAX, 0), |(a, b), m| (a.min(m.y), b.max(m.y)));
+            Some((a as f64, b as f64 + 0.5))
+        }
         Op::Discos(i, f, r, _) => {
             let d = &lista.discos[*i as usize..*f as usize];
             let (mut a, mut b) = (f32::INFINITY, f32::NEG_INFINITY);
@@ -837,43 +879,71 @@ fn filas_de(lista: &Lista, op: &Op) -> Option<(f64, f64)> {
     }
 }
 
-/// Las operaciones que tocan cada banda, por orden, y si alguna pinta.
-fn por_bandas(lista: &Lista, y0: usize, alto: usize) -> Vec<(Vec<u32>, bool)> {
-    let n = alto.div_ceil(FILAS);
-    let mut pinta = vec![false; n];
-    let mut rangos: Vec<(u32, u32)> = Vec::with_capacity(lista.ops.len());
-    for op in &lista.ops {
-        if let Some((a, b)) = filas_de(lista, op) {
+/// Qué operaciones de una lista tocan cada banda de un lienzo.
+#[derive(Default)]
+pub struct Indice {
+    /// Las de estado (`Guardar`, `Restaurar`, `Recortar`), que van en todas.
+    estado: Vec<u32>,
+    /// Dónde empieza en `ops` cada banda.
+    ini: Vec<u32>,
+    ops: Vec<u32>,
+}
+
+impl Indice {
+    /// `y0` y `alto`: las filas del lienzo.
+    pub fn new(lista: &Lista, y0: usize, alto: usize) -> Indice {
+        let n = alto.div_ceil(FILAS);
+        let mut estado = Vec::new();
+        let mut ini = vec![0u32; n + 2];
+        let mut rangos: Vec<(u32, u32)> = Vec::with_capacity(lista.ops.len());
+        for (i, op) in lista.ops.iter().enumerate() {
+            let Some((a, b)) = filas_de(lista, op) else {
+                estado.push(i as u32);
+                rangos.push((0, 0));
+                continue;
+            };
             let y = |v: f64| ((v - y0 as f64) / FILAS as f64).clamp(-1.0, n as f64 + 1.0);
             let a = (y(a).floor().max(0.0) as usize).min(n);
             let b = ((y(b).floor() + 1.0).max(0.0) as usize).min(n);
-            for p in &mut pinta[a..b] {
-                *p = true;
+            for c in &mut ini[a + 2..(b + 2).max(a + 2)] {
+                *c += 1;
             }
             rangos.push((a as u32, b as u32));
-        } else {
-            rangos.push((0, u32::MAX));
         }
-    }
-    let activas: Vec<usize> = (0..n).filter(|&k| pinta[k]).collect();
-    let mut v: Vec<(Vec<u32>, bool)> = (0..n).map(|k| (Vec::new(), pinta[k])).collect();
-    if activas.is_empty() {
-        return v;
-    }
-    for (i, &(a, b)) in rangos.iter().enumerate() {
-        let i = i as u32;
-        if b == u32::MAX {
-            for &k in &activas {
-                v[k].0.push(i);
-            }
-        } else {
-            for (bv, _) in &mut v[a as usize..b as usize] {
-                bv.push(i);
+        for k in 2..n + 2 {
+            ini[k] += ini[k - 1];
+        }
+        let mut ops = vec![0; ini[n + 1] as usize];
+        for (i, &(a, b)) in rangos.iter().enumerate() {
+            for k in a as usize..b as usize {
+                ops[ini[k + 1] as usize] = i as u32;
+                ini[k + 1] += 1;
             }
         }
+        ini.truncate(n + 1);
+        Indice { estado, ini, ops }
     }
-    v
+
+    /// Las que pintan en una banda.
+    fn de(&self, banda: usize) -> &[u32] {
+        match (self.ini.get(banda), self.ini.get(banda + 1)) {
+            (Some(&a), Some(&b)) => &self.ops[a as usize..b as usize],
+            _ => &[],
+        }
+    }
+
+    /// Los índices de las operaciones de estado.
+    pub fn estado(&self) -> &[u32] {
+        &self.estado
+    }
+
+    pub fn peso(&self) -> usize {
+        (self.estado.len() + self.ops.len() + self.ini.len()) * 4
+    }
 }
+
+/// Listas que se pintan una detrás de otra, con sus índices: los recortes de una siguen vigentes en la siguiente.
+pub type Listas<'a> = &'a [(Lista, Indice)];
 
 /// Los talleres libres: cada hilo reaprovecha la memoria de trabajo de una banda a otra.
 #[derive(Default)]
@@ -889,34 +959,35 @@ impl Talleres {
     }
 }
 
-/// Pinta la lista sobre la capa, por bandas.
-pub fn pintar_lista(capa: &mut Capa, lista: &Lista, reparto: Reparto) {
-    if capa.ancho == 0 || capa.alto == 0 || lista.ops.is_empty() {
+/// Pinta las listas sobre la capa, por bandas.
+pub fn pintar_listas(capa: &mut Capa, listas: Listas, reparto: Reparto) {
+    if capa.ancho == 0 || capa.alto == 0 || listas.iter().all(|l| l.0.ops.is_empty()) {
         return;
     }
-    let bandas = por_bandas(lista, capa.y0, capa.alto);
     let (ancho, x0, y0) = (capa.ancho, capa.x0, capa.y0);
     let trozos: Vec<Mutex<&mut [Px]>> = capa.px.chunks_mut(FILAS * ancho).map(Mutex::new).collect();
     let talleres = Talleres::default();
-    reparto(bandas.len(), &|i| {
+    reparto(trozos.len(), &|i| {
+        if listas.iter().all(|l| l.1.de(i).is_empty()) {
+            return;
+        }
         let Ok(mut px) = trozos[i].lock() else { return };
-        let (cuales, true) = &bandas[i] else { return };
         let alto = px.len() / ancho;
         talleres.con(|t| {
             let mut b = Banda::new(x0, y0 + i * FILAS, ancho, alto, &mut px);
-            b.ejecutar(t, lista, Some(cuales), None);
+            b.ejecutar_banda(t, listas, i);
             b.terminar(t);
         });
     });
 }
 
-/// Pinta la lista, encima de `capa` si ya hay algo, y da bytes sobre blanco: RGB con `N` = 3 y RGBA opaco
+/// Pinta las listas, encima de `capa` si ya hay algo, y da bytes sobre blanco: RGB con `N` = 3 y RGBA opaco
 /// con `N` = 4. Cada banda se pasa a bytes en cuanto está, sin guardar la página en coma flotante. `None`
 /// si no hay memoria.
 pub fn pintar_en_bytes<const N: usize>(
     capa: Option<Capa>,
     (x0, y0, ancho, alto): (usize, usize, usize, usize),
-    lista: &Lista,
+    listas: Listas,
     reparto: Reparto,
 ) -> Option<Vec<u8>> {
     let largo = ancho.checked_mul(alto)?.checked_mul(N)?;
@@ -926,14 +997,13 @@ pub fn pintar_en_bytes<const N: usize>(
     if largo == 0 {
         return Some(sal);
     }
-    let bandas = por_bandas(lista, y0, alto);
     let trozos: Vec<Mutex<&mut [u8]>> = sal.chunks_mut(FILAS * ancho * N).map(Mutex::new).collect();
     let talleres = Talleres::default();
-    reparto(bandas.len(), &|i| {
+    reparto(trozos.len(), &|i| {
         let Ok(mut sal) = trozos[i].lock() else {
             return;
         };
-        let (cuales, pinta) = &bandas[i];
+        let pinta = listas.iter().any(|l| !l.1.de(i).is_empty());
         if !pinta && capa.is_none() {
             return; // blanca
         }
@@ -945,9 +1015,9 @@ pub fn pintar_en_bytes<const N: usize>(
                 Some(c) => px.extend_from_slice(&c.px[i * FILAS * ancho..][..n]),
                 None => px.resize(n, [0.0; 4]),
             }
-            if *pinta {
+            if pinta {
                 let mut b = Banda::new(x0, y0 + i * FILAS, ancho, n / ancho, &mut px);
-                b.ejecutar(t, lista, Some(cuales), None);
+                b.ejecutar_banda(t, listas, i);
                 b.terminar(t);
             }
             for (s, p) in sal.as_chunks_mut::<N>().0.iter_mut().zip(&px) {

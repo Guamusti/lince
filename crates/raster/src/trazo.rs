@@ -67,6 +67,8 @@ struct Trazador<'a> {
     g_pts: &'a mut Vec<Punto>,
     g_suaves: &'a mut Vec<bool>,
     sal: &'a mut Trayecto,
+    /// Lo último que ha salido es un anillo sin cortes.
+    anillo: bool,
 }
 
 #[inline]
@@ -78,6 +80,43 @@ fn mas(a: Punto, b: Punto, k: f64) -> Punto {
 fn largo(dx: f64, dy: f64) -> f64 {
     let s = dx * dx + dy * dy;
     if s > 1e-200 && s < 1e200 { s.sqrt() } else { dx.hypot(dy) }
+}
+
+/// Si todos los subpaths de un trazo son anillos sueltos: entonces el trazo entero es un path simple, y no hay que
+/// buscar cruces para pintarlo. Se sabe por cómo se construyen, y porque sus cajas no se tocan.
+struct Sueltos {
+    /// Caja de los de la fila en curso y la de todos los anteriores: si vienen por filas (o por columnas), basta con
+    /// comparar cada uno con las dos. Si no, se deja de mirar.
+    fila: Caja,
+    resto: Caja,
+    por_columnas: Option<bool>,
+    hay: bool,
+}
+
+impl Sueltos {
+    /// Otro subpath, cuyo trazo ocupa `caja`.
+    fn poner(&mut self, caja: &Caja, anillo: bool) {
+        self.hay &= anillo && !caja.toca(&self.resto) && !caja.toca(&self.fila);
+        if !self.hay {
+            return;
+        }
+        if self.fila.es_vacia() {
+            self.fila = *caja;
+            return;
+        }
+        let misma_fila = caja.y0 < self.fila.y1 && caja.y1 > self.fila.y0;
+        let sigue = if *self.por_columnas.get_or_insert(!misma_fila) {
+            caja.x0 < self.fila.x1 && caja.x1 > self.fila.x0
+        } else {
+            misma_fila
+        };
+        if sigue {
+            self.fila = self.fila.unir(caja);
+        } else {
+            self.resto = self.resto.unir(&self.fila);
+            self.fila = *caja;
+        }
+    }
 }
 
 impl Trazador<'_> {
@@ -240,6 +279,7 @@ impl Trazador<'_> {
                     self.sal.poligono(self.der.iter().rev().map(|&p| v.map_or(p, |m| m.aplicar(p))));
                     self.izq.clear();
                     self.der.clear();
+                    self.anillo = true;
                 } else {
                     self.izq.push(mas(p, o, 1.0));
                     self.der.push(mas(p, o, -1.0));
@@ -481,7 +521,9 @@ pub fn trazar(
     izq.clear();
     der.clear();
     pieza.clear();
-    let mut tz = Trazador { r, esc, pluma: &pl, vuelta, visible, izq, der, pieza, g_pts, g_suaves, sal };
+    let mut tz = Trazador { r, esc, pluma: &pl, vuelta, visible, izq, der, pieza, g_pts, g_suaves, sal, anillo: false };
+    let mut sueltos = Sueltos { fila: Caja::VACIA, resto: Caja::VACIA, por_columnas: None, hay: !usa_guiones };
+    let sub0 = tz.sal.subs.len();
     for &(ini, fin, cerrado) in &t.subs[subs] {
         pts.clear();
         idx.clear();
@@ -513,8 +555,24 @@ pub fn trazar(
         if usa_guiones {
             tz.guiones(pts, &s, cerrado, &g, periodo);
         } else {
+            let ini = tz.sal.puntos.len();
+            tz.anillo = false;
             tz.sub(pts, &s, cerrado);
+            if sueltos.hay {
+                let sal = &tz.sal.puntos[ini..];
+                let mut c = Caja::VACIA;
+                sal.iter().for_each(|&p| c.meter(p));
+                // Desplazar los lados de un convexo sin que ninguno se dé la vuelta da otro convexo, dentro o fuera
+                // de él: entre los dos hay una sola vuelta.
+                let anillo = tz.anillo && !c.es_vacia() && pts.len() <= 64 && crate::lista::es_convexo(pts);
+                sueltos.poner(&c, anillo);
+            }
         }
+    }
+    if sueltos.hay {
+        // El contorno de fuera va siempre en el mismo sentido, sea cual sea el del path.
+        let n = tz.sal.subs.len();
+        tz.sal.marcar(sub0..n, if vuelta.is_some_and(|m| m.det() < 0.0) { -1 } else { 1 });
     }
     factor
 }

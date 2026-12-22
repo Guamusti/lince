@@ -11,7 +11,7 @@
 use std::sync::{Arc, Mutex};
 
 use crate::inflador::{Inflador, MARGEN, Paso, RESGUARDO, VENTANA};
-use crate::{ErrorFiltro, Flate, Origen};
+use crate::{ErrorFiltro, Flate, Origen, alargar};
 
 /// Lee a partir de una posición y dice cuántos bytes puso.
 pub type LeerEn = Arc<dyn Fn(u64, &mut [u8]) -> usize + Send + Sync>;
@@ -277,8 +277,8 @@ impl FlateParalelo {
         })
     }
 
-    /// Descomprime otra tanda en `sal`.
-    fn tanda(&mut self) {
+    /// Descomprime otra tanda en `sal` a partir de `desde`, y da cuántos bytes ha puesto.
+    fn tanda(&mut self, sal: &mut Vec<u8>, desde: usize) -> usize {
         let base = self.bit / 8;
         let quedan = self.largo.saturating_sub(base) as usize;
         let por = (quedan / (2 * self.hilos)).clamp(TROZO_MINIMO, TROZO);
@@ -327,9 +327,8 @@ impl FlateParalelo {
             }
             i += 1;
         }
-        self.sal.resize(total, 0);
-        self.pos = 0;
-        let mut resto = &mut self.sal[..];
+        alargar(sal, desde, desde + total);
+        let mut resto = &mut sal[desde..desde + total];
         let mut partes = Vec::new();
         for b in &buenos {
             let (a, r) = resto.split_at_mut(b.1);
@@ -350,6 +349,7 @@ impl FlateParalelo {
             self.serie = Some(Flate::desde(resto, (self.bit % 8) as usize, &self.ventana));
             self.trozos = vec![];
         }
+        total
     }
 }
 
@@ -362,13 +362,41 @@ impl Origen for FlateParalelo {
             if self.acabado || buf.is_empty() {
                 return Ok(0);
             }
-            self.tanda();
+            let mut sal = std::mem::take(&mut self.sal);
+            let n = self.tanda(&mut sal, 0);
+            sal.truncate(n);
+            (self.sal, self.pos) = (sal, 0);
         }
         let r = &self.sal[self.pos..];
         let n = r.len().min(buf.len());
         buf[..n].copy_from_slice(&r[..n]);
         self.pos += n;
         Ok(n)
+    }
+
+    /// Una tanda entera, directamente en `buf`.
+    fn anexar(&mut self, buf: &mut Vec<u8>, n: usize, quiere: usize) -> Result<usize, ErrorFiltro> {
+        while self.pos == self.sal.len() && self.serie.is_none() && !self.acabado {
+            let k = self.tanda(buf, n);
+            if k > 0 {
+                return Ok(k);
+            }
+        }
+        // Lo que quedara de una tanda anterior, o lo que se lea en secuencia.
+        let mut k = 0;
+        alargar(buf, n, n + quiere);
+        while k < quiere {
+            match self.leer(&mut buf[n + k..n + quiere]) {
+                Ok(0) => break,
+                Ok(l) => k += l,
+                Err(_) if k > 0 => break,
+                Err(e) => return Err(e),
+            }
+            if self.pos == self.sal.len() && self.serie.is_none() {
+                break;
+            }
+        }
+        Ok(k)
     }
 }
 

@@ -76,6 +76,10 @@ impl Trayecto {
             self.mover(p3);
             return;
         };
+        if (p1 == p0 || p1 == p3) && (p2 == p3 || p2 == p0) {
+            self.puntos.push(p3); // no se sale del segmento
+            return;
+        }
         // Fórmula de Wang: n segmentos bastan para un error ≤ TOLERANCIA.
         let (dx1, dy1) = (p0.x - 2.0 * p1.x + p2.x, p0.y - 2.0 * p1.y + p2.y);
         let (dx2, dy2) = (p1.x - 2.0 * p2.x + p3.x, p1.y - 2.0 * p2.y + p3.y);
@@ -125,6 +129,80 @@ impl Trayecto {
         self.cerrar_sub(false);
     }
 
+    /// Empieza un trozo de path que sigue a otro, cuyo punto actual es `p`. Se une a él con [`Self::unir`].
+    pub fn seguir(&mut self, p: Punto) {
+        self.vaciar();
+        self.abierto = Some(0);
+        self.puntos.push(p);
+    }
+
+    /// Deja un trozo de path como queda cuando lo que viene detrás empieza un subpath.
+    pub fn cerrar_trozo(&mut self) {
+        if let Some(ini) = self.abierto
+            && self.puntos.len() - ini == 1
+        {
+            self.puntos.pop();
+            self.abierto = None;
+        }
+        self.cerrar_sub(false);
+        self.suaves.truncate(self.puntos.len());
+    }
+
+    /// Añade el trozo de path que va detrás. Si `sigue`, empezó con [`Self::seguir`] en el punto actual de este; si
+    /// no, con un `m` o un `re`. El resultado es el del path entero hecho de una vez.
+    pub fn unir(&mut self, o: &Trayecto, sigue: bool) {
+        if o.puntos.is_empty() {
+            return;
+        }
+        let sigue = sigue && self.abierto.is_some();
+        if !sigue {
+            self.cerrar_trozo();
+        }
+        let ini = self.abierto;
+        // El primer punto del otro ya está.
+        let salta = sigue as usize;
+        let base = self.puntos.len() - salta;
+        if !o.suaves.is_empty() {
+            self.suaves.resize(base + salta, false);
+            self.suaves.extend_from_slice(o.suaves.get(salta..).unwrap_or(&[]));
+        }
+        self.puntos.extend_from_slice(&o.puntos[salta..]);
+        let desde = |i: usize| if sigue && i == 0 { ini.unwrap_or(base) } else { i + base };
+        self.subs.extend(o.subs.iter().map(|&(i, f, c)| (desde(i), f + base, c)));
+        self.abierto = o.abierto.map(desde);
+        self.vueltas.clear();
+    }
+
+    /// Se queda con el principio del trozo que va detrás, que empezó con [`Self::seguir`]: lo que sigue su
+    /// último subpath. Lo que le quede empieza un subpath.
+    pub fn completar(&mut self, o: &mut Trayecto) {
+        match o.subs.first() {
+            Some(&(_, f, c)) => {
+                let mut t = Trayecto { puntos: o.puntos[..f].to_vec(), subs: vec![(0, f, c)], ..Trayecto::default() };
+                t.suaves.extend_from_slice(&o.suaves[..f.min(o.suaves.len())]);
+                self.unir(&t, true);
+                o.subs.remove(0);
+            }
+            None => {
+                self.unir(o, true);
+                o.vaciar();
+            }
+        }
+    }
+
+    /// Añade algunos subpaths de otro path, tal cual.
+    pub fn copiar(&mut self, o: &Trayecto, subs: std::ops::Range<usize>) {
+        for &(i, f, c) in &o.subs[subs] {
+            let ini = self.puntos.len();
+            self.puntos.extend_from_slice(&o.puntos[i..f]);
+            if o.suaves.len() > i {
+                self.suaves.resize(ini, false);
+                self.suaves.extend_from_slice(&o.suaves[i..f.min(o.suaves.len())]);
+            }
+            self.subs.push((ini, self.puntos.len(), c));
+        }
+    }
+
     /// Recorre los subpaths como listas de puntos.
     pub fn subtrayectos(&self) -> impl Iterator<Item = (&[Punto], bool)> {
         self.subs.iter().map(|&(i, f, c)| (&self.puntos[i..f], c))
@@ -141,8 +219,13 @@ impl Trayecto {
         self.vueltas[subs.start.min(n)..subs.end.min(n)].fill(vueltas);
     }
 
-    pub(crate) fn vueltas(&self, sub: usize) -> i8 {
+    pub fn vueltas(&self, sub: usize) -> i8 {
         self.vueltas.get(sub).copied().unwrap_or(0)
+    }
+
+    /// Si todos los subpaths están marcados como simples.
+    pub fn marcado(&self) -> bool {
+        self.vueltas.len() >= self.subs.len() && self.vueltas.iter().all(|&v| v != 0)
     }
 
     /// Si el punto `i` es interior de una curva aplanada.

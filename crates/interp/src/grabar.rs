@@ -1,6 +1,8 @@
 //! Graba la lista de dibujo, con un tope de memoria: cuando se llena, se pinta y se sigue.
 
-use raster::{Capa, Geo, Lista, Op, Punto, Regla, Reparto, Trayecto, pintar_en_bytes, pintar_lista};
+use std::sync::Mutex;
+
+use raster::{Capa, Geo, Indice, Lista, Op, Punto, Regla, Reparto, Trayecto, pintar_en_bytes, pintar_listas};
 use sintaxis::{Error, Resultado};
 
 /// Bytes de lista a partir de los que se pinta lo grabado.
@@ -9,6 +11,11 @@ const TOPE_LISTA: usize = 96 << 20;
 /// Dónde se pinta: la página, un grupo o una celda.
 pub struct Destino {
     pub lista: Lista,
+    /// Listas ya cerradas, que van antes. Fuera de una página entera, solo mientras se pinta.
+    previas: Vec<(Lista, Indice)>,
+    peso_previas: usize,
+    /// Listas vacías, para reaprovechar su memoria.
+    pub libres: Vec<Lista>,
     /// Píxeles que ocupa: x0, y0, ancho, alto.
     pub marco: (usize, usize, usize, usize),
     /// Lo ya pintado. Se reserva al primer volcado.
@@ -16,7 +23,12 @@ pub struct Destino {
     tope: usize,
     /// La celda de un patrón no se puede volcar: no se sabe dónde caerá.
     pub celda: bool,
+    /// Un trozo de la página que se interpreta aparte: tampoco se vuelca.
+    trozo: bool,
 }
+
+/// Lo que puede pesar la lista de un trozo de página.
+const TOPE_TROZO: usize = 64 << 20;
 
 fn sin_memoria() -> Error {
     Error::new("sin memoria para el lienzo")
@@ -24,7 +36,49 @@ fn sin_memoria() -> Error {
 
 impl Destino {
     pub fn new(marco: (usize, usize, usize, usize)) -> Self {
-        Self { lista: Lista::default(), marco, capa: None, tope: TOPE_LISTA, celda: false }
+        Self {
+            lista: Lista::default(),
+            previas: Vec::new(),
+            peso_previas: 0,
+            libres: Vec::new(),
+            marco,
+            capa: None,
+            tope: TOPE_LISTA,
+            celda: false,
+            trozo: false,
+        }
+    }
+
+    /// Para un trozo de la página, que graba en `lista`.
+    pub fn trozo(marco: (usize, usize, usize, usize), lista: Lista) -> Self {
+        Self { lista, trozo: true, tope: TOPE_TROZO, ..Self::new(marco) }
+    }
+
+    /// Cierra la lista en curso y la pone con las ya cerradas.
+    fn cerrar(&mut self, reparto: Reparto) {
+        if !self.lista.is_empty() {
+            self.lista.mirar(reparto);
+            let i = Indice::new(&self.lista, self.marco.1, self.marco.3);
+            let nueva = Lista { fija: self.lista.fija, funde: self.lista.funde, ..self.libres.pop().unwrap_or_default() };
+            let l = std::mem::replace(&mut self.lista, nueva);
+            self.poner(l, i);
+        }
+    }
+
+    fn poner(&mut self, l: Lista, i: Indice) {
+        self.peso_previas += l.peso() + i.peso();
+        self.previas.push((l, i));
+    }
+
+    /// Añade una lista hecha aparte, ya mirada, y pinta si se junta demasiado.
+    pub fn anexar(&mut self, l: Lista, i: Indice, reparto: Reparto) -> Resultado<()> {
+        if l.is_empty() {
+            self.libres.push(l);
+            return Ok(());
+        }
+        self.cerrar(reparto);
+        self.poner(l, i);
+        if self.peso_previas < self.tope { Ok(()) } else { self.volcar(reparto) }
     }
 
     /// Añade una operación; si la lista pesa demasiado, la pinta.
@@ -37,59 +91,77 @@ impl Destino {
         Ok(())
     }
 
+    /// Mira de vez en cuando si la lista pesa demasiado, después de añadir una operación por otro camino.
+    #[inline]
+    pub fn quiza(&mut self, reparto: Reparto) -> Resultado<()> {
+        if self.lista.motas.len().is_multiple_of(256) { self.revisar(reparto) } else { Ok(()) }
+    }
+
     #[cold]
     pub fn revisar(&mut self, reparto: Reparto) -> Resultado<()> {
-        if self.lista.peso() < self.tope {
+        if self.lista.peso() + self.peso_previas < self.tope {
             return Ok(());
         }
         if self.celda {
             return Err(Error::new("la celda de un patrón pesa demasiado"));
+        }
+        if self.trozo {
+            return Err(Error::new("el trozo de página pesa demasiado"));
         }
         self.volcar(reparto)
     }
 
     /// Pinta lo grabado y deja la lista vacía, salvo los recortes vigentes, que se vuelven a poner.
     pub fn volcar(&mut self, reparto: Reparto) -> Resultado<()> {
-        let mut vigentes: Vec<Option<Geo>> = Vec::new(); // None es un Guardar
-        for op in &self.lista.ops {
+        let mut vigentes: Vec<Option<(&Lista, Geo)>> = Vec::new(); // None es un Guardar
+        let estado = self.previas.iter().flat_map(|(l, i)| i.estado().iter().map(move |&i| (l, &l.ops[i as usize])));
+        for (l, op) in estado.chain(self.lista.ops.iter().map(|o| (&self.lista, o))) {
             match op {
                 Op::Guardar => vigentes.push(None),
                 Op::Restaurar => while let Some(Some(_)) = vigentes.pop() {},
-                Op::Recortar(g) => vigentes.push(Some(*g)),
+                Op::Recortar(g) => vigentes.push(Some((l, *g))),
                 _ => {}
             }
         }
         // Muchos recortes encadenados: volcar no liberaría casi nada. Se amplía el tope.
         let peso: usize =
-            vigentes.iter().flatten().map(|g| 120 + 16 * self.lista.subs(g).map(<[Punto]>::len).sum::<usize>()).sum();
+            vigentes.iter().flatten().map(|(l, g)| 120 + 16 * l.subs(g).map(<[Punto]>::len).sum::<usize>()).sum();
         if peso > self.tope / 4 && self.tope < 4 << 30 {
             self.tope *= 2;
             return Ok(());
-        }
-        let (x, y, w, h) = self.marco;
-        if self.capa.is_none() {
-            self.capa = Some(Capa::new(x, y, w, h).ok_or_else(sin_memoria)?);
-        }
-        self.lista.mirar(reparto);
-        if let Some(c) = &mut self.capa {
-            pintar_lista(c, &self.lista, reparto);
         }
         let mut nueva = Lista { fija: self.lista.fija, funde: self.lista.funde, ..Lista::default() };
         let mut t = Trayecto::new();
         for v in &vigentes {
             match v {
                 None => nueva.ops.push(Op::Guardar),
-                Some(g) => {
+                Some((l, g)) => {
                     t.vaciar();
-                    for s in self.lista.subs(g) {
+                    for s in l.subs(g) {
                         t.poligono(s.iter().copied());
                     }
                     grabar_recorte(&mut nueva, &t, g.regla);
                 }
             }
         }
-        // Se reaprovecha la memoria de la lista.
-        self.lista.vaciar();
+        let (x, y, w, h) = self.marco;
+        if self.capa.is_none() {
+            self.capa = Some(Capa::new(x, y, w, h).ok_or_else(sin_memoria)?);
+        }
+        self.cerrar(reparto);
+        if let Some(c) = &mut self.capa {
+            pintar_listas(c, &self.previas, reparto);
+        }
+        // Se reaprovecha la memoria de las listas.
+        let usadas: Vec<_> = self.previas.drain(..).map(|p| Mutex::new(p.0)).collect();
+        reparto(usadas.len(), &|i| {
+            if let Ok(mut l) = usadas[i].lock() {
+                l.vaciar();
+            }
+        });
+        self.libres.extend(usadas.into_iter().filter_map(|l| l.into_inner().ok()));
+        self.peso_previas = 0;
+        self.lista = Lista { fija: self.lista.fija, funde: self.lista.funde, ..self.libres.pop().unwrap_or_default() };
         self.lista.ops.append(&mut nueva.ops);
         self.lista.pts.append(&mut nueva.pts);
         self.lista.fines.append(&mut nueva.fines);
@@ -104,15 +176,15 @@ impl Destino {
             Some(c) => c,
             None => Capa::new(x, y, w, h).ok_or_else(sin_memoria)?,
         };
-        self.lista.mirar(reparto);
-        pintar_lista(&mut c, &self.lista, reparto);
+        self.cerrar(reparto);
+        pintar_listas(&mut c, &self.previas, reparto);
         Ok(c)
     }
 
     /// Termina y da la página en bytes sobre blanco: RGB (`N` = 3) o RGBA (`N` = 4).
     pub fn bytes<const N: usize>(mut self, reparto: Reparto) -> Resultado<Vec<u8>> {
-        self.lista.mirar(reparto);
-        pintar_en_bytes::<N>(self.capa, self.marco, &self.lista, reparto).ok_or_else(sin_memoria)
+        self.cerrar(reparto);
+        pintar_en_bytes::<N>(self.capa, self.marco, &self.previas, reparto).ok_or_else(sin_memoria)
     }
 }
 

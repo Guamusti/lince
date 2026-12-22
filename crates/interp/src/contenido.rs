@@ -23,7 +23,7 @@ const TOPE_Q: usize = 1 << 16;
 /// Operandos máximos acumulados antes de un operador (los de más se descartan).
 const TOPE_OPERANDOS: usize = 1 << 16;
 /// Subpaths que se trazan de una vez: un path con más se traza por trozos (si es opaco).
-const SUBS_TRAZO: usize = 4096;
+pub const SUBS_TRAZO: usize = 4096;
 
 /// Bytes de una imagen en línea ya decodificada.
 const TOPE_EN_LINEA: usize = 256 << 20;
@@ -43,6 +43,17 @@ pub struct Contenidos<'a> {
 impl<'a> Contenidos<'a> {
     pub fn new(doc: &'a Documento, flujos: Vec<Flujo>) -> Self {
         Contenidos { doc, flujos, siguiente: 0, actual: None, roto: false }
+    }
+
+    /// Abre el stream que sigue. `false` si no hay más.
+    fn abrir_siguiente(&mut self) -> bool {
+        let Some(f) = self.flujos.get(self.siguiente) else { return false };
+        self.siguiente += 1;
+        match self.doc.abrir_flujo(f) {
+            Ok(o) => self.actual = Some(o),
+            Err(_) => self.roto = true,
+        }
+        true
     }
 }
 
@@ -64,13 +75,38 @@ impl Origen for Contenidos<'_> {
                     return Ok(1);
                 }
             }
-            let Some(f) = self.flujos.get(self.siguiente) else { return Ok(0) };
-            self.siguiente += 1;
-            match self.doc.abrir_flujo(f) {
-                Ok(o) => self.actual = Some(o),
-                Err(_) => self.roto = true,
+            if !self.abrir_siguiente() {
+                return Ok(0);
             }
         }
+    }
+
+    fn anexar(&mut self, buf: &mut Vec<u8>, n: usize, quiere: usize) -> Result<usize, ErrorFiltro> {
+        let mut k = 0;
+        while k < quiere {
+            if let Some(o) = self.actual.as_mut() {
+                match o.anexar(buf, n + k, quiere - k) {
+                    Ok(l) if l > 0 => {
+                        k += l;
+                        continue;
+                    }
+                    Ok(_) => {}
+                    Err(_) => self.roto = true,
+                }
+                self.actual = None;
+                if self.siguiente < self.flujos.len() {
+                    if buf.len() == n + k {
+                        buf.push(0);
+                    }
+                    buf[n + k] = b'\n';
+                    k += 1;
+                }
+            }
+            if !self.abrir_siguiente() {
+                break;
+            }
+        }
+        Ok(k)
     }
 }
 
@@ -192,6 +228,16 @@ impl Operandos {
     }
 }
 
+/// Lo que hace el primer operador que pinta en un trozo de página.
+pub enum Cabecera {
+    /// Nada especial.
+    No,
+    /// Pinta un path que empezó en un trozo anterior: hay que apartarlo.
+    Espera,
+    /// Apartado: lo que este trozo añade al path, cómo se pinta y el estado de entonces.
+    Hecha(Trayecto, Option<Regla>, bool, Box<Estado>),
+}
+
 pub struct Interprete<'a> {
     pub doc: &'a Documento,
     pub reparto: Reparto<'a>,
@@ -218,10 +264,14 @@ pub struct Interprete<'a> {
     /// Memoria de los trazos, que se reaprovecha.
     taller: (Taller, Trayecto),
     pub ocultos: Arc<Ocultos>,
+    /// Si se interpreta un trozo de la página, qué pasa con el path que venía a medias.
+    pub cabecera: Cabecera,
+    /// Tareas que `reparto` puede llevar a la vez.
+    pub hilos: usize,
     /// Contenido marcado abierto: si cada uno esconde lo que lleva dentro.
     marcas: Vec<bool>,
     /// Caché de `self.marcas.contains(&true)` para no recorrer `marcas` en cada operador.
-    oculta: bool,
+    pub oculta: bool,
     pub avisos: Avisos,
 }
 
@@ -235,11 +285,25 @@ impl<'a> Interprete<'a> {
         alto: usize,
     ) -> Self {
         let visible = Caja::new(0.0, 0.0, ancho as f64, alto as f64);
+        let destino = Destino::new((0, 0, ancho, alto));
+        let ocultos = Arc::new(Ocultos::cargar(doc));
+        Self::con(doc, Fuentes::new(fuentes), reparto, destino, Estado::new(base, visible), base, ocultos)
+    }
+
+    pub fn con(
+        doc: &'a Documento,
+        fuentes: Fuentes<'a>,
+        reparto: Reparto<'a>,
+        destino: Destino,
+        estado: Estado,
+        base: Matriz,
+        ocultos: Arc<Ocultos>,
+    ) -> Self {
         Self {
             doc,
             reparto,
-            destino: Destino::new((0, 0, ancho, alto)),
-            estado: Estado::new(base, visible),
+            destino,
+            estado,
             pila: Vec::new(),
             grabado: false,
             q_perdidos: 0,
@@ -252,9 +316,11 @@ impl<'a> Interprete<'a> {
             activos: Vec::new(),
             sin_color: false,
             cache: Cache::default(),
-            fuentes: Fuentes::new(fuentes),
+            fuentes,
             taller: Default::default(),
-            ocultos: Arc::new(Ocultos::cargar(doc)),
+            ocultos,
+            cabecera: Cabecera::No,
+            hilos: 1,
             marcas: Vec::new(),
             oculta: false,
             avisos: Avisos::new(),
@@ -320,6 +386,10 @@ impl<'a> Interprete<'a> {
             return Ok(());
         }
         let rgb = c.rgb;
+        let lisa = e.mezcla == Mezcla::Normal && e.mascara.is_none();
+        if lisa && !self.destino.celda && self.destino.lista.menudo(t, rgb, alfa) {
+            return self.destino.quiza(self.reparto);
+        }
         let extra = if e.mezcla != Mezcla::Normal || e.mascara.is_some() {
             let mezcla = e.mezcla;
             if e.mascara.is_some() {
@@ -362,21 +432,29 @@ impl<'a> Interprete<'a> {
         let n = l.discos.len() as u32;
         l.discos.push([c.x as f32, c.y as f32]);
         // Con la misma tinta que el anterior, va en la misma operación.
-        if let Some(Op::Discos(_, f, r2, ti)) = l.ops.last_mut()
+        if let Some(Op::Discos(i, f, r2, ti)) = l.ops.last_mut()
             && *f == n
+            && n - *i < 1024
             && *r2 == r as f32
             && ti.rgb == e.trazo.rgb
             && ti.alfa == e.alfa_trazo
         {
             *f += 1;
-            if n.is_multiple_of(1 << 16) {
-                self.destino.revisar(self.reparto)?;
-            }
             return Ok(true);
         }
         let tinta = Tinta::lisa(e.trazo.rgb, e.alfa_trazo);
         self.destino.op(Op::Discos(n, n + 1, r as f32, tinta), self.reparto)?;
         Ok(true)
+    }
+
+    /// Si pintar dos veces en el mismo sitio con el color de trazo es como pintar una.
+    pub fn trazo_simple(&self) -> bool {
+        let e = &self.estado;
+        e.alfa_trazo >= 1.0
+            && e.mascara.is_none()
+            && e.mezcla == Mezcla::Normal
+            && e.trazo.patron.is_none()
+            && !e.trazo.espacio.es_nada()
     }
 
     pub fn trazar_path(&mut self, t: &Trayecto) -> Resultado<()> {
@@ -391,9 +469,8 @@ impl<'a> Interprete<'a> {
         if !t.caja().crecer(margen).toca(&e.visible) {
             return Ok(());
         }
-        let simple = e.alfa_trazo >= 1.0 && e.mascara.is_none() && e.mezcla == Mezcla::Normal && e.trazo.patron.is_none();
         // Un path opaco con muchísimos subpaths se puede trazar por trozos: la unión es la misma.
-        let paso = if simple { SUBS_TRAZO } else { usize::MAX };
+        let paso = if self.trazo_simple() { SUBS_TRAZO } else { usize::MAX };
         let mut i = 0;
         let (mut taller, mut poli) = std::mem::take(&mut self.taller);
         while i < t.subs.len() {
@@ -475,7 +552,12 @@ impl<'a> Interprete<'a> {
     }
 
     /// Termina el path en curso: lo rellena, lo traza y aplica el recorte pendiente.
-    fn pintar(&mut self, relleno: Option<Regla>, trazo: bool) -> Resultado<()> {
+    pub fn pintar(&mut self, relleno: Option<Regla>, trazo: bool) -> Resultado<()> {
+        if let Cabecera::Espera = self.cabecera {
+            let t = std::mem::take(&mut self.trayecto);
+            self.cabecera = Cabecera::Hecha(t, relleno, trazo, Box::new(self.estado.clone()));
+            return Ok(());
+        }
         if relleno.is_none()
             && trazo
             && self.recorte.is_none()
@@ -758,7 +840,7 @@ impl<'a> Interprete<'a> {
     }
 
     /// Ejecuta un content stream hasta el final o hasta el primer error de sintaxis.
-    fn ejecutar_lector<O: Origen>(&mut self, lector: Lector<O>) -> Resultado<O> {
+    pub fn ejecutar_lector<O: Origen>(&mut self, lector: Lector<O>) -> Resultado<O> {
         let mut p = Parser::new(Lexer::new(lector), false);
         loop {
             if !p.hay_vista() {
@@ -1074,7 +1156,7 @@ impl<'a> Interprete<'a> {
 }
 
 /// 0 = regular, 1 = blanco, 2 = delimitador.
-const CLASE: [u8; 256] = {
+pub const CLASE: [u8; 256] = {
     let mut t = [0u8; 256];
     t[b' ' as usize] = 1;
     t[b'\n' as usize] = 1;
@@ -1101,7 +1183,7 @@ fn es_blanco(c: u8) -> bool {
 }
 
 #[inline]
-fn es_regular(c: u8) -> bool {
+pub fn es_regular(c: u8) -> bool {
     CLASE[c as usize] == 0
 }
 
@@ -1111,7 +1193,7 @@ const POTENCIAS: [f64; 19] =
 /// Un número sin rarezas al principio de `v` y su longitud. Con menos de 2^53 en las cifras, dividir
 /// por la potencia de diez redondea igual que un análisis decimal exacto.
 #[inline]
-fn numero(v: &[u8]) -> Option<(f64, usize)> {
+pub fn numero(v: &[u8]) -> Option<(f64, usize)> {
     let b0 = v[0];
     let neg = b0 == b'-';
     let mut i = (neg || b0 == b'+') as usize;
@@ -1160,6 +1242,9 @@ pub struct Opciones {
     pub sin_campos: bool,
     /// Capas apagadas, en vez de las que diga el documento.
     pub apagadas: Option<Vec<Ref>>,
+    /// Tareas que `reparto` puede llevar a la vez: lo pone `lince` según su ejecutor. Con 0 o 1, el contenido se
+    /// interpreta en secuencia.
+    pub hilos: usize,
 }
 
 /// Dibuja el contenido de una página en `ancho` × `alto` píxeles, con `base` como matriz de usuario a
@@ -1184,7 +1269,8 @@ pub fn dibujar_pagina<const N: usize>(
     if let Some(v) = &opciones.apagadas {
         it.ocultos = Arc::new(Ocultos::fijas(v));
     }
-    let origen = it.ejecutar_origen(origen)?;
+    it.hilos = opciones.hilos;
+    let origen = it.ejecutar_pagina(origen)?;
     it.cerrar_pila(0)?;
     if let Some(d) = dic.como_dic().filter(|d| d.contiene(b"Annots")) {
         // El contenido puede haber dejado cualquier estado: se empieza de cero, sin sus recortes.

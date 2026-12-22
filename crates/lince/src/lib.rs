@@ -177,7 +177,8 @@ impl Documento {
         o: &Opciones,
     ) -> Resultado<(Vec<u8>, Avisos)> {
         let reparto = |n: usize, f: &(dyn Fn(usize) + Sync)| self.ejecutor.para_cada(n, f);
-        interp::dibujar_pagina::<N>(&self.doc, &self.fuentes, p, m, w as usize, h as usize, o, &reparto)
+        let o = Opciones { hilos: self.ejecutor.hilos(), ..o.clone() };
+        interp::dibujar_pagina::<N>(&self.doc, &self.fuentes, p, m, w as usize, h as usize, &o, &reparto)
     }
 }
 

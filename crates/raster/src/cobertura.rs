@@ -111,7 +111,7 @@ pub struct Escaner {
 /// (con signo) dentro de una fila. `w` es el ancho; lo de la izquierda cuenta entero y lo de la
 /// derecha, nada. Actualiza el rango de celdas tocadas.
 #[inline]
-fn sumar(acc: &mut [f64], w: usize, r: &mut (usize, usize), xa: f64, xb: f64, d: f64) {
+pub(crate) fn sumar(acc: &mut [f64], w: usize, r: &mut (usize, usize), xa: f64, xb: f64, d: f64) {
     let (l, h) = if xa <= xb { (xa, xb) } else { (xb, xa) };
     let wf = w as f64;
     if l >= wf {

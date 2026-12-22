@@ -10,6 +10,7 @@ use crate::{Punto, Trayecto};
 /// costar más que lo que ahorra.
 const PASOS: usize = 32;
 
+#[derive(Clone, Copy)]
 struct Lado {
     p: Punto,
     q: Punto,
@@ -32,6 +33,30 @@ fn se_tocan(a: &Lado, b: &Lado) -> bool {
     let (u, v) = (giro(b.p, b.q, a.p), giro(b.p, b.q, a.q));
     // Todo lo dudoso cuenta como contacto: solo se pierde velocidad.
     !(s * t > 0.0 || u * v > 0.0)
+}
+
+/// Si un solo contorno de pocos puntos es simple. Mira todos los pares de lados, sin reservar memoria.
+pub(crate) fn simple_corto(pts: &[Punto]) -> bool {
+    const TOPE: usize = 24;
+    let Some(&u) = pts.last().filter(|_| pts.len() <= TOPE) else { return false };
+    let mut lados = [Lado { p: u, q: u, contorno: 0, k: 0 }; TOPE];
+    let (mut n, mut a) = (0, u);
+    for &b in pts {
+        if a != b {
+            (lados[n].p, lados[n].q) = (a, b);
+            n += 1;
+        }
+        a = b;
+    }
+    let lados = &lados[..n];
+    n > 2
+        && lados.iter().enumerate().all(|(i, a)| {
+            let b = &lados[(i + 1) % n];
+            let (u, v) = (Punto::new(a.q.x - a.p.x, a.q.y - a.p.y), Punto::new(b.q.x - b.p.x, b.q.y - b.p.y));
+            // Seguidos: solo se tocan más si uno vuelve sobre el otro.
+            let vuelve = u.x * v.y == u.y * v.x && u.x * v.x + u.y * v.y < 0.0;
+            !vuelve && lados[i + 1..].iter().enumerate().all(|(j, b)| j == 0 || (i == 0 && i + 1 + j == n - 1) || !se_tocan(a, b))
+        })
 }
 
 /// Las vueltas (+1 o -1) que tiene todo lo que encierra un path simple, contadas como en el escáner: +1 por

@@ -57,17 +57,52 @@ impl std::error::Error for ErrorFiltro {}
 pub trait Origen {
     /// Llena `buf` con los bytes siguientes y dice cuántos ha puesto. `Ok(0)` significa fin.
     fn leer(&mut self, buf: &mut [u8]) -> Result<usize, ErrorFiltro>;
+
+    /// Pone los bytes siguientes en `buf` a partir de `n`, alargándolo si hace falta, y dice cuántos: al menos
+    /// uno si quedan, unos `quiere` si se puede, y más si salen de una vez.
+    fn anexar(&mut self, buf: &mut Vec<u8>, n: usize, quiere: usize) -> Result<usize, ErrorFiltro> {
+        alargar(buf, n, n + quiere);
+        let mut k = 0;
+        while k < quiere {
+            match self.leer(&mut buf[n + k..n + quiere]) {
+                Ok(0) => break,
+                Ok(l) => k += l,
+                // Lo leído vale; el error saldrá otra vez en la siguiente.
+                Err(_) if k > 0 => break,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(k)
+    }
 }
 
 impl<O: Origen + ?Sized> Origen for Box<O> {
     fn leer(&mut self, buf: &mut [u8]) -> Result<usize, ErrorFiltro> {
         (**self).leer(buf)
     }
+    fn anexar(&mut self, buf: &mut Vec<u8>, n: usize, quiere: usize) -> Result<usize, ErrorFiltro> {
+        (**self).anexar(buf, n, quiere)
+    }
 }
 
 impl<O: Origen + ?Sized> Origen for &mut O {
     fn leer(&mut self, buf: &mut [u8]) -> Result<usize, ErrorFiltro> {
         (**self).leer(buf)
+    }
+    fn anexar(&mut self, buf: &mut Vec<u8>, n: usize, quiere: usize) -> Result<usize, ErrorFiltro> {
+        (**self).anexar(buf, n, quiere)
+    }
+}
+
+/// Alarga un búfer hasta `largo` bytes por lo menos. Solo conserva los `n` primeros.
+fn alargar(buf: &mut Vec<u8>, n: usize, largo: usize) {
+    if buf.capacity() < largo {
+        // La memoria recién pedida ya viene a cero, y así no se copia lo que no vale.
+        let mut nuevo = vec![0; largo + largo / 4];
+        nuevo[..n].copy_from_slice(&buf[..n]);
+        *buf = nuevo;
+    } else if buf.len() < largo {
+        buf.resize(largo, 0);
     }
 }
 
