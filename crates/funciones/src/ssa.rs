@@ -8,11 +8,11 @@
 //! - **enteros pequeños**: todo exacto en f32, con el doble de puntos por registro;
 //! - **el resto**, en f64.
 
-use std::collections::HashMap;
 use std::ops::Range;
 
 use crate::bucle::{self, Bucle};
 use crate::maquina::Real;
+use crate::mezcla::Tabla;
 use crate::num::{Op, escalar};
 
 pub use crate::maquina::{Codigo, Codigo32, Reparto};
@@ -85,9 +85,9 @@ impl Info {
 pub struct Grafo {
     pub nodos: Vec<Nodo>,
     info: Vec<Info>,
-    ya: HashMap<Nodo, u32>,
+    ya: Tabla<Nodo, u32>,
     ctes: Vec<f64>,
-    ya_ctes: HashMap<u64, u32>,
+    ya_ctes: std::collections::HashMap<u64, u32>,
     entradas: Vec<Info>,
 }
 
@@ -103,9 +103,9 @@ impl Grafo {
         Grafo {
             nodos: Vec::new(),
             info: Vec::new(),
-            ya: HashMap::new(),
+            ya: Tabla::default(),
             ctes: Vec::new(),
-            ya_ctes: HashMap::new(),
+            ya_ctes: std::collections::HashMap::new(),
             entradas: dominio.iter().map(|&(min, max)| Info { min, max: max.max(min), entero: false }).collect(),
         }
     }
@@ -153,6 +153,9 @@ impl Grafo {
             let k = self.cte(-k);
             return self.nodo(Op::Suma, a, k);
         }
+        if let Some((op, a, b)) = self.reescribir(op, a, b) {
+            return self.nodo(op, a, b);
+        }
         // Las constantes son los identificadores más altos: quedan a la derecha.
         if conmuta(op) && a > b {
             std::mem::swap(&mut a, &mut b);
@@ -167,6 +170,59 @@ impl Grafo {
         self.meter(Nodo { op, a, b, c: NADIE }, info)
     }
 
+    /// La forma preferida de una operación que se puede escribir de varias. Todas dan los mismos bits, menos
+    /// el signo de un cero, que no se puede ver (ver `num`).
+    fn reescribir(&mut self, op: Op, a: Id, b: Id) -> Option<(Op, Id, Id)> {
+        let de = |v: Id| v.nodo().map(|i| self.nodos[i]);
+        let neg = |v: Id| de(v).filter(|n| n.op == Op::Neg).map(|n| n.a);
+        let resta = |v: Id| de(v).filter(|n| n.op == Op::Resta).map(|n| (n.a, n.b));
+        let cero = |v: Id| self.constante_de(v) == Some(0.0);
+        match op {
+            Op::Suma if a == b => {
+                let dos = self.cte(2.0);
+                Some((Op::Mul, a, dos))
+            }
+            Op::Suma if cero(a) => Some((Op::Mul, b, self.cte(1.0))),
+            Op::Suma if cero(b) => Some((Op::Mul, a, self.cte(1.0))),
+            Op::Suma => match (neg(a), neg(b)) {
+                (_, Some(b)) => Some((Op::Resta, a, b)),
+                (Some(a), _) => Some((Op::Resta, b, a)),
+                _ => None,
+            },
+            Op::Resta if cero(a) => Some((Op::Neg, b, b)),
+            // a − (c − d) es a + (d − c).
+            Op::Resta => match (neg(b), resta(b)) {
+                (Some(b), _) => Some((Op::Suma, a, b)),
+                (_, Some((c, d))) => Some((Op::Suma, a, self.nodo(Op::Resta, d, c))),
+                _ => None,
+            },
+            Op::Neg => match (neg(a), resta(a)) {
+                (Some(a), _) => Some((Op::Mul, a, self.cte(1.0))),
+                (_, Some((c, d))) => Some((Op::Resta, d, c)),
+                _ => None,
+            },
+            Op::Mul if self.constante_de(b) == Some(-1.0) => Some((Op::Neg, a, a)),
+            Op::Mul if self.constante_de(a) == Some(-1.0) => Some((Op::Neg, b, b)),
+            // El inverso de una potencia de dos es exacto.
+            Op::Div => {
+                let k = self.constante_de(b).filter(|k| (1e-100..1e100).contains(&k.abs()))?;
+                let mantisa = k.to_bits() & ((1 << 52) - 1);
+                (mantisa == 0).then(|| (Op::Mul, a, self.cte(1.0 / k)))
+            }
+            Op::No => {
+                let n = de(a)?;
+                match n.op {
+                    Op::Menor => Some((Op::MenorIgual, n.b, n.a)),
+                    Op::MenorIgual => Some((Op::Menor, n.b, n.a)),
+                    Op::Igual => Some((Op::Distinto, n.a, n.b)),
+                    Op::Distinto => Some((Op::Igual, n.a, n.b)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
     /// `c ? a : b`.
     pub fn elegir(&mut self, c: Id, a: Id, b: Id) -> Id {
         if a == b {
@@ -175,10 +231,16 @@ impl Grafo {
         if let Some(k) = self.constante_de(c) {
             return if k != 0.0 { a } else { b };
         }
-        if let Some(i) = c.nodo()
-            && self.nodos[i].op == Op::No
-        {
-            return self.elegir(self.nodos[i].a, b, a);
+        if let Some(n) = c.nodo().map(|i| self.nodos[i]) {
+            // De una condición y su contraria, siempre la misma.
+            match n.op {
+                Op::No => return self.elegir(n.a, b, a),
+                Op::MenorIgual | Op::Distinto => {
+                    let c = self.nodo(Op::No, c, c);
+                    return self.elegir(c, b, a);
+                }
+                _ => {}
+            }
         }
         let (x, y) = (self.info(a), self.info(b));
         let info = Info { min: x.min.min(y.min), max: x.max.max(y.max), entero: x.entero && y.entero };
@@ -269,7 +331,7 @@ impl Grafo {
 
     /// `None` si el programa tiene demasiados valores vivos a la vez.
     pub fn compilar(mut self, mut salidas: Vec<Id>) -> Option<Compilado> {
-        self.ya = HashMap::new();
+        self.ya = Tabla::default();
         self.podar(&mut salidas);
         let n = self.nodos.len();
         let repes = bucle::buscar(&self.nodos, &salidas);
@@ -291,7 +353,7 @@ impl Grafo {
         for (k, (r, _)) in tramos.iter().enumerate() {
             de_tramo[r.clone()].fill(k as u32);
         }
-        let mut cruces = Cruces { de: HashMap::new(), n: self.entradas.len() };
+        let mut cruces = Cruces { de: Tabla::default(), n: self.entradas.len() };
         for i in 0..self.entradas.len() {
             cruces.de.insert(self.entrada(i), i);
         }
@@ -398,10 +460,10 @@ impl Grafo {
         if n.op == Op::Elegir {
             for (o, k) in [(n.a, ka), (n.b, kb)] {
                 if let Some(k) = k {
-                    v.push(Abstracta { cod: Cod::Cte, d: o, o: [NADIE; 3], k, p: 0.0 });
+                    v.push(Abstracta { cod: Cod::Cte, d: o, o: [NADIE; 3], k, p: 0.0, m: 0.0 });
                 }
             }
-            v.push(Abstracta { cod: Cod::Elegir, d, o: [n.a, n.b, n.c], k: 0.0, p: 0.0 });
+            v.push(Abstracta { cod: Cod::Elegir, d, o: [n.a, n.b, n.c], k: 0.0, p: 0.0, m: 0.0 });
             return;
         }
         let (cod, o, k) = match (ka, kb) {
@@ -409,7 +471,7 @@ impl Grafo {
             (_, Some(k)) => (Cod::RK(n.op), [n.a, NADIE, NADIE], k),
             _ => (Cod::RR(n.op), [n.a, n.b, NADIE], 0.0),
         };
-        v.push(Abstracta { cod, d, o, k, p: 0.0 });
+        v.push(Abstracta { cod, d, o, k, p: 0.0, m: 0.0 });
     }
 
     /// Como `instrucciones`, para enteros exactos en f32: `a·b + c + k mod p` va en una sola, y los
@@ -438,23 +500,27 @@ impl Grafo {
             }
         }
         let mut absorbido = vec![false; r.len()];
-        let mut fundidas: HashMap<usize, Abstracta> = HashMap::new();
+        let mut fundidas: Vec<(usize, Abstracta)> = Vec::new();
         for i in r.clone().rev() {
             if let Some(p) = self.modulo(&self.nodos[i])
-                && let Some((o, k, dentro)) = self.fundir(self.nodos[i].a, ini, &usos)
+                && let Some(([a, b, c], k, dentro)) = self.fundir(self.nodos[i].a, ini, &usos)
             {
-                dentro.iter().for_each(|&j| absorbido[j - ini] = true);
-                let cod = Cod::MulSumaMod { laxo: acaba[i - ini] == p };
-                fundidas.insert(i, Abstracta { cod, d: Id::de_nodo(i), o, k, p });
+                dentro.iter().filter(|&&j| j != usize::MAX).for_each(|&j| absorbido[j - ini] = true);
+                let laxo = acaba[i - ini] == p;
+                let (cod, o, m) = match self.constante_de(b) {
+                    Some(m) => (Cod::MulKSumaMod { laxo }, [a, a, c], m),
+                    None => (Cod::MulSumaMod { laxo }, [a, b, c], 0.0),
+                };
+                fundidas.push((i, Abstracta { cod, d: Id::de_nodo(i), o, k, p, m }));
             }
         }
         let mut v = Vec::with_capacity(r.len());
         for i in r.filter(|i| !absorbido[i - ini]) {
-            if let Some(f) = fundidas.get(&i) {
-                v.push(*f);
+            if fundidas.last().is_some_and(|f| f.0 == i) {
+                v.extend(fundidas.pop().map(|f| f.1));
             } else if let Some(p) = self.modulo(&self.nodos[i]) {
                 let cod = Cod::Mod { laxo: acaba[i - ini] == p };
-                v.push(Abstracta { cod, d: Id::de_nodo(i), o: [self.nodos[i].a, NADIE, NADIE], k: 0.0, p });
+                v.push(Abstracta { cod, d: Id::de_nodo(i), o: [self.nodos[i].a, NADIE, NADIE], k: 0.0, p, m: 0.0 });
             } else {
                 self.una(i, &mut v);
             }
@@ -463,22 +529,28 @@ impl Grafo {
     }
 
     /// Si `v` es una suma de un producto, un valor y constantes, todos positivos y sin más usos.
-    fn fundir(&self, v: Id, ini: usize, usos: &[u32]) -> Option<([Id; 3], f64, Vec<usize>)> {
-        let mut pend = vec![v];
+    fn fundir(&self, v: Id, ini: usize, usos: &[u32]) -> Option<([Id; 3], f64, [usize; 8])> {
+        // Una suma de más de ocho cosas no se funde.
+        let (mut pend, mut quedan) = ([v; 8], 1);
         let (mut prod, mut suelto, mut k) = (None, None, 0.0);
-        let mut dentro = Vec::new();
-        while let Some(o) = pend.pop() {
+        let (mut dentro, mut van) = ([usize::MAX; 8], 0);
+        while quedan > 0 {
+            quedan -= 1;
+            let o = pend[quedan];
             if let Some(x) = self.constante_de(o) {
                 k += x;
                 continue;
             }
             match o.nodo().filter(|&j| j >= ini && usos[j - ini] == 1).map(|j| (j, self.nodos[j])) {
                 Some((j, n)) if n.op == Op::Suma && self.info(n.a).min >= 0.0 && self.info(n.b).min >= 0.0 => {
-                    dentro.push(j);
-                    pend.extend([n.a, n.b]);
+                    *dentro.get_mut(van)? = j;
+                    van += 1;
+                    pend.get_mut(quedan..quedan + 2)?.copy_from_slice(&[n.a, n.b]);
+                    quedan += 2;
                 }
-                Some((j, n)) if n.op == Op::Mul && prod.is_none() && self.constante_de(n.b).is_none() => {
-                    dentro.push(j);
+                Some((j, n)) if n.op == Op::Mul && prod.is_none() && self.constante_de(n.b).is_none_or(|k| k >= 0.0) => {
+                    *dentro.get_mut(van)? = j;
+                    van += 1;
                     prod = Some((n.a, n.b));
                 }
                 _ if suelto.is_none() => suelto = Some(o),
@@ -515,7 +587,7 @@ enum Clase {
 
 /// Qué valores se guardan entre tramos y en qué hueco.
 pub struct Cruces {
-    pub de: HashMap<Id, usize>,
+    pub de: Tabla<Id, usize>,
     n: usize,
 }
 

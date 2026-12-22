@@ -5,6 +5,7 @@
 
 mod bucle;
 mod maquina;
+mod mezcla;
 mod muestras;
 mod num;
 mod ps;

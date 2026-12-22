@@ -6,7 +6,7 @@ Pasa a Lince los corpus de conformidad y de estabilidad de pdf-arena (../pdf-are
 Conforme: el color medio del centro tiene que ser el que declara conforme.py (umbral de la arena, 16).
 Hostil y fuzz: aguanta si termina con dibujo o con error limpio, sin caerse, sin pasar de 30 s ni de 4 GB.
 """
-import glob, os, subprocess, sys, tempfile, time
+import glob, json, os, subprocess, sys, tempfile, time
 
 import numpy as np
 import psutil
@@ -53,7 +53,11 @@ def conforme():
     sys.path.insert(0, ARENA)
     import conforme as c
     bien = 0
+    # Con semilla, cada prueba tiene los colores que le han tocado.
+    ruta = os.path.join(ARENA, "out", "conforme", "objetivos.json")
+    objetivos = json.load(open(ruta))["objetivos"] if os.path.exists(ruta) else {}
     for n, (_, _, objetivo, _) in c.PRUEBAS.items():
+        objetivo = objetivos.get(n, objetivo)
         estado, s, pico, im, ultima, err = correr(os.path.join(ARENA, "out", "conforme", n + ".pdf"))
         if im is None:
             print(f"  {n:20s} {estado} {ultima} {err}")

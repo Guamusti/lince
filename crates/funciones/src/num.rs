@@ -1,4 +1,7 @@
 //! Aritmética de las funciones tipo 4, escalar pero sin ramas para que el compilador la vectorice.
+//!
+//! PostScript no tiene ceros con signo, y el de aquí no se nota: las operaciones a las que les cambiaría
+//! el resultado (dividir, `atan`, `exp`) lo quitan sumando +0. Eso deja reordenar restas y signos.
 
 /// Operaciones de la forma intermedia. Los booleanos son 0 y 1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -82,7 +85,7 @@ pub fn escalar(op: Op, a: f64, b: f64) -> f64 {
         Op::Suma => a + b,
         Op::Resta => a - b,
         Op::Mul => a * b,
-        Op::Div => a / b,
+        Op::Div => a / (b + 0.0),
         Op::DivEnt => (a.trunc() / b.trunc()).trunc(),
         Op::Mod => resto(a, b),
         Op::Neg => -a,
@@ -96,16 +99,17 @@ pub fn escalar(op: Op, a: f64, b: f64) -> f64 {
         Op::Seno => seno(a),
         Op::Coseno => seno(a + 90.0),
         Op::Atan => {
-            let g = a.atan2(b).to_degrees();
+            let g = (a + 0.0).atan2(b + 0.0).to_degrees();
             if g < 0.0 { g + 360.0 } else { g }
         }
-        Op::Exp => a.powf(b),
+        Op::Exp => (a + 0.0).powf(b),
         Op::Ln => a.ln(),
         Op::Log => a.log10(),
         Op::Igual => bit(a == b),
         Op::Distinto => bit(a != b),
         Op::Menor => bit(a < b),
-        Op::MenorIgual => bit(a <= b),
+        // No menor al revés: así `ge` y `lt not` son lo mismo también con un NaN, que en PostScript no existe.
+        Op::MenorIgual => bit(!(b < a)),
         Op::Y => bit(a != 0.0 && b != 0.0),
         Op::O => bit(a != 0.0 || b != 0.0),
         Op::Xor => bit((a != 0.0) != (b != 0.0)),

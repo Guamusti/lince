@@ -1,9 +1,9 @@
 //! La máquina de registros: cada registro es una tira de puntos y cada instrucción, un bucle corto que
 //! el compilador vectoriza (AVX2, NEON o lo que haya).
 
-use std::collections::HashMap;
 use std::ops::{Add, Mul, Neg, Sub};
 
+use crate::mezcla::Tabla;
 use crate::num::{Op, escalar};
 use crate::ssa::{Id, NADIE};
 
@@ -25,6 +25,10 @@ pub enum Cod {
     MulSumaMod {
         laxo: bool,
     },
+    /// (a·m + c + k) mod p, con m constante. `a` está repetido en los operandos.
+    MulKSumaMod {
+        laxo: bool,
+    },
 }
 
 /// Una instrucción antes de repartir registros.
@@ -35,6 +39,7 @@ pub struct Abstracta {
     pub o: [Id; 3],
     pub k: f64,
     pub p: f64,
+    pub m: f64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -45,6 +50,7 @@ struct Ins {
     k: f64,
     p: f64,
     inv: f64,
+    m: f64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -55,6 +61,7 @@ struct Ins32 {
     k: f32,
     p: f32,
     inv: f32,
+    m: f32,
 }
 
 /// Una lista de instrucciones con sus registros.
@@ -63,8 +70,8 @@ pub struct Codigo {
     regs: usize,
 }
 
-/// Una cadena de rondas `(x, y) ↦ (y, (y² + x + k) mod p)` donde los registros intermedios no se
-/// vuelven a leer fuera de la cadena: `x` e `y` se quedan en registros de la CPU toda la cadena.
+/// Una cadena de rondas `(x, y) ↦ (y, (y² + x + k) mod p)` o `(y, (c·y + x + k) mod p)` donde los
+/// registros intermedios no se vuelven a leer fuera de la cadena: basta con llevar `x` e `y`.
 struct Racha {
     x: u16,
     y: u16,
@@ -72,7 +79,7 @@ struct Racha {
     dy: u16,
     p: f32,
     inv: f32,
-    ks: Vec<f32>,
+    pasos: Vec<Paso>,
 }
 
 enum Paso32 {
@@ -90,7 +97,7 @@ pub struct Codigo32 {
 /// Asignación de registros. El destino nunca coincide con un operando.
 #[derive(Default)]
 pub struct Reparto {
-    pub de: HashMap<Id, u16>,
+    pub de: Tabla<Id, u16>,
     libres: Vec<u16>,
     n: usize,
     fijos: usize,
@@ -108,7 +115,7 @@ impl Reparto {
 
     /// `dejar`: valores que han de seguir en su registro al final.
     pub fn repartir(&mut self, ins: &[Abstracta], dejar: &[Id]) -> Option<Codigo> {
-        let mut ultimo: HashMap<Id, usize> = HashMap::with_capacity(ins.len());
+        let mut ultimo: Tabla<Id, usize> = Tabla::with_capacity_and_hasher(ins.len(), Default::default());
         for (k, i) in ins.iter().enumerate() {
             for o in i.o.iter().chain([&i.d]) {
                 ultimo.insert(*o, k);
@@ -130,7 +137,7 @@ impl Reparto {
             }
             self.de.insert(i.d, d);
             let inv = if i.p != 0.0 { 1.0 / i.p } else { 0.0 };
-            v.push(Ins { cod: i.cod, d, o, k: i.k, p: i.p, inv });
+            v.push(Ins { cod: i.cod, d, o, k: i.k, p: i.p, inv, m: i.m });
             for o in i.o.iter().chain([&i.d]) {
                 if *o != NADIE
                     && ultimo[o] == k
@@ -244,19 +251,23 @@ impl Codigo {
         let ins: Vec<Ins32> = self
             .ins
             .iter()
-            .map(|i| Ins32 { cod: i.cod, d: i.d, o: i.o, k: i.k as f32, p: i.p as f32, inv: i.inv as f32 })
+            .map(|i| Ins32 { cod: i.cod, d: i.d, o: i.o, k: i.k as f32, p: i.p as f32, inv: i.inv as f32, m: i.m as f32 })
             .collect();
         let n_ops = |cod: Cod| match cod {
             Cod::Cte => 0,
             Cod::RK(_) | Cod::KR(_) | Cod::Mod { .. } => 1,
             Cod::RR(_) => 2,
-            Cod::Elegir | Cod::MulSumaMod { .. } => 3,
+            Cod::Elegir | Cod::MulSumaMod { .. } | Cod::MulKSumaMod { .. } => 3,
+        };
+        // Una ronda de las que pueden ir en una racha, con todo reducido por el mismo módulo.
+        let ronda = |s: &Ins32| {
+            matches!(s.cod, Cod::MulSumaMod { laxo: true } | Cod::MulKSumaMod { laxo: true }) && s.o[0] == s.o[1]
         };
         let mut pasos = Vec::new();
         let mut sueltas = Vec::new();
         let mut i = 0;
         while i < ins.len() {
-            if matches!(ins[i].cod, Cod::MulSumaMod { laxo: true }) && ins[i].o[0] == ins[i].o[1] {
+            if ronda(&ins[i]) {
                 let p = ins[i].p;
                 let inv = ins[i].inv;
                 let (x0, y0) = (ins[i].o[2], ins[i].o[0]);
@@ -264,12 +275,7 @@ impl Codigo {
                 let mut j = i;
                 while j < ins.len() {
                     let s = &ins[j];
-                    if matches!(s.cod, Cod::MulSumaMod { laxo: true })
-                        && s.p == p
-                        && s.o[0] == y
-                        && s.o[1] == y
-                        && s.o[2] == x
-                    {
+                    if ronda(s) && s.p == p && s.o[0] == y && s.o[2] == x {
                         x = y;
                         y = s.d;
                         j += 1;
@@ -299,8 +305,11 @@ impl Codigo {
                         if !sueltas.is_empty() {
                             pasos.push(Paso32::Bloque(std::mem::take(&mut sueltas)));
                         }
-                        let ks = ins[i..j].iter().map(|s| s.k).collect();
-                        pasos.push(Paso32::Racha(Racha { x: x0, y: y0, dx, dy, p, inv, ks }));
+                        let rondas: Vec<(Option<f32>, f32)> = ins[i..j]
+                            .iter()
+                            .map(|s| (matches!(s.cod, Cod::MulKSumaMod { .. }).then_some(s.m), s.k))
+                            .collect();
+                        pasos.push(Paso32::Racha(Racha { x: x0, y: y0, dx, dy, p, inv, pasos: juntar(&rondas, p) }));
                     } else {
                         sueltas.extend_from_slice(&ins[i..j]);
                     }
@@ -348,7 +357,7 @@ impl Codigo {
                         Op::Igual => op!(|a: T, b: T| bit(a == b)),
                         Op::Distinto => op!(|a: T, b: T| bit(a != b)),
                         Op::Menor => op!(|a: T, b: T| bit(a < b)),
-                        Op::MenorIgual => op!(|a: T, b: T| bit(a <= b)),
+                        Op::MenorIgual => op!(|a: T, b: T| bit(!(b < a))),
                         Op::Elegir => {}
                     }
                 };
@@ -371,6 +380,14 @@ impl Codigo {
                         tres(d, e, |a, b, c| f(a.mula(b, c) + k))
                     } else {
                         tres(d, e, |a, b, c| normal(f(a.mula(b, c) + k), p))
+                    }
+                }
+                Cod::MulKSumaMod { laxo } => {
+                    let (f, m) = (resto_de(p, inv), T::de(i.m));
+                    if laxo {
+                        dos(d, r(0), r(2), |a, c| f(a.mula(m, c) + k))
+                    } else {
+                        dos(d, r(0), r(2), |a, c| normal(f(a.mula(m, c) + k), p))
                     }
                 }
             }
@@ -417,51 +434,144 @@ fn msm_cuad_laxo(d: &mut [f32], a: &[f32], c: &[f32], k: f32, p: f32, inv: f32) 
     }
 }
 
-/// Ejecuta pares de rondas `(x, y) ↦ (y, (y² + x + k) mod p)` en bloques L1. Dos bucles
-/// independientes por par mantienen 32 vectores sin dependencias para saturar las unidades FMA.
-#[inline(never)]
-fn correr_pares(x: &mut [f32], y: &mut [f32], p: f32, inv: f32, pares: &[[f32; 2]]) {
+/// Un paso de una racha, con la pareja `(x, y)` ya en módulo p.
+#[derive(Debug, Clone, Copy)]
+enum Paso {
+    /// `(y, y² + x + k)`
+    Cuadrado(f32),
+    /// `(y, c·y + x + k)`
+    Lineal(f32, f32),
+    /// `(t, t² + a·x + b·y + k)`, con `t` otra combinación de `x` e `y`: varias rondas lineales y una
+    /// cuadrada.
+    Salto(Afin, Afin),
+    /// Las dos, combinaciones de `x` e `y`.
+    Afines(Afin, Afin),
+}
+
+/// `a·x + b·y + k`, módulo p.
+#[derive(Debug, Clone, Copy)]
+struct Afin {
+    a: f32,
+    b: f32,
+    k: f32,
+}
+
+/// Junta las rondas lineales seguidas: su composición también es lineal.
+fn juntar(rondas: &[(Option<f32>, f32)], p: f32) -> Vec<Paso> {
+    let suelta = |&(c, k): &(Option<f32>, f32)| c.map_or(Paso::Cuadrado(k), |c| Paso::Lineal(c, k));
+    // Tres productos de restos centrados, un poco pasados por el redondeo del cociente, y una constante.
+    let medio = (p as f64 * 0.5 + 1.0) * 1.001;
+    let cabe = 3.0 * medio * medio + medio < (1 << 24) as f64;
+    // Las dos primeras rondas dejan `x` e `y` en su sitio: los valores de entrada pueden ser mayores.
+    let mut v: Vec<Paso> = rondas.iter().take(2).map(suelta).collect();
+    let mut resto = rondas.get(2..).unwrap_or(&[]);
+    let p = p as i64;
+    let afin = |f: [i64; 3]| {
+        let [a, b, k] = f.map(|v| if v > p / 2 { v - p } else { v } as f32);
+        Afin { a, b, k }
+    };
+    while let Some(primera) = resto.first() {
+        let n = resto.iter().take_while(|r| r.0.is_some()).count();
+        // Con una lineal suelta no se gana nada.
+        if n < 2 || !cabe {
+            v.push(suelta(primera));
+            resto = &resto[1..];
+            continue;
+        }
+        let (mut x, mut y) = ([1, 0, 0], [0, 1, 0]);
+        for &(c, k) in &resto[..n] {
+            let c = c.unwrap_or(0.0) as i64;
+            let mut z: [i64; 3] = std::array::from_fn(|i| c * y[i] + x[i]);
+            z[2] += k as i64;
+            (x, y) = (y, z.map(|v| v.rem_euclid(p)));
+        }
+        if let Some(&(_, k)) = resto.get(n) {
+            x[2] = (x[2] + k as i64).rem_euclid(p);
+            v.push(Paso::Salto(afin(y), afin(x)));
+        } else {
+            v.push(Paso::Afines(afin(x), afin(y)));
+        }
+        resto = &resto[(n + 1).min(resto.len())..];
+    }
+    v
+}
+
+/// Dos tiras a la vez, cada punto con los dos valores de antes.
+#[inline(always)]
+fn par(x: &mut [f32], y: &mut [f32], f: impl Fn(f32, f32) -> (f32, f32)) {
     let n = x.len().min(y.len()) / BLOQUE * BLOQUE;
     let (x, y) = (&mut x[..n], &mut y[..n]);
-    for &[k0, k1] in pares {
-        for i in 0..n {
-            let v = y[i].mula(y[i], x[i] + k0);
-            let q = v.mula(inv, f32::REDONDEO) - f32::REDONDEO;
-            x[i] = (-q).mula(p, v);
-        }
-        for i in 0..n {
-            let v = x[i].mula(x[i], y[i] + k1);
-            let q = v.mula(inv, f32::REDONDEO) - f32::REDONDEO;
-            y[i] = (-q).mula(p, v);
-        }
+    for i in 0..n {
+        (x[i], y[i]) = f(x[i], y[i]);
     }
+}
+
+#[inline(never)]
+fn cuadrado(x: &mut [f32], y: &[f32], p: f32, inv: f32, k: f32) {
+    let f = resto_de(p, inv);
+    let n = x.len().min(y.len()) / BLOQUE * BLOQUE;
+    let (x, y) = (&mut x[..n], &y[..n]);
+    for i in 0..n {
+        x[i] = f(y[i].mula(y[i], x[i] + k));
+    }
+}
+
+#[inline(never)]
+fn lineal(x: &mut [f32], y: &[f32], p: f32, inv: f32, c: f32, k: f32) {
+    let f = resto_de(p, inv);
+    let n = x.len().min(y.len()) / BLOQUE * BLOQUE;
+    let (x, y) = (&mut x[..n], &y[..n]);
+    for i in 0..n {
+        x[i] = f(y[i].mula(c, x[i] + k));
+    }
+}
+
+#[inline(never)]
+fn salto(x: &mut [f32], y: &mut [f32], p: f32, inv: f32, t: Afin, z: Afin) {
+    let f = resto_de(p, inv);
+    par(x, y, |x, y| {
+        let t = f(x.mula(t.a, y.mula(t.b, t.k)));
+        (t, f(t.mula(t, x.mula(z.a, y.mula(z.b, z.k)))))
+    });
+}
+
+#[inline(never)]
+fn afines(x: &mut [f32], y: &mut [f32], p: f32, inv: f32, u: Afin, v: Afin) {
+    let f = resto_de(p, inv);
+    par(x, y, |x, y| (f(x.mula(u.a, y.mula(u.b, u.k))), f(x.mula(v.a, y.mula(v.b, v.k)))));
 }
 
 #[inline(never)]
 fn correr_racha(regs: &mut [Vec<f32>], n: usize, r: &Racha) {
     const W: usize = 256; // 256 f32 = 1 KB por vector (32 vectores AVX2 independientes).
-    const K_BLOQUE: usize = 2048; // 2048 pares = 16 KB de claves en L1.
-    let (x_id, y_id, dx_id, dy_id) = (r.x as usize, r.y as usize, r.dx as usize, r.dy as usize);
+    const TANDA: usize = 1024; // Pasos en L1.
     let (p, inv) = (r.p, r.inv);
-    let (pares, resto) = r.ks.as_chunks::<2>();
     let n = n.next_multiple_of(BLOQUE);
-    let mut xs = vec![0.0f32; n];
-    let mut ys = vec![0.0f32; n];
-    xs.copy_from_slice(&regs[x_id][..n]);
-    ys.copy_from_slice(&regs[y_id][..n]);
-    for bloque in pares.chunks(K_BLOQUE) {
-        for ini in (0..n).step_by(W) {
-            let fin = (ini + W).min(n);
-            correr_pares(&mut xs[ini..fin], &mut ys[ini..fin], p, inv, bloque);
+    let mut xs = regs[r.x as usize][..n].to_vec();
+    let mut ys = regs[r.y as usize][..n].to_vec();
+    let mut cambiados = false;
+    for pasos in r.pasos.chunks(TANDA) {
+        for (x, y) in xs.chunks_mut(W).zip(ys.chunks_mut(W)) {
+            let (mut x, mut y) = if cambiados { (y, x) } else { (x, y) };
+            for &paso in pasos {
+                match paso {
+                    Paso::Cuadrado(k) => cuadrado(x, y, p, inv, k),
+                    Paso::Lineal(c, k) => lineal(x, y, p, inv, c, k),
+                    Paso::Salto(t, z) => salto(x, y, p, inv, t, z),
+                    Paso::Afines(u, v) => afines(x, y, p, inv, u, v),
+                }
+                if matches!(paso, Paso::Cuadrado(_) | Paso::Lineal(..)) {
+                    std::mem::swap(&mut x, &mut y);
+                }
+            }
         }
+        cambiados ^= pasos.iter().filter(|p| matches!(p, Paso::Cuadrado(_) | Paso::Lineal(..))).count() % 2 == 1;
     }
-    if let Some(&k) = resto.first() {
-        let xc = xs.clone();
-        msm_cuad_laxo(&mut xs[..n], &ys[..n], &xc[..n], k, p, inv);
+    if cambiados {
         std::mem::swap(&mut xs, &mut ys);
     }
-    regs[dx_id][..n].copy_from_slice(&xs);
-    regs[dy_id][..n].copy_from_slice(&ys);
+    regs[r.dx as usize][..n].copy_from_slice(&xs);
+    regs[r.dy as usize][..n].copy_from_slice(&ys);
 }
 
 impl Codigo32 {
@@ -496,6 +606,14 @@ impl Codigo32 {
                                     }
                                     Cod::MulSumaMod { laxo: true } => msm_laxo(d, r(0), r(1), r(2), k, p, inv),
                                     Cod::MulSumaMod { laxo: false } => msm_exacto(d, r(0), r(1), r(2), k, p, inv),
+                                    Cod::MulKSumaMod { laxo } => {
+                                        let (f, m) = (resto_de(p, inv), i.m);
+                                        if laxo {
+                                            dos(d, r(0), r(2), |a: f32, c| f(a.mula(m, c) + k))
+                                        } else {
+                                            dos(d, r(0), r(2), |a: f32, c| normal(f(a.mula(m, c) + k), p))
+                                        }
+                                    }
                                     Cod::Mod { laxo } => {
                                         let f = resto_de(p, inv);
                                         if laxo { una(d, r(0), f) } else { una(d, r(0), |v| normal(f(v), p)) }
@@ -521,7 +639,7 @@ impl Codigo32 {
                                             Op::Igual => op!(|a: f32, b: f32| bit(a == b)),
                                             Op::Distinto => op!(|a: f32, b: f32| bit(a != b)),
                                             Op::Menor => op!(|a: f32, b: f32| bit(a < b)),
-                                            Op::MenorIgual => op!(|a: f32, b: f32| bit(a <= b)),
+                                            Op::MenorIgual => op!(|a: f32, b: f32| bit(!(b < a))),
                                             _ => op!(|a: f32, b: f32| escalar(o, a as f64, b as f64) as f32),
                                         }
                                     }

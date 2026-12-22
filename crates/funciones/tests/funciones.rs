@@ -186,3 +186,89 @@ fn programas_al_azar() {
         igual(&(s + "}"), &[(-3.0, 3.0), (-3.0, 3.0)], 1, 40);
     }
 }
+
+/// Las mismas dos líneas, cada vez con otras palabras.
+fn mandel_variado(n: usize, trampa: bool, s: &mut u64) -> String {
+    let mut de = |v: &[&'static str]| v[(azar(s) * v.len() as f64) as usize];
+    let mut t = String::new();
+    for _ in 0..n {
+        let cuad = ["dup mul", "dup exch mul", "1 copy mul", "0 index mul"];
+        let rota = ["3 1 roll", "3 -2 roll"];
+        t += &format!("2 copy {} exch {} {} ", de(&cuad), de(&cuad), de(&["add", "exch add"]));
+        t += de(&["4 lt", "4 exch gt", "4 ge not", "4 exch le not"]);
+        t += &format!(" {{ 2 copy {} {} ", de(&["mul", "exch mul"]), de(&["2 mul", "dup add", "2 exch mul", "0.5 div"]));
+        t += &format!("{} {} exch {} ", de(&rota), de(&cuad), de(&cuad));
+        t += de(&["exch sub 4 index add", "sub neg 4 index exch add", "sub 4 index exch sub", "exch neg add 4 index add"]);
+        t += &format!(" {} 3 index add {} ", de(&["exch", "2 1 roll"]), de(&["3 2 roll", "3 -1 roll"]));
+        t += &format!("{} {} }} if\n", de(&["1 add", "-1 sub", "1 exch add"]), de(&rota));
+        if trampa {
+            t += &format!("2 copy 16000 {} sin exch 16000 mul sin ", de(&["mul", "exch mul"]));
+            t += &format!("mul {} {{ {} 100 exch }} if\n", de(&[".85 gt", ".850 le not"]), de(&["exch pop", "2 1 roll pop"]));
+        }
+    }
+    t
+}
+
+#[test]
+fn bucles_escritos_de_mil_maneras() {
+    let mut s = 0x9999_1234_5678;
+    let cola = " pop pop 3 1 roll pop pop }";
+    let uno = format!("{{ 0 0 0\n{}{cola}", mandel_variado(600, false, &mut s));
+    assert_eq!(igual(&uno, &[(-2.1, 0.7), (-1.4, 1.4)], 1, 2000), 1);
+    let dos = format!("{{ 0 0 0\n{}{}{cola}", mandel_variado(200, false, &mut s), mandel_variado(400, true, &mut s));
+    assert_eq!(igual(&dos, &[(-0.8, 0.4), (-0.6, 0.6)], 1, 2000), 2);
+    // Un paso que parece igual y no lo es parte el bucle.
+    let otro = MANDEL.replace("4 lt", "4 le").replace("3 index add", "3 index sub");
+    let tres =
+        format!("{{ 0 0 0\n{}{otro}{}{cola}", mandel_variado(200, false, &mut s), mandel_variado(200, false, &mut s));
+    assert_eq!(igual(&tres, &[(-2.1, 0.7), (-1.4, 1.4)], 1, 2000), 2);
+}
+
+#[test]
+fn signos_y_valores_raros() {
+    let d = [(-2.0, 2.0), (-1.0, 1.0)];
+    for f in [
+        "sub neg", "neg exch neg exch sub", "neg add neg", "neg mul", "0 exch sub sub", "2 copy sub 3 1 roll exch sub sub",
+        "-1 mul sub", "exch 4 div exch 3 div add", "-8 div mul", "0 mul exch 0 mul neg div", "0 mul neg atan",
+        "pop dup dup sub neg exch dup sub exch atan", "0 add exch 0 sub add", "lt not not { 1 } { 2 } ifelse",
+        "eq not { 1 } { 2 } ifelse", "ne { 1 } { 2 } ifelse",
+    ] {
+        igual(&format!("{{ {f} }}"), &d, 1, 500);
+    }
+    // Con un NaN de por medio (infinito menos infinito), las comparaciones van a una.
+    for c in ["lt", "le", "gt", "ge", "eq", "ne", "lt not", "le not", "gt not", "ge not", "eq not"] {
+        let f = format!("{{ pop 1e300 mul 1e300 mul dup sub 1 {c} {{ 1 }} {{ 2 }} ifelse }}");
+        igual(&f, &d, 1, 100);
+        igual(&f.replace("pop", "exch pop 1 exch").replace("1e300 mul 1", "1"), &d, 1, 100);
+    }
+}
+
+#[test]
+fn rondas_lineales_y_cuadradas() {
+    let mut z = 4242;
+    for p in [2u32, 16, 997, 3671, 4001, 4093] {
+        for n in [9, 10, 11, 60, 61, 700] {
+            let mut s = String::from("{ cvi exch cvi exch\n");
+            let mut va = |n: usize| (azar(&mut z) * n as f64) as usize;
+            let mut seguidas = 0;
+            for _ in 0..n {
+                let (c, k) = (va(p as usize), va(p as usize));
+                // Rachas lineales de todas las longitudes.
+                if seguidas == 0 {
+                    seguidas = va(7);
+                    s += "dup dup mul";
+                } else {
+                    seguidas -= 1;
+                    s += &[format!("dup {c} mul"), format!("{c} 1 index mul"), format!("dup {c} exch mul")][va(3)];
+                }
+                s += &[
+                    format!(" {k} add 3 2 roll add {p} mod\n"),
+                    format!(" {k} exch add 3 -1 roll exch add {p} mod\n"),
+                    format!(" 3 -1 roll add {k} add {p} mod\n"),
+                ][va(3)];
+            }
+            igual(&(s.clone() + "}"), &[(0.0, 4000.0), (0.0, 4000.0)], 2, 300);
+            igual(&(s + "2 copy lt { exch } if 7 mod }"), &[(0.0, 100.0), (0.0, 4000.0)], 2, 300);
+        }
+    }
+}

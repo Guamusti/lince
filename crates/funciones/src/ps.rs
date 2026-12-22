@@ -93,6 +93,11 @@ fn leer(src: &[u8]) -> Option<Vec<Ins>> {
 
 fn palabra(p: &[u8]) -> Option<Ins> {
     if matches!(p[0], b'0'..=b'9' | b'-' | b'+' | b'.') {
+        // Casi todos son enteros cortos.
+        if p.len() <= 9 && p.iter().all(u8::is_ascii_digit) {
+            let x = p.iter().fold(0u32, |x, c| x * 10 + (c - b'0') as u32);
+            return Some(Ins::Num(x as f64, true));
+        }
         let s = std::str::from_utf8(p).ok()?;
         let entero = !p.iter().any(|c| matches!(c, b'.' | b'e' | b'E'));
         return s.parse::<f64>().ok().map(|x| Ins::Num(x, entero));

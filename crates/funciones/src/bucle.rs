@@ -6,9 +6,9 @@
 //! función pura del estado. Los contadores (`n + 1`, quizá con condición) quedan fuera de esa
 //! comparación: no influyen en nada más y lo que suman en una vuelta del ciclo lo suman en todas.
 
-use std::collections::HashMap;
 use std::ops::Range;
 
+use crate::mezcla::Tabla;
 use crate::num::Op;
 use crate::ssa::{Codigo, Cruces, Grafo, Id, Nodo, Reparto};
 
@@ -68,9 +68,11 @@ pub fn buscar(nodos: &[Nodo], salidas: &[Id]) -> Vec<Repeticion> {
     }
     // Siguiente sitio donde empiezan las mismas VENTANA operaciones.
     let mut siguiente = vec![usize::MAX; n];
-    let mut visto: HashMap<[Op; VENTANA], usize> = HashMap::new();
+    let mut visto: Tabla<u64, usize> = Tabla::default();
+    // Un byte por operación: caben justo VENTANA.
+    let mut clave = nodos[n - VENTANA + 1..].iter().rev().fold(0u64, |c, x| (c << 8) | x.op as u64);
     for i in (0..=n - VENTANA).rev() {
-        let clave = std::array::from_fn(|k| nodos[i + k].op);
+        clave = (clave << 8) | nodos[i].op as u64;
         if let Some(j) = visto.insert(clave, i) {
             siguiente[i] = j;
         }
