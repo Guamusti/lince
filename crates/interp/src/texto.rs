@@ -1,11 +1,11 @@
 //! Texto (ISO 32000-1, 9): estado, matrices y pintado de cadenas.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 use std::sync::Arc;
 
 use raster::{Caja, Matriz, Regla, Trayecto};
-use sintaxis::{Objeto, Resultado};
+use sintaxis::{Nombre, Objeto, Resultado};
 
 use crate::contenido::Interprete;
 use crate::fuente::{CacheFuentes, Dibujo, Fuente, Glifo, contornear};
@@ -57,12 +57,23 @@ pub struct Fuentes<'a> {
     cache: &'a CacheFuentes,
     t: Objetivo,
     escrito: Escrito,
+    /// Caché por nombre de recurso para los `/Resources` vigentes (evita rebuscar en cada `Tf`).
+    rec_actual: Option<Arc<Objeto>>,
+    por_nombre: HashMap<Nombre, Option<Arc<Fuente>>>,
+    ultima: Option<(Nombre, Option<Arc<Fuente>>)>,
 }
 
 impl<'a> Fuentes<'a> {
     pub fn new(cache: &'a CacheFuentes) -> Self {
         cache.aligerar();
-        Fuentes { cache, t: Objetivo::default(), escrito: Escrito::default() }
+        Fuentes {
+            cache,
+            t: Objetivo::default(),
+            escrito: Escrito::default(),
+            rec_actual: None,
+            por_nombre: HashMap::new(),
+            ultima: None,
+        }
     }
 }
 
@@ -180,6 +191,54 @@ impl Interprete<'_> {
         (self.estado.texto.fuente, self.estado.texto.tam) = (fuente, tam);
     }
 
+    fn poner_fuente_por_nombre(&mut self, tam: f64) {
+        let mismo_rec = match (&self.recursos, &self.fuentes.rec_actual) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        if !mismo_rec {
+            self.fuentes.rec_actual = self.recursos.clone();
+            self.fuentes.por_nombre.clear();
+            self.fuentes.ultima = None;
+        }
+        let Some(Objeto::Nombre(nombre)) = self.ops.objs.last() else {
+            self.avisos.insert("fuente que no se puede leer");
+            (self.estado.texto.fuente, self.estado.texto.tam) = (None, tam);
+            return;
+        };
+        if let Some((n, f)) = &self.fuentes.ultima
+            && n == nombre
+        {
+            match f {
+                Some(arc) => {
+                    if !self.estado.texto.fuente.as_ref().is_some_and(|a| Arc::ptr_eq(a, arc)) {
+                        self.estado.texto.fuente = Some(arc.clone());
+                    }
+                    self.estado.texto.tam = tam;
+                }
+                None => {
+                    self.avisos.insert("fuente que no se puede leer");
+                    (self.estado.texto.fuente, self.estado.texto.tam) = (None, tam);
+                }
+            }
+            return;
+        }
+        let nombre = nombre.clone();
+        let fuente = if let Some(f) = self.fuentes.por_nombre.get(&nombre) {
+            f.clone()
+        } else {
+            let f = self.recurso(b"Font", nombre.bytes()).and_then(|o| self.fuentes.cache.abrir(self.doc, &o));
+            self.fuentes.por_nombre.insert(nombre.clone(), f.clone());
+            f
+        };
+        self.fuentes.ultima = Some((nombre, fuente.clone()));
+        if fuente.is_none() {
+            self.avisos.insert("fuente que no se puede leer");
+        }
+        (self.estado.texto.fuente, self.estado.texto.tam) = (fuente, tam);
+    }
+
     /// Un operador de texto. `ver`: si se pinta o solo avanza.
     pub fn texto(&mut self, op: &[u8], ver: bool) -> Resultado<()> {
         let e = &mut self.estado.texto;
@@ -202,8 +261,7 @@ impl Interprete<'_> {
             b"Tr" => e.modo = uno.map_or(e.modo, |v| v.clamp(0.0, 7.0) as u8),
             b"Tf" => {
                 let Some(tam) = uno else { return Ok(()) };
-                let f = self.nombre().and_then(|n| self.recurso(b"Font", &n));
-                self.poner_fuente(&f.unwrap_or(Objeto::Nulo), tam);
+                self.poner_fuente_por_nombre(tam);
             }
             b"Td" | b"TD" => {
                 if let Some([x, y]) = dos {
@@ -236,6 +294,25 @@ impl Interprete<'_> {
             _ => self.mostrar(ver)?,
         }
         Ok(())
+    }
+
+    /// Ruta directa de `Tj` desde una rebanada del búfer del content stream, sin reservar `Vec<u8>`.
+    pub fn mostrar_cadena(&mut self, bytes: &[u8], ver: bool) -> Resultado<()> {
+        let Some(f) = self.estado.texto.fuente.clone() else { return Ok(()) };
+        let motear = self.estado.texto.modo == 0 && self.estado.recto && !self.destino.celda;
+        let mut s = std::mem::take(&mut self.fuentes.escrito);
+        s.limpiar(motear);
+        let tm = self.fuentes.t.tm;
+        self.cadena(&f, bytes, ver, &mut s)?;
+        if s.montadas {
+            self.fuentes.t.tm = tm;
+            s.limpiar(false);
+            self.cadena(&f, bytes, ver, &mut s)?;
+        }
+        s.posar();
+        let r = self.pintar_texto(&mut s.t);
+        self.fuentes.escrito = s;
+        r
     }
 
     /// `Tj` y `TJ`: el último operando es la cadena o el array.
@@ -315,37 +392,66 @@ impl Interprete<'_> {
         let vertical = f.vertical();
         // Un trazo se sale del contorno: con él no se descarta por la caja del relleno.
         let recorta = modo == 0;
-        let fuera = Matriz::new(tam * ancho, 0.0, 0.0, tam, 0.0, sube);
+        let sx = tam * ancho;
+        let sy = tam;
+        let fuera = Matriz::new(sx, 0.0, 0.0, sy, 0.0, sube);
+        let base_lin = ctm.tras(&self.fuentes.t.tm);
+        let base_f = base_lin.tras(&fuera);
+        let sube_e = base_lin.c * sube;
+        let sube_f = base_lin.d * sube;
+        let visible = self.estado.visible;
         let mut r = s;
         while !r.is_empty() {
             let (l, n) = f.letra(r);
             r = &r[n.min(r.len())..];
-            let m = ctm.tras(&self.fuentes.t.tm).tras(&fuera).tras(&Matriz::mover(-l.origen.0, -l.origen.1));
+            let tm = self.fuentes.t.tm;
+            let mut m = Matriz {
+                a: base_f.a,
+                b: base_f.b,
+                c: base_f.c,
+                d: base_f.d,
+                e: tm.e * ctm.a + tm.f * ctm.c + ctm.e + sube_e,
+                f: tm.e * ctm.b + tm.f * ctm.d + ctm.f + sube_f,
+            };
+            if l.origen.0 != 0.0 || l.origen.1 != 0.0 {
+                m.e -= l.origen.0 * m.a + l.origen.1 * m.c;
+                m.f -= l.origen.0 * m.b + l.origen.1 * m.d;
+            }
             if l.falta && ver && modo != 3 {
                 self.avisos.insert(SIN_LETRA);
             }
             match l.dibujo {
                 Dibujo::Glifo(g, k) if ver && modo != 3 => {
-                    let m = m.tras(&Matriz::new(k, 0.0, 0.0, 1.0, 0.0, 0.0));
-                    if let Some(g) = f.glifo(g).filter(|g| !g.c.segs.is_empty()) {
+                    if k != 1.0 {
+                        m.a *= k;
+                        m.b *= k;
+                    }
+                    let mut montadas = false;
+                    let _ = f.con_glifo(g, |g| {
+                        if g.c.segs.is_empty() {
+                            return;
+                        }
                         let [x0, y0, x1, y1] = g.caja;
                         let caja = Caja::new(x0, y0, x1, y1).por(&m);
-                        if m.es_finita() && (!recorta || caja.toca(&self.estado.visible)) {
+                        if m.es_finita() && (!recorta || caja.toca(&visible)) {
                             if t.motear && !t.suelta(&caja) {
                                 t.montadas = true;
-                                return Ok(());
+                                montadas = true;
+                                return;
                             }
-                            if t.motear && en_un_pixel(&caja) && self.estado.visible.contiene(&caja) {
+                            if t.motear && en_un_pixel(&caja) && visible.contiene(&caja) {
                                 t.motas.push((caja, g.area() * (m.a * m.d - m.b * m.c).abs()));
                             } else {
                                 // Ahí las letras van derechas aunque la línea esté girada.
-                                let suya = Matriz::mover(t.pos.0, t.pos.1)
-                                    .tras(&fuera)
-                                    .tras(&Matriz::mover(-l.origen.0, -l.origen.1));
-                                let suya = suya.tras(&Matriz::new(k, 0.0, 0.0, 1.0, 0.0, 0.0));
-                                t.contornear(&g, &m, &Caja::new(x0, y0, x1, y1).por(&suya));
+                                let (ox, oy) = l.origen;
+                                let (ax, bx) = (t.pos.0 + sx * (x0 * k - ox), t.pos.0 + sx * (x1 * k - ox));
+                                let (ay, by) = (t.pos.1 + sube + sy * (y0 - oy), t.pos.1 + sube + sy * (y1 - oy));
+                                t.contornear(g, &m, &Caja::new(ax.min(bx), ay.min(by), ax.max(bx), ay.max(by)));
                             }
                         }
+                    });
+                    if montadas {
+                        return Ok(());
                     }
                 }
                 Dibujo::Proc(c) if ver && modo != 3 => self.tipo3(f, c, &m)?,
@@ -388,7 +494,9 @@ impl Objetivo {
         self.tm = self.tlm;
     }
 
+    #[inline]
     fn avanzar(&mut self, x: f64, y: f64) {
-        self.tm = self.tm.tras(&Matriz::mover(x, y));
+        self.tm.e += x * self.tm.a + y * self.tm.c;
+        self.tm.f += x * self.tm.b + y * self.tm.d;
     }
 }

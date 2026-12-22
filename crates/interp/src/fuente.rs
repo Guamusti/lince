@@ -158,6 +158,8 @@ enum Clase {
 pub struct Fuente {
     clase: Clase,
     programa: Option<Arc<Programa>>,
+    /// Caché directa sin mutex para los primeros 256 glifos.
+    rapidos: Box<[OnceLock<Glifo>]>,
     glifos: Mutex<HashMap<u32, Arc<Glifo>>>,
 }
 
@@ -278,7 +280,8 @@ impl Fuente {
                 (Clase::Simple(s), Some(p))
             }
         };
-        Some(Fuente { clase, programa, glifos: Mutex::default() })
+        let rapidos = (0..256).map(|_| OnceLock::new()).collect::<Vec<_>>().into_boxed_slice();
+        Some(Fuente { clase, programa, rapidos, glifos: Mutex::default() })
     }
 
     pub fn vertical(&self) -> bool {
@@ -290,6 +293,22 @@ impl Fuente {
             Clase::Tipo3(t) => Some(t),
             _ => None,
         }
+    }
+
+    /// Accede al glifo sin mutex ni `Arc` para los primeros 256; el resto va al mapa.
+    #[inline]
+    pub fn con_glifo<R>(&self, g: u32, f: impl FnOnce(&Glifo) -> R) -> Option<R> {
+        let p = self.programa.as_ref()?;
+        if let Some(celda) = self.rapidos.get(g as usize) {
+            let gl = celda.get_or_init(|| {
+                let c = p.contorno(g);
+                let caja = c.caja().unwrap_or([0.0; 4]);
+                Glifo { c, caja, area: OnceLock::new(), vueltas: OnceLock::new() }
+            });
+            return Some(f(gl));
+        }
+        let gl = self.glifo(g)?;
+        Some(f(&gl))
     }
 
     pub fn glifo(&self, g: u32) -> Option<Arc<Glifo>> {
@@ -304,6 +323,7 @@ impl Fuente {
     }
 
     /// La siguiente letra de una cadena y los bytes que ocupa (al menos uno).
+    #[inline]
     pub fn letra(&self, s: &[u8]) -> (Letra, usize) {
         let b = s[0];
         let i = b as usize;

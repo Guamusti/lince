@@ -409,6 +409,19 @@ impl<'a> Interprete<'a> {
 
     /// Termina el path en curso: lo rellena, lo traza y aplica el recorte pendiente.
     fn pintar(&mut self, relleno: Option<Regla>, trazo: bool) -> Resultado<()> {
+        if relleno.is_none()
+            && trazo
+            && self.recorte.is_none()
+            && self.trayecto.subs.is_empty()
+            && self.trayecto.puntos.len() == 2
+            && self.trayecto.puntos[0] == self.trayecto.puntos[1]
+        {
+            let p = self.trayecto.puntos[0];
+            if self.punto_suelto(p)? {
+                self.trayecto.vaciar();
+                return Ok(());
+            }
+        }
         self.trayecto.terminar();
         let mut t = std::mem::take(&mut self.trayecto);
         if let Some(r) = relleno {
@@ -655,16 +668,20 @@ impl<'a> Interprete<'a> {
         Ok(())
     }
 
-    pub fn ejecutar_guardado(&mut self, g: Guardado) -> Resultado<()> {
-        // Un contenido corto y entero no necesita el búfer grande.
-        let lector = match &g.resto {
-            None => {
-                let tam = (g.datos.len() + 1).min(64 << 10);
-                Lector::con_capacidad(g, 0, tam)
+    pub fn ejecutar_guardado(&mut self, mut g: Guardado) -> Resultado<()> {
+        // Si el contenido entero está ya en memoria, la ruta rápida corre directamente sobre él.
+        if g.resto.is_none() {
+            let datos = g.datos.clone();
+            let n = self.ventana(&datos)?;
+            g.pos = n;
+            if g.pos >= datos.len() {
+                return Ok(());
             }
-            Some(_) => Lector::new(g, 0),
-        };
-        self.ejecutar_lector(lector).map(|_| ())
+            let tam = (datos.len() - g.pos + 1).min(64 << 10);
+            let lector = Lector::con_capacidad(g, 0, tam);
+            return self.ejecutar_lector(lector).map(|_| ());
+        }
+        self.ejecutar_lector(Lector::new(g, 0)).map(|_| ())
     }
 
     pub fn ejecutar_origen<O: Origen>(&mut self, origen: O) -> Resultado<O> {
@@ -805,7 +822,7 @@ impl<'a> Interprete<'a> {
         while i < tope {
             match v[i] {
                 b' ' | b'\n' | b'\r' | b'\t' => i += 1,
-                b'0'..=b'9' | b'-' | b'.' => {
+                b'0'..=b'9' | b'-' | b'+' | b'.' => {
                     let Some((x, n)) = numero(&v[i..i + 40]) else { return Ok(i) };
                     if self.ops.nums.len() >= TOPE_OPERANDOS {
                         self.ops.limpiar();
@@ -814,6 +831,72 @@ impl<'a> Interprete<'a> {
                     i += n;
                     if v[i] == b' ' {
                         i += 1;
+                    }
+                }
+                b'/' => {
+                    let mut n = 1;
+                    let mut ok = true;
+                    while n < 24 {
+                        let c = v[i + n];
+                        if !es_regular(c) {
+                            break;
+                        }
+                        if c == b'#' {
+                            ok = false;
+                            break;
+                        }
+                        n += 1;
+                    }
+                    if !ok || n >= 24 {
+                        return Ok(i);
+                    }
+                    if self.ops.nums.len() + self.ops.objs.len() >= TOPE_OPERANDOS {
+                        self.ops.limpiar();
+                    }
+                    self.ops.objs.push(Objeto::Nombre(Nombre::new(&v[i + 1..i + n])));
+                    i += n;
+                    if v[i] == b' ' {
+                        i += 1;
+                    }
+                }
+                b'(' => {
+                    // Cadena literal simple (sin escapes, paréntesis anidados ni CR).
+                    let mut j = i + 1;
+                    let mut simple = true;
+                    while j < tope {
+                        let c = v[j];
+                        if c == b')' {
+                            break;
+                        }
+                        if c == b'\\' || c == b'(' || c == b'\r' {
+                            simple = false;
+                            break;
+                        }
+                        j += 1;
+                    }
+                    if !simple || j >= tope {
+                        return Ok(i);
+                    }
+                    let texto = &v[i + 1..j];
+                    let mut k = j + 1;
+                    while k < tope && matches!(v[k], b' ' | b'\n' | b'\r' | b'\t') {
+                        k += 1;
+                    }
+                    if k + 2 < v.len()
+                        && v[k] == b'T'
+                        && v[k + 1] == b'j'
+                        && !es_regular(v[k + 2])
+                        && self.marcas.is_empty()
+                    {
+                        self.mostrar_cadena(texto, true)?;
+                        self.ops.limpiar();
+                        i = k + 2;
+                    } else {
+                        if self.ops.nums.len() + self.ops.objs.len() >= TOPE_OPERANDOS {
+                            self.ops.limpiar();
+                        }
+                        self.ops.objs.push(Objeto::Cadena(texto.to_vec()));
+                        i = j + 1;
                     }
                 }
                 b'a'..=b'z' | b'A'..=b'Z' => {
@@ -847,6 +930,19 @@ impl<'a> Interprete<'a> {
                                     self.trayecto.curva(p1, p2, p3);
                                 }
                             }
+                            b'v' => {
+                                if let Some([x2, y2, x3, y3]) = self.ops.ultimos() {
+                                    let (p2, p3) = (self.punto(x2, y2), self.punto(x3, y3));
+                                    let p1 = self.trayecto.actual().unwrap_or(p3);
+                                    self.trayecto.curva(p1, p2, p3);
+                                }
+                            }
+                            b'y' => {
+                                if let Some([x1, y1, x3, y3]) = self.ops.ultimos() {
+                                    let (p1, p3) = (self.punto(x1, y1), self.punto(x3, y3));
+                                    self.trayecto.curva(p1, p3, p3);
+                                }
+                            }
                             b'h' => self.trayecto.cerrar(),
                             b'S' => self.pintar(None, true)?,
                             b'f' | b'F' => self.pintar(Some(Regla::NoNulo), false)?,
@@ -856,6 +952,30 @@ impl<'a> Interprete<'a> {
                             b'Q' => self.restaurar()?,
                             _ => self.ejecutar(&v[i..i + 1])?,
                         }
+                    } else if n == 2 && self.marcas.is_empty() {
+                        match [b0, v[i + 1]] {
+                            [b'B', b'I'] => return Ok(i),
+                            [b'r', b'e'] => {
+                                if let Some([x, y, w, h]) = self.ops.ultimos() {
+                                    let p = [
+                                        self.punto(x, y),
+                                        self.punto(x + w, y),
+                                        self.punto(x + w, y + h),
+                                        self.punto(x, y + h),
+                                    ];
+                                    self.trayecto.mover(p[0]);
+                                    for q in &p[1..] {
+                                        self.trayecto.linea(*q);
+                                    }
+                                    self.trayecto.cerrar();
+                                }
+                            }
+                            [b'r', b'g'] => self.color(Espacio::Rgb, false),
+                            [b'R', b'G'] => self.color(Espacio::Rgb, true),
+                            [b'B', b'T'] | [b'E', b'T'] | [b'T', b'f'] | [b'T', b'm'] | [b'T', b'd'] | [b'T', b'D']
+                            | [b'T', b'j'] => self.texto(&v[i..i + 2], true)?,
+                            _ => self.ejecutar(&v[i..i + 2])?,
+                        }
                     } else {
                         if n == 2 && b0 == b'B' && v[i + 1] == b'I' {
                             return Ok(i);
@@ -864,6 +984,9 @@ impl<'a> Interprete<'a> {
                     }
                     self.ops.limpiar();
                     i += n;
+                    if v[i] == b' ' || v[i] == b'\n' {
+                        i += 1;
+                    }
                 }
                 _ => return Ok(i),
             }
@@ -920,30 +1043,43 @@ const POTENCIAS: [f64; 19] =
 /// por la potencia de diez redondea igual que un análisis decimal exacto.
 #[inline]
 fn numero(v: &[u8]) -> Option<(f64, usize)> {
-    let neg = v[0] == b'-';
-    let ini = neg as usize;
-    let mut i = ini;
+    let b0 = v[0];
+    let neg = b0 == b'-';
+    let mut i = (neg || b0 == b'+') as usize;
     let mut m = 0u64;
-    let mut punto = usize::MAX;
+    let mut cifras = 0usize;
     while i < v.len() {
-        let c = v[i];
-        let d = c.wrapping_sub(b'0');
+        let d = v[i].wrapping_sub(b'0');
         if d < 10 {
             m = m.wrapping_mul(10).wrapping_add(d as u64);
-        } else if c == b'.' && punto == usize::MAX {
-            punto = i;
+            cifras += 1;
+            i += 1;
         } else {
             break;
         }
-        i += 1;
     }
-    let cifras = i - ini - (punto != usize::MAX) as usize;
+    let mut frac = 0usize;
+    if i < v.len() && v[i] == b'.' {
+        i += 1;
+        let f0 = i;
+        while i < v.len() {
+            let d = v[i].wrapping_sub(b'0');
+            if d < 10 {
+                m = m.wrapping_mul(10).wrapping_add(d as u64);
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        frac = i - f0;
+        cifras += frac;
+    }
     if cifras == 0 || cifras > 18 || m >= 1 << 53 || i == v.len() || es_regular(v[i]) {
         return None;
     }
     let mut x = m as f64;
-    if punto != usize::MAX {
-        x /= POTENCIAS[i - 1 - punto];
+    if frac > 0 {
+        x /= POTENCIAS[frac];
     }
     Some((if neg { -x } else { x }, i))
 }
