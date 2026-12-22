@@ -86,7 +86,7 @@ fn main() -> ExitCode {
         let fuente: Arc<dyn lince::Fuente> = Arc::new(FuenteFichero::abrir(ruta)?);
         // LINCE_HILOS=n fija los hilos (para medir); por defecto, todos los núcleos.
         let ejecutor: Arc<dyn lince::Ejecutor> = match std::env::var("LINCE_HILOS").ok().and_then(|v| v.parse().ok()) {
-            Some(n) => Arc::new(lince::Hilos(n)),
+            Some(n) => Arc::new(lince::Hilos::new(n)),
             None => lince::ejecutor_por_defecto(),
         };
         let doc = lince::Documento::abrir_con(fuente, ejecutor)?;

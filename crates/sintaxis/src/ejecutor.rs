@@ -8,6 +8,10 @@ pub trait Ejecutor: Send + Sync {
     /// Llama a `f(i)` para cada `i` en `0..n`, quizá en paralelo, y vuelve cuando han terminado
     /// todas.
     fn para_cada(&self, n: usize, f: &(dyn Fn(usize) + Sync));
+    /// Llama a `f`, que va a repartir varias veces: quien use hilos puede tenerlos listos mientras dure.
+    fn con_equipo(&self, f: &mut dyn FnMut()) {
+        f();
+    }
 }
 
 /// Todo en el hilo que llama.

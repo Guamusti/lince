@@ -1024,6 +1024,91 @@ impl Talleres {
     }
 }
 
+/// Los paths de unas listas que aún no se sabe si son simples, repartidos en lotes.
+struct Dudas<'a> {
+    listas: Listas<'a>,
+    /// Lista y dudoso donde empieza cada lote, y al final donde acaba todo.
+    cortes: Vec<(usize, usize)>,
+    lotes: usize,
+}
+
+impl<'a> Dudas<'a> {
+    fn new(listas: Listas<'a>) -> Self {
+        const PUNTOS: usize = 2000;
+        let mut cortes = vec![(0, 0)];
+        let mut n = 0;
+        for (l, (lista, _)) in listas.iter().enumerate() {
+            for k in 0..lista.dudosos() {
+                if n >= PUNTOS {
+                    cortes.push((l, k));
+                    n = 0;
+                }
+                n += lista.puntos_dudosos(k);
+            }
+        }
+        let lotes = if n > 0 { cortes.len() } else { cortes.len() - 1 };
+        cortes.push((listas.len(), 0));
+        Dudas { listas, cortes, lotes }
+    }
+
+    fn mirar(&self, i: usize) {
+        let (a, b) = (self.cortes[i], self.cortes[i + 1]);
+        for (l, (lista, _)) in self.listas.iter().enumerate().take(b.0 + 1).skip(a.0) {
+            let fin = if l == b.0 { b.1 } else { lista.dudosos() };
+            for k in (if l == a.0 { a.1 } else { 0 })..fin {
+                lista.resolver(k);
+            }
+        }
+    }
+}
+
+/// Píxeles premultiplicados a bytes sobre blanco, con el alfa a 255 si lo hay.
+fn a_bytes<const N: usize>(px: &[Px], sal: &mut [u8]) {
+    let (pg, pr) = px.as_chunks::<8>();
+    let (sg, sr) = sal.split_at_mut(pg.len() * 8 * N);
+    for (p, s) in pg.iter().zip(sg.chunks_exact_mut(8 * N)) {
+        a_bytes_8::<N>(p, s);
+    }
+    if !pr.is_empty() {
+        let (mut p, mut s) = ([[0.0; 4]; 8], [0u8; 32]);
+        p[..pr.len()].copy_from_slice(pr);
+        a_bytes_8::<N>(&p, &mut s[..8 * N]);
+        let n = sr.len();
+        sr.copy_from_slice(&s[..n]);
+    }
+}
+
+#[inline]
+fn a_bytes_8<const N: usize>(p: &[Px; 8], s: &mut [u8]) {
+    if p.iter().all(|p| *p == [0.0; 4]) {
+        return s.fill(255);
+    }
+    // Sumar 2^23 deja el entero más cercano en los bits bajos.
+    const DOS23: f32 = 8388608.0;
+    let t = p.map(|p| {
+        let f = 1.0 - p[3];
+        // Un `map` por paso y comparaciones sueltas (`clamp` cuida los NaN): así sale con instrucciones de cuatro.
+        let v = p.map(|c| c + f);
+        let v = v.map(|c| if c > 0.0 { c } else { 0.0 });
+        let v = v.map(|c| if c < 1.0 { c } else { 1.0 });
+        let v = v.map(|c| c * 255.0 + DOS23);
+        u32::from_le_bytes(v.map(|c| c.to_bits() as u8)) & 0xff_ffff
+    });
+    if N == 3 {
+        // Cuatro píxeles son tres palabras.
+        for (s, t) in s.as_chunks_mut::<12>().0.iter_mut().zip(t.as_chunks::<4>().0) {
+            let w = [t[0] | t[1] << 24, t[1] >> 8 | t[2] << 16, t[2] >> 16 | t[3] << 8];
+            for (s, w) in s.as_chunks_mut::<4>().0.iter_mut().zip(w) {
+                *s = w.to_le_bytes();
+            }
+        }
+    } else {
+        for (s, t) in s.as_chunks_mut::<4>().0.iter_mut().zip(t) {
+            *s = (t | 255 << 24).to_le_bytes();
+        }
+    }
+}
+
 /// Pinta las listas sobre la capa, por bandas.
 pub fn pintar_listas(capa: &mut Capa, listas: Listas, reparto: Reparto) {
     if capa.ancho == 0 || capa.alto == 0 || listas.iter().all(|l| l.0.ops.is_empty()) {
@@ -1032,7 +1117,9 @@ pub fn pintar_listas(capa: &mut Capa, listas: Listas, reparto: Reparto) {
     let (ancho, x0, y0) = (capa.ancho, capa.x0, capa.y0);
     let trozos: Vec<Mutex<&mut [Px]>> = capa.px.chunks_mut(FILAS * ancho).map(Mutex::new).collect();
     let talleres = Talleres::default();
-    reparto(trozos.len(), &|i| {
+    let dudas = Dudas::new(listas);
+    reparto(dudas.lotes + trozos.len(), &|i| {
+        let Some(i) = i.checked_sub(dudas.lotes) else { return dudas.mirar(i) };
         if listas.iter().all(|l| l.1.de(i).is_empty()) {
             return;
         }
@@ -1055,22 +1142,27 @@ pub fn pintar_en_bytes<const N: usize>(
     listas: Listas,
     reparto: Reparto,
 ) -> Option<Vec<u8>> {
+    const { assert!(N == 3 || N == 4) };
     let largo = ancho.checked_mul(alto)?.checked_mul(N)?;
-    let mut sal = Vec::new();
-    sal.try_reserve_exact(largo).ok()?;
-    sal.resize(largo, 255u8);
+    // Pedirla a ceros no toca la memoria: la estrena cada hilo con su banda. Antes se mira si la hay.
+    Vec::<u8>::new().try_reserve_exact(largo).ok()?;
+    let mut sal = vec![0u8; largo];
     if largo == 0 {
         return Some(sal);
     }
     let trozos: Vec<Mutex<&mut [u8]>> = sal.chunks_mut(FILAS * ancho * N).map(Mutex::new).collect();
     let talleres = Talleres::default();
-    reparto(trozos.len(), &|i| {
+    // Antes de las bandas, qué paths son simples: si se dejara para cuando hace falta, las bandas vecinas, que
+    // suelen necesitar los mismos, se esperarían unas a otras.
+    let dudas = Dudas::new(listas);
+    reparto(dudas.lotes + trozos.len(), &|i| {
+        let Some(i) = i.checked_sub(dudas.lotes) else { return dudas.mirar(i) };
         let Ok(mut sal) = trozos[i].lock() else {
             return;
         };
         let pinta = listas.iter().any(|l| !l.1.de(i).is_empty());
         if !pinta && capa.is_none() {
-            return; // blanca
+            return sal.fill(255); // blanca
         }
         let n = sal.len() / N;
         talleres.con(|t| {
@@ -1085,16 +1177,7 @@ pub fn pintar_en_bytes<const N: usize>(
                 b.ejecutar_banda(t, listas, i);
                 b.terminar(t);
             }
-            for (s, p) in sal.as_chunks_mut::<N>().0.iter_mut().zip(&px) {
-                if *p == [0.0; 4] {
-                    continue;
-                }
-                let f = 1.0 - p[3];
-                // El alfa queda en 255 (ya inicializado), que es lo que toca sobre fondo opaco.
-                for k in 0..N.min(3) {
-                    s[k] = ((p[k] + f).clamp(0.0, 1.0) * 255.0 + 0.5) as i32 as u8;
-                }
-            }
+            a_bytes::<N>(&px, &mut sal);
             t.px = px;
         });
     });

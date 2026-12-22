@@ -40,7 +40,7 @@ fn pdf(contenidos: &[&str]) -> Vec<u8> {
 fn iguales(que: &str, contenidos: &[&str]) -> Vec<u8> {
     let bytes = pdf(contenidos);
     let con = |hilos| {
-        let d = Documento::abrir_con(Arc::new(FuenteMemoria(bytes.clone())), Arc::new(Hilos(hilos))).expect("abrir");
+        let d = Documento::abrir_con(Arc::new(FuenteMemoria(bytes.clone())), Arc::new(Hilos::new(hilos))).expect("abrir");
         d.dibujar(1, LADO as u32).expect("dibujar").rgb
     };
     let (uno, varios) = (con(1), con(4));

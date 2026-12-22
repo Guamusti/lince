@@ -16,7 +16,9 @@ pub struct Trayecto {
 }
 
 /// Tolerancia de aplanado de curvas, en píxeles.
-pub const TOLERANCIA: f64 = 0.02;
+pub const TOLERANCIA: f64 = 0.05;
+/// Hasta esta flecha basta una sola cuerda, que no compensa el área que quita.
+const RECTA: f64 = 0.01;
 /// Segmentos máximos por curva: una curva enorme fuera de la página no puede costar millones.
 const TOPE_SEGMENTOS: f64 = 4096.0;
 
@@ -84,13 +86,13 @@ impl Trayecto {
         let (dx1, dy1) = (p0.x - 2.0 * p1.x + p2.x, p0.y - 2.0 * p1.y + p2.y);
         let (dx2, dy2) = (p1.x - 2.0 * p2.x + p3.x, p1.y - 2.0 * p2.y + p3.y);
         let m2 = (dx1 * dx1 + dy1 * dy1).max(dx2 * dx2 + dy2 * dy2);
-        if 0.75 * 0.75 * m2 <= TOLERANCIA * TOLERANCIA {
+        if 0.75 * 0.75 * m2 <= RECTA * RECTA {
             self.puntos.push(p3); // un solo segmento
             return;
         }
         let m = m2.sqrt();
         let n = (0.75 * m / TOLERANCIA).sqrt().ceil();
-        let n = if n.is_finite() { n.clamp(1.0, TOPE_SEGMENTOS) as usize } else { 1 };
+        let n = if n.is_finite() { n.clamp(2.0, TOPE_SEGMENTOS) as usize } else { 1 };
         self.puntos.reserve(n);
         if n > 1 {
             self.suaves.resize(self.puntos.len(), false);
@@ -102,11 +104,14 @@ impl Trayecto {
             let ay = -p0.y + 3.0 * (p1.y - p2.y) + p3.y;
             let by = 3.0 * (p0.y - 2.0 * p1.y + p2.y);
             let cy = 3.0 * (p1.y - p0.y);
+            // Las cuerdas van por dentro de la curva y le quitan área: en cada una, los 2/3 de su flecha,
+            // -B''/(8n²), por su largo. Los puntos se sacan esos 2/3, y el área queda con error O(1/n⁴).
+            let k = 0.5 * inv * inv;
             for i in 1..n {
                 let t = i as f64 * inv;
                 self.puntos.push(Punto::new(
-                    ((ax * t + bx) * t + cx) * t + p0.x,
-                    ((ay * t + by) * t + cy) * t + p0.y,
+                    ((ax * t + bx) * t + cx) * t + p0.x - (ax * t + bx / 3.0) * k,
+                    ((ay * t + by) * t + cy) * t + p0.y - (ay * t + by / 3.0) * k,
                 ));
             }
         }

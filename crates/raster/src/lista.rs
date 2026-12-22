@@ -163,7 +163,7 @@ pub struct Lista {
     /// Bytes de lo que cuelga de las operaciones (listas y capas de los grupos).
     pub anidado: usize,
     /// Paths que quizá sean simples: el primero de sus `fines`, en orden, y sus vueltas cuando se miran.
-    pub dudosos: Vec<(u32, OnceLock<i8>)>,
+    pub dudosos: Vec<(Geo, OnceLock<i8>)>,
 }
 
 /// Puntos de un path hasta los que se mira si es simple.
@@ -292,21 +292,35 @@ impl Lista {
         } else {
             Forma::General
         };
+        let g = Geo { sub0: sub0 as u32, sub1: self.fines.len() as u32, pt0: pt0 as u32, regla, forma, caja };
         if forma == Forma::General && self.vueltas.len() <= sub0 && self.pts.len() - pt0 <= TOPE_SIMPLE {
-            self.dudosos.push((sub0 as u32, OnceLock::new()));
+            self.dudosos.push((g, OnceLock::new()));
         }
-        Some(Geo { sub0: sub0 as u32, sub1: self.fines.len() as u32, pt0: pt0 as u32, regla, forma, caja })
+        Some(g)
     }
 
     /// Las vueltas de un path entero si es simple (lo que no se cruza ni se solapa se suma sin más), y 0 si no.
     /// `None` si sus subpaths ya vienen marcados, o no, en `vueltas`. Se mira la primera vez que se pinta: así lo
     /// hace el hilo que lo necesita.
     pub fn duda(&self, g: &Geo) -> Option<i8> {
-        let i = self.dudosos.binary_search_by_key(&g.sub0, |d| d.0).ok()?;
-        Some(*self.dudosos[i].1.get_or_init(|| {
-            let n = self.fines[g.sub1 as usize - 1] as usize - g.pt0 as usize;
-            vueltas(n, self.subs(g))
-        }))
+        let i = self.dudosos.binary_search_by_key(&g.sub0, |d| d.0.sub0).ok()?;
+        Some(self.resolver(i))
+    }
+
+    /// Cuántos paths están por mirar o se han mirado así.
+    pub fn dudosos(&self) -> usize {
+        self.dudosos.len()
+    }
+
+    pub fn puntos_dudosos(&self, i: usize) -> usize {
+        let g = &self.dudosos[i].0;
+        self.fines[g.sub1 as usize - 1] as usize - g.pt0 as usize
+    }
+
+    /// Mira uno de ellos, si nadie lo ha hecho ya.
+    pub fn resolver(&self, i: usize) -> i8 {
+        let (g, v) = &self.dudosos[i];
+        *v.get_or_init(|| vueltas(self.puntos_dudosos(i), self.subs(g)))
     }
 
     pub fn subs<'a>(&'a self, g: &Geo) -> impl Iterator<Item = &'a [Punto]> + use<'a> {
@@ -324,7 +338,7 @@ impl Lista {
 
     /// Bytes que ocupa, más o menos.
     pub fn peso(&self) -> usize {
-        self.ops.len() * size_of::<Op>() + self.pts.len() * 16 + self.fines.len() * 4 + (self.discos.len() + self.dudosos.len() + self.motas.len()) * 12 + self.anidado
+        self.ops.len() * size_of::<Op>() + self.pts.len() * 16 + self.fines.len() * 4 + (self.discos.len() + self.motas.len()) * 12 + self.dudosos.len() * size_of::<(Geo, OnceLock<i8>)>() + self.anidado
     }
 
     pub fn vaciar(&mut self) {

@@ -26,47 +26,10 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Lado máximo de la imagen pedida, en píxeles: protege de reservas absurdas.
 pub const TOPE_LADO: u32 = 32_768;
 
-/// Reparte las tareas entre hilos con `std::thread::scope`: todos terminan antes de volver.
 #[cfg(not(target_arch = "wasm32"))]
-pub struct Hilos(pub usize);
-
+mod hilos;
 #[cfg(not(target_arch = "wasm32"))]
-impl Hilos {
-    /// Tantos hilos como núcleos tenga la máquina.
-    pub fn todos() -> Self {
-        Hilos(std::thread::available_parallelism().map_or(1, |n| n.get()))
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl Ejecutor for Hilos {
-    fn hilos(&self) -> usize {
-        self.0.max(1)
-    }
-    fn para_cada(&self, n: usize, f: &(dyn Fn(usize) + Sync)) {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        let hilos = self.hilos().min(n);
-        if hilos <= 1 {
-            return Secuencial.para_cada(n, f);
-        }
-        let siguiente = AtomicUsize::new(0);
-        let correr = || {
-            loop {
-                let i = siguiente.fetch_add(1, Ordering::Relaxed);
-                if i >= n {
-                    break;
-                }
-                f(i);
-            }
-        };
-        std::thread::scope(|s| {
-            for _ in 1..hilos {
-                s.spawn(correr);
-            }
-            correr();
-        });
-    }
-}
+pub use hilos::Hilos;
 
 /// El ejecutor por defecto: hilos en nativo, secuencial en WebAssembly.
 pub fn ejecutor_por_defecto() -> Arc<dyn Ejecutor> {
@@ -178,7 +141,11 @@ impl Documento {
     ) -> Resultado<(Vec<u8>, Avisos)> {
         let reparto = |n: usize, f: &(dyn Fn(usize) + Sync)| self.ejecutor.para_cada(n, f);
         let o = Opciones { hilos: self.ejecutor.hilos(), ..o.clone() };
-        interp::dibujar_pagina::<N>(&self.doc, &self.fuentes, p, m, w as usize, h as usize, &o, &reparto)
+        let mut r = None;
+        self.ejecutor.con_equipo(&mut || {
+            r = Some(interp::dibujar_pagina::<N>(&self.doc, &self.fuentes, p, m, w as usize, h as usize, &o, &reparto));
+        });
+        r.unwrap_or_else(|| Err(Error::new("el ejecutor no ha hecho el trabajo")))
     }
 }
 
