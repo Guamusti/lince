@@ -7,7 +7,7 @@
 use std::sync::Mutex;
 
 use funciones::Funcion;
-use raster::{Capa, Matriz, Punto, Px, Reparto};
+use raster::{Caja, Capa, Matriz, Punto, Px, Reparto};
 use sintaxis::{Dic, Documento, Flujo};
 
 use crate::color::{Espacio, entero, numeros};
@@ -390,6 +390,18 @@ impl Malla {
         f: Option<&Funcion>,
         reparto: Reparto,
     ) -> Option<Capa> {
+        // Solo lo que toca la malla.
+        let c = self.pos.iter().fold([f32::MAX, f32::MAX, f32::MIN, f32::MIN], |c, p| {
+            [c[0].min(p[0]), c[1].min(p[1]), c[2].max(p[0]), c[3].max(p[1])]
+        });
+        let c = c.map(f64::from);
+        let c = Caja::new(c[0], c[1], c[2], c[3]).por(m);
+        let corta = |a: f64, b: f64, ini: usize, n: usize| {
+            let (i, f) = (ini as f64, (ini + n) as f64);
+            let a = (a.floor() - 1.0).clamp(i, f) as usize;
+            (a, ((b.ceil() + 1.0).clamp(i, f) as usize).saturating_sub(a))
+        };
+        let ((x0, ancho), (y0, alto)) = (corta(c.x0, c.x1, x0, ancho), corta(c.y0, c.y1, y0, alto));
         let mut capa = Capa::new(x0, y0, ancho, alto)?;
         let n = self.num_tris();
         if n == 0 || ancho == 0 || alto == 0 {
@@ -473,47 +485,64 @@ impl Malla {
             comps.iter_mut().for_each(Vec::clear);
             duenos.clear();
             for (x, p) in fila.iter_mut().enumerate() {
-                let mut suma = [0.0f32; 4];
-                let mut c = [0.0f32; 4];
-                let mut hay = 0;
+                if directo {
+                    // Dentro de un triángulo el color es lineal: sus muestras suman lo que la de su centro
+                    // tantas veces como sean.
+                    let mut suma = [0.0f32; 4];
+                    let mut hay = 0;
+                    let mut m: [[u32; SS]; SS] = std::array::from_fn(|j| {
+                        std::array::from_fn(|i| quien[(y * SS + j) * w + x * SS + i])
+                    });
+                    while let Some(q) = m.as_flattened().iter().copied().find(|&q| q != 0) {
+                        let (mut n, mut sx, mut sy) = (0, 0, 0);
+                        for (j, m) in m.iter_mut().enumerate() {
+                            for (i, m) in m.iter_mut().enumerate() {
+                                if *m == q {
+                                    *m = 0;
+                                    n += 1;
+                                    sx += (i * 256) as i32 + 128 + DESVIO[j];
+                                    sy += (j * 256) as i32 + 128;
+                                }
+                            }
+                        }
+                        hay += n;
+                        let n = n as f32;
+                        let v = self.tri(q as usize - 1);
+                        let (x0, y1) = ((x * SS * 256) as i32, (y * SS * 256) as i32 + y0);
+                        let k = pesos(v.map(|v| {
+                            [(pos[v][0] - x0) as f32 - sx as f32 / n, (pos[v][1] - y1) as f32 - sy as f32 / n]
+                        }));
+                        for (i, s) in suma[..nc.min(4)].iter_mut().enumerate() {
+                            *s += n * (0..3).map(|e| k[e] * self.col[v[e] * nc + i]).sum::<f32>();
+                        }
+                    }
+                    if hay > 0 {
+                        let k = 1.0 / (SS * SS) as f32;
+                        let a = hay as f32 * k;
+                        let s = suma.map(|v| (v * k).clamp(0.0, a));
+                        *p = if nc == 1 { [s[0], s[0], s[0], a] } else { [s[0], s[1], s[2], a] };
+                    }
+                    continue;
+                }
                 for j in 0..SS {
                     for i in 0..SS {
                         let q = quien[(y * SS + j) * w + x * SS + i];
                         if q == 0 {
                             continue;
                         }
-                        hay += 1;
                         let v = self.tri(q as usize - 1);
                         let sx = ((x * SS + i) as i32 * 256 + 128 + DESVIO[j]) as f32;
                         let sy = ((y * SS + j) as i32 * 256 + 128) as f32;
-                        let [a, b, d] = v.map(|v| [pos[v][0] as f32 - sx, (pos[v][1] - y0) as f32 - sy]);
-                        let k = [cruz(b, d), cruz(d, a), cruz(a, b)];
-                        let t = 1.0 / (k[0] + k[1] + k[2]);
-                        let k = if t.is_finite() { k.map(|k| k * t) } else { [1.0, 0.0, 0.0] };
+                        let k = pesos(v.map(|v| [pos[v][0] as f32 - sx, (pos[v][1] - y0) as f32 - sy]));
                         let comp = |i: usize| (0..3).map(|e| k[e] * self.col[v[e] * nc + i]).sum::<f32>();
-                        if directo {
-                            for (i, s) in c[..nc.min(4)].iter_mut().enumerate() {
-                                *s = comp(i);
-                            }
-                            for (s, c) in suma.iter_mut().zip(c) {
-                                *s += c;
-                            }
-                        } else {
-                            for (i, s) in comps.iter_mut().enumerate() {
-                                s.push(comp(i) as f64);
-                            }
-                            duenos.push(x as u32);
+                        for (i, s) in comps.iter_mut().enumerate() {
+                            s.push(comp(i) as f64);
                         }
+                        duenos.push(x as u32);
                     }
                 }
-                let k = 1.0 / (SS * SS) as f32;
-                let a = hay as f32 * k;
-                if directo && hay > 0 {
-                    let s = suma.map(|v| (v * k).clamp(0.0, a));
-                    *p = if nc == 1 { [s[0], s[0], s[0], a] } else { [s[0], s[1], s[2], a] };
-                }
             }
-            if directo || duenos.is_empty() {
+            if duenos.is_empty() {
                 continue;
             }
             let c = match f {
@@ -533,6 +562,14 @@ impl Malla {
             }
         }
     }
+}
+
+/// Lo que pesa cada vértice de un triángulo en el origen.
+#[inline(always)]
+fn pesos([a, b, c]: [[f32; 2]; 3]) -> [f32; 3] {
+    let k = [cruz(b, c), cruz(c, a), cruz(a, b)];
+    let t = 1.0 / (k[0] + k[1] + k[2]);
+    if t.is_finite() { k.map(|k| k * t) } else { [1.0, 0.0, 0.0] }
 }
 
 fn cruz(a: [f32; 2], b: [f32; 2]) -> f32 {
@@ -568,6 +605,8 @@ fn marcar(t: [[i32; 2]; 3], ancho: i32, alto: i32, quien: &mut [u32], marca: u32
         (dx, dy, -dx * p[1] as i64 + dy * p[0] as i64 - !dentro as i64)
     };
     let e = [arista(a, b), arista(b, c), arista(c, a)];
+    // En uno pequeño todo cabe en 32 bits, contando desde una esquina de su caja.
+    let chico = x1 - x0 < 1 << 13 && y1 - y0 < 1 << 13;
     for j in j0..=j1 {
         let d = 128 + DESVIO[(j & 3) as usize];
         let (i0, i1) = (((x0 - d + 255) >> 8).max(0), ((x1 - d) >> 8).min(ancho - 1));
@@ -577,6 +616,16 @@ fn marcar(t: [[i32; 2]; 3], ancho: i32, alto: i32, quien: &mut [u32], marca: u32
         let (x, y) = ((i0 * 256 + d) as i64, (j * 256 + 128) as i64);
         let mut v = e.map(|(dx, dy, k)| dx * y - dy * x + k);
         let fila = &mut quien[(j * ancho + i0) as usize..=(j * ancho + i1) as usize];
+        if chico {
+            let v = v.map(|v| v as i32);
+            let p = e.map(|e| e.1 as i32 * 256);
+            for (i, q) in fila.iter_mut().enumerate() {
+                let i = i as i32;
+                let s = (v[0] - p[0] * i) | (v[1] - p[1] * i) | (v[2] - p[2] * i);
+                *q = if s >= 0 { marca } else { *q };
+            }
+            continue;
+        }
         for q in fila {
             if (v[0] | v[1] | v[2]) >= 0 {
                 *q = marca;

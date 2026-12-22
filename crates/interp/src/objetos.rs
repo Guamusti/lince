@@ -1090,18 +1090,24 @@ struct Repetida {
 
 impl Pintor for Repetida {
     fn fila(&self, x0: usize, y: usize, sal: &mut [raster::Px]) {
+        // De píxeles a pasos desde la esquina de la celda, y de lo que sobra de un paso a texeles.
+        let (px, py) = self.paso;
+        let a = Matriz::new(1.0 / px, 0.0, 0.0, 1.0 / py, -self.caja.x0 / px, -self.caja.y0 / py).tras(&self.inv);
+        let b = self.m.tras(&Matriz::new(px.abs(), 0.0, 0.0, py.abs(), self.caja.x0, self.caja.y0));
+        let muestras: [Punto; 16] = std::array::from_fn(|k| {
+            a.vector(Punto::new((k % 4) as f64 * 0.25 + 0.125, (k / 4) as f64 * 0.25 + 0.125))
+        });
+        let (ancho, alto) = (self.c.ancho as f64, self.c.alto as f64);
         for (i, s) in sal.iter_mut().enumerate() {
             let mut c = [0.0f32; 4];
-            for k in 0..16 {
-                let p = Punto::new(
-                    (x0 + i) as f64 + (k % 4) as f64 * 0.25 + 0.125,
-                    y as f64 + (k / 4) as f64 * 0.25 + 0.125,
-                );
-                let q = self.inv.aplicar(p);
-                let u = (q.x - self.caja.x0).rem_euclid(self.paso.0) + self.caja.x0;
-                let v = (q.y - self.caja.y0).rem_euclid(self.paso.1) + self.caja.y0;
-                let q = self.m.aplicar(Punto::new(u, v));
-                if q.x >= 0.0 && q.y >= 0.0 && q.x < self.c.ancho as f64 && q.y < self.c.alto as f64 {
+            let p = a.aplicar(Punto::new((x0 + i) as f64, y as f64));
+            for d in &muestras {
+                let (u, v) = (p.x + d.x, p.y + d.y);
+                // Con paso negativo, lo que sobra se cuenta desde el otro lado.
+                let u = if px < 0.0 { u.ceil() - u } else { u - u.floor() };
+                let v = if py < 0.0 { v.ceil() - v } else { v - v.floor() };
+                let q = b.aplicar(Punto::new(u, v));
+                if q.x >= 0.0 && q.y >= 0.0 && q.x < ancho && q.y < alto {
                     let t = self.c.px[q.y as usize * self.c.ancho + q.x as usize];
                     (0..4).for_each(|k| c[k] += t[k]);
                 }
