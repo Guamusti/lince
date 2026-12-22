@@ -2,10 +2,15 @@
 # GitHub son un M1 virtual de 3 núcleos y 7 GB: sirven para comparar los dos motores en ARM, no para adelantar los
 # tiempos del M1 Pro de la arena. Solo se lanza a mano: `gh workflow run mac.yml`.
 name: Medir en un Mac
+run-name: Medir en un Mac (${{ inputs.maquina }}, semilla ${{ inputs.semilla }})
 
 on:
   workflow_dispatch:
     inputs:
+      maquina:
+        description: Máquina (si GitHub no tiene libres de una, probar la otra)
+        type: choice
+        options: [macos-15, macos-14]
       semilla:
         description: Semilla de los PDFs
         default: "7340211"
@@ -23,7 +28,7 @@ env:
 
 jobs:
   medir:
-    runs-on: macos-15
+    runs-on: ${{ inputs.maquina }}
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
