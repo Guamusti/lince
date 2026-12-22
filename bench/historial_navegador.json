@@ -55,5 +55,24 @@
    "p95": 71.8,
    "suma": 32864.3
   }
+ },
+ {
+  "iteracion": "F11 · optimización general",
+  "commit": "9769017",
+  "fecha": "2026-12-22T16:04",
+  "pdfs": 1121,
+  "comparados": 1046,
+  "respaldo": 40,
+  "gana_lince": 618,
+  "lince": {
+   "mediana": 6,
+   "p95": 79.7,
+   "suma": 34086.7
+  },
+  "pdfjs": {
+   "mediana": 6.7,
+   "p95": 76.5,
+   "suma": 33666.7
+  }
  }
 ]
