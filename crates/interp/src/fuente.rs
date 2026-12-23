@@ -118,6 +118,8 @@ struct Compuesta {
     cmap: CMap,
     /// Los códigos son Unicode, no CIDs.
     unicode: bool,
+    /// Con códigos Unicode y una colección CJK de Adobe: el CID del espacio, al que siguen los del resto del ASCII.
+    ascii: Option<u32>,
     a_gid: Option<Vec<u8>>,
     /// Sin programa propio: el glifo se busca por su texto.
     sustituida: bool,
@@ -337,7 +339,7 @@ impl Fuente {
             Clase::Compuesta(f) => {
                 let (codigo, n) = f.cmap.siguiente(s);
                 let cid = f.cmap.cid(codigo, n);
-                let ancho = buscar(&f.anchos, cid).unwrap_or(f.dw) / 1000.0;
+                let ancho = f.ancho(codigo, cid) / 1000.0;
                 let g = self.programa.as_ref().and_then(|p| f.glifo(p, codigo, cid));
                 // Una sustituta más ancha que la original se estrecha.
                 let estrecha = |g| match self.programa.as_ref().and_then(|p| p.avance(g)) {
@@ -363,6 +365,15 @@ impl Fuente {
 }
 
 impl Compuesta {
+    /// `/W` va por CID. De los códigos Unicode solo se sabe el CID del ASCII; los demás son de anchura completa.
+    fn ancho(&self, codigo: u32, cid: u32) -> f64 {
+        let cid = match self.ascii {
+            None => Some(cid),
+            Some(espacio) => (0x20..=0x7e).contains(&codigo).then(|| codigo - 0x20 + espacio),
+        };
+        cid.and_then(|c| buscar(&self.anchos, c)).unwrap_or(self.dw)
+    }
+
     fn glifo(&self, p: &Programa, codigo: u32, cid: u32) -> Option<u32> {
         if self.sustituida || self.unicode {
             let u = match self.textos.as_ref().and_then(|t| t.texto(codigo)) {
@@ -453,9 +464,12 @@ fn compuesta(doc: &Documento, d: &Dic) -> Option<(Compuesta, Option<Arc<Programa
     let cjk = matches!(orden.as_deref(), Some(Objeto::Cadena(s)) if [&b"Japan1"[..], b"GB1", b"CNS1", b"Korea1", b"KR"].contains(&s.as_slice()));
     let directo = nombre_de(d.get(b"ToUnicode"), doc).is_some_and(|n| n.starts_with("Identity"));
     let dw2 = numeros(doc, h.get(b"DW2"));
+    // Los CMap «HW» de Japan1 llevan el ASCII a las letras de media anchura.
+    let media = nombre_de(d.get(b"Encoding"), doc).is_some_and(|n| n.contains("-HW-"));
     let c = Compuesta {
         cmap,
         unicode,
+        ascii: (unicode && cjk).then_some(if media { 231 } else { 1 }),
         a_gid: h.get(b"CIDToGIDMap").and_then(|o| bytes_de(doc, o, 1 << 17)),
         sustituida,
         textos,

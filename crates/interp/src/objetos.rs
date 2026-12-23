@@ -844,7 +844,7 @@ impl<'a> Interprete<'a> {
                     },
                 },
             };
-            p = Arc::new(Calada { alfa: p, color });
+            p = Arc::new(Calada { alfa: p, color, mate: None });
         } else {
             if matches!(d.get(b"SMaskInData"), Some(Objeto::Entero(1 | 2))) && !d.contiene(b"SMask") {
                 // La opacidad va en la propia imagen, en otro canal.
@@ -853,7 +853,7 @@ impl<'a> Interprete<'a> {
                 let n = d.get(b"ColorSpace").and_then(|o| self.espacio_de(o)).map_or(0, |e| e.componentes());
                 poner_parametro(self.doc, &mut g.dic, b"Colores", Objeto::Entero(n as i64))?;
                 if let Some(alfa) = self.pintor_imagen(&g, clave, &ctm, Some(false), None)? {
-                    p = Arc::new(Calada { alfa, color: Err(p) });
+                    p = Arc::new(Calada { alfa, color: Err(p), mate: None });
                 }
             }
             for (k, mascara) in [(&b"SMask"[..], false), (b"Mask", true)] {
@@ -863,12 +863,19 @@ impl<'a> Interprete<'a> {
                 // Una `/Mask` que no es `/ImageMask` se usa como si fuera suave.
                 let mascara = mascara && imagen::es_mascara(self.doc, &m.dic);
                 if let Some(alfa) = self.pintor_imagen(m, o.como_ref(), &ctm, Some(mascara), None)? {
-                    p = Arc::new(Calada { alfa, color: Err(p) });
+                    p = Arc::new(Calada { alfa, color: Err(p), mate: self.mate(d, &m.dic) });
                     break;
                 }
             }
         }
         self.pintar_con(&t, Regla::NoNulo, p, self.estado.alfa_relleno)
+    }
+
+    /// El `/Matte` de la máscara `m` de la imagen `d`, en RGB.
+    fn mate(&mut self, d: &Dic, m: &Dic) -> Option<[f32; 3]> {
+        let mate = numeros(self.doc, m.get(b"Matte"));
+        let e = self.espacio_de(d.get(b"ColorSpace")?)?;
+        (!mate.is_empty() && mate.len() == e.componentes()).then(|| e.rgb(&mate))
     }
 
     /// El pintor de una imagen. `alfa`: si es una máscara y si está al revés (0 pinta).

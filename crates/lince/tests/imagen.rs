@@ -109,3 +109,70 @@ fn grande_comprimida_igual_que_sin_comprimir() {
     assert!(faltan != entera);
     assert!(peor(&faltan, &dibujar(corta, true, "")) <= Some(1), "sin el final");
 }
+
+/// Una página de 60 × 60 con la imagen `/I` por toda ella. `mascara`: su `/SMask`.
+fn a_toda_pagina(dic: &str, datos: &[u8], mascara: Option<(&str, &[u8])>) -> Vec<u8> {
+    let mut p = Pdf::new();
+    let cat = p.reservar();
+    let pags = p.reservar();
+    let base = " /Type /XObject /Subtype /Image /BitsPerComponent 8";
+    let smask = mascara.map(|(d, v)| p.flujo(&format!("{base} /ColorSpace /DeviceGray {d}"), v));
+    let smask = smask.map_or(String::new(), |n| format!("/SMask {n} 0 R"));
+    let i = p.flujo(&format!("{base} {dic} {smask}"), datos);
+    let c = p.flujo("", b"60 0 0 60 0 0 cm /I Do");
+    let pag = p.obj(format!(
+        "<< /Type /Page /Parent {pags} 0 R /MediaBox [0 0 60 60] /Contents {c} 0 R /Resources << /XObject << /I {i} 0 R >> >> >>"
+    ));
+    p.poner(pags, format!("<< /Type /Pages /Kids [{pag} 0 R] /Count 1 >>"));
+    p.poner(cat, format!("<< /Type /Catalog /Pages {pags} 0 R >>"));
+    let d = Documento::abrir(Arc::new(FuenteMemoria(p.terminar(cat)))).expect("abrir");
+    d.dibujar(1, 60).expect("dibujar").rgb
+}
+
+/// Un JPEG de un solo componente se dibuja igual declare el submuestreo que declare.
+#[test]
+fn jpeg_gris_con_submuestreo() {
+    for original in [&include_bytes!("gris.jpg")[..], include_bytes!("gris_progresivo.jpg")] {
+        let dibujar = |j: &[u8]| {
+            a_toda_pagina("/Width 45 /Height 29 /ColorSpace /DeviceGray /Filter /DCTDecode", j, None)
+        };
+        let bien = dibujar(original);
+        assert!(bien.iter().any(|&v| v < 60) && bien.iter().any(|&v| v > 200));
+        // El submuestreo va 11 bytes después de la marca del marco (SOF0 o SOF2).
+        let sof = original.windows(4).position(|w| w[0] == 0xff && matches!(w[1], 0xc0 | 0xc2) && w[2..] == [0, 11]);
+        let en = sof.expect("sin marco") + 11;
+        assert_eq!(original[en], 0x11);
+        for submuestreo in [0x22, 0x21, 0x12, 0x41] {
+            let mut j = original.to_vec();
+            j[en] = submuestreo;
+            assert!(dibujar(&j) == bien, "{submuestreo:x}");
+        }
+    }
+}
+
+/// Una imagen ya mezclada con el color de `/Matte` se ve como la que viene sin mezclar.
+#[test]
+fn mascara_con_matte() {
+    let (w, h) = (20, 20);
+    let mate = [0.2, 0.0, 1.0];
+    let (mut sin, mut con, mut alfa) = (Vec::new(), Vec::new(), Vec::new());
+    for i in 0..w * h {
+        let a = [255, 128, 64, 0][i % w / 5];
+        alfa.push(a);
+        for (k, m) in mate.iter().enumerate() {
+            let c = [200, 90, 30][k] as f64 / 255.0;
+            sin.push((c * 255.0) as u8);
+            con.push(((m + a as f64 / 255.0 * (c - m)) * 255.0).round() as u8);
+        }
+    }
+    let rgb = "/Width 20 /Height 20 /ColorSpace /DeviceRGB";
+    let gris = "/Width 20 /Height 20";
+    let bien = a_toda_pagina(rgb, &sin, Some((gris, &alfa)));
+    let matte = format!("{gris} /Matte [0.2 0 1]");
+    let peor = |a: &[u8]| a.iter().zip(&bien).map(|(a, b)| a.abs_diff(*b)).max();
+    assert!(peor(&a_toda_pagina(rgb, &con, Some((&matte, &alfa)))) <= Some(2));
+    // Sin `/Matte`, los mismos datos son otra imagen; y uno con otro número de colores no cuenta.
+    let sucia = a_toda_pagina(rgb, &con, Some((gris, &alfa)));
+    assert!(peor(&sucia) > Some(20));
+    assert!(a_toda_pagina(rgb, &con, Some((&format!("{gris} /Matte [0.2]"), &alfa))) == sucia);
+}

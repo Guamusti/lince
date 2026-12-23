@@ -116,7 +116,8 @@ impl<O: Origen> Origen for Flate<O> {
                 self.pos = cabecera_zlib(&self.e)?;
                 self.empezado = true;
             }
-            if self.q + MARGEN > self.s.len() {
+            // También si está justo en el límite: un bloque sin comprimir llega hasta él y de ahí no pasa.
+            if self.q + MARGEN >= self.s.len() {
                 self.s.copy_within(self.q - VENTANA..self.q, 0);
                 (self.ini, self.q) = (VENTANA, VENTANA);
             }
@@ -181,6 +182,30 @@ mod tests {
         }
         assert!(inflar(&comp, 1000).is_err());
         assert!(inflar(b"basura", 1000).is_err());
+    }
+
+    /// Bloques sin comprimir, que llenan la salida justo hasta el límite.
+    #[test]
+    fn sin_comprimir_por_trozos() {
+        let datos: Vec<u8> = (0..700_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
+        let mut comp = vec![0x78, 1];
+        for (i, t) in datos.chunks(65_535).enumerate() {
+            let n = t.len() as u16;
+            comp.push(((i + 1) * 65_535 >= datos.len()) as u8);
+            comp.extend(n.to_le_bytes());
+            comp.extend((!n).to_le_bytes());
+            comp.extend(t);
+        }
+        let mut f = Flate::new(EnMemoria::new(&comp));
+        let (mut sal, mut buf) = (Vec::new(), [0; 1000]);
+        for _ in 0..datos.len() {
+            match f.leer(&mut buf).expect("flate") {
+                0 => break,
+                n => sal.extend_from_slice(&buf[..n]),
+            }
+        }
+        assert!(sal == datos);
+        assert!(inflar(&comp, usize::MAX).expect("inflar") == datos);
     }
 
     #[test]

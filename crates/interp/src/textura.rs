@@ -349,6 +349,8 @@ impl Colocada {
 pub struct Calada {
     pub alfa: Arc<dyn Pintor>,
     pub color: Result<[f32; 3], Arc<dyn Pintor>>,
+    /// `/Matte`: el color con el que la imagen viene ya mezclada, que hay que quitarle (11.6.5.3).
+    pub mate: Option<[f32; 3]>,
 }
 
 impl Pintor for Calada {
@@ -359,7 +361,14 @@ impl Pintor for Calada {
             Err(q) => {
                 let mut v = vec![[0.0; 4]; sal.len()];
                 q.fila(x0, y, &mut v);
-                for (p, c) in sal.iter_mut().zip(v) {
+                for (p, mut c) in sal.iter_mut().zip(v) {
+                    if let Some(m) = &self.mate
+                        && p[3] > 0.0
+                    {
+                        for (c, m) in c.iter_mut().zip(m) {
+                            *c = (m + (*c - m) / p[3]).clamp(0.0, 1.0);
+                        }
+                    }
                     *p = [c[0], c[1], c[2], c[3] * p[3]];
                 }
             }

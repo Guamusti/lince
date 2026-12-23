@@ -132,9 +132,46 @@ pub enum Espacio {
     Patron(Option<Arc<Espacio>>),
 }
 
-/// Conversión de CMYK sin perfil (10.3.5).
-fn de_cmyk(c: f32, m: f32, y: f32, k: f32) -> [f32; 3] {
-    [(1.0 - c) * (1.0 - k), (1.0 - m) * (1.0 - k), (1.0 - y) * (1.0 - k)]
+/// Lo que engorda el punto de cada tinta (C, M, Y, K), visto por R, G y B: `x + x(1 − x)(a + b(1 − 2x))`.
+const GANANCIA: [[[f32; 2]; 4]; 3] = [
+    [[-0.9533, 0.4054], [0.458, 0.0894], [0.634, 0.3137], [-0.5439, 0.4282]],
+    [[0.2345, -0.0269], [-0.7699, 0.6007], [0.2434, -0.3503], [-0.617, 0.4738]],
+    [[0.8439, 0.1984], [-0.0275, -0.0273], [-0.6645, 0.4036], [-0.6498, 0.4688]],
+];
+
+/// Raíz del color de las 16 superposiciones de tintas macizas, en el orden de los bits CMYK.
+const MEZCLAS: [[f32; 16]; 3] = [
+    [
+        1.0, 0.3692, 1.0085, 0.3622, 0.9539, 0.3747, 0.9631, 0.3188, -0.4345, -0.3956, -0.0386, -0.3733, 0.3628, -0.0524,
+        0.4231, -0.0575,
+    ],
+    [
+        1.0, 0.3542, 0.973, 0.3376, 0.2949, -0.0988, 0.3407, -0.0721, 0.8222, 0.287, 0.8054, 0.2807, 0.4008, -0.1928,
+        0.4499, -0.1307,
+    ],
+    [
+        1.0, 0.3589, 0.3015, -0.03, 0.7417, 0.1988, 0.3552, -0.2295, 0.9622, 0.3726, 0.5145, 0.036, 0.7504, 0.2089, 0.4627,
+        -0.1256,
+    ],
+];
+
+/// CMYK a sRGB como se vería impreso en offset (SWOP), que es lo que enseñan los demás lectores; la conversión sin perfil
+/// de 10.3.5 da colores chillones. Es el modelo de Neugebauer con la corrección de Yule-Nielsen (n = 2): cada punto es una
+/// mezcla de las 16 superposiciones posibles. Los números están ajustados por mínimos cuadrados.
+#[inline]
+fn de_cmyk(t: [f32; 4]) -> [f32; 3] {
+    std::array::from_fn(|i| {
+        let p: [f32; 4] = std::array::from_fn(|j| {
+            let ([a, b], x) = (GANANCIA[i][j], t[j]);
+            x + x * (1.0 - x) * (a + b * (1.0 - 2.0 * x))
+        });
+        let mezcla = |a: f32, b: f32, p: f32| a + (b - a) * p;
+        let m = &MEZCLAS[i];
+        let k: [f32; 8] = std::array::from_fn(|j| mezcla(m[2 * j], m[2 * j + 1], p[3]));
+        let y: [f32; 4] = std::array::from_fn(|j| mezcla(k[2 * j], k[2 * j + 1], p[2]));
+        let v = mezcla(mezcla(y[0], y[1], p[1]), mezcla(y[2], y[3], p[1]), p[0]).clamp(0.0, 1.0);
+        v * v
+    })
 }
 
 /// De XYZ con blanco D65 a sRGB.
@@ -286,7 +323,7 @@ impl Espacio {
     pub fn inicial(&self) -> [f32; 3] {
         match self {
             Espacio::Tintas { n, .. } => self.rgb(&vec![1.0; *n]),
-            Espacio::Cmyk => [0.0; 3],
+            Espacio::Cmyk => de_cmyk([0.0, 0.0, 0.0, 1.0]),
             Espacio::Lab { rango, .. } => self.rgb(&[0.0, rango[0].max(0.0), rango[2].max(0.0)]),
             _ => self.rgb(&[0.0; 3]),
         }
@@ -306,7 +343,7 @@ impl Espacio {
         match self {
             Espacio::Gris => [v(0); 3],
             Espacio::Rgb => [v(0), v(1), v(2)],
-            Espacio::Cmyk => de_cmyk(v(0), v(1), v(2), v(3)),
+            Espacio::Cmyk => de_cmyk([v(0), v(1), v(2), v(3)]),
             Espacio::Calibrado { gris: true, gamma, .. } => {
                 let y = (v(0) as f64).powf(gamma[0]);
                 de_xyz(D65.map(|b| b * y))
@@ -346,6 +383,12 @@ impl Espacio {
                     *s = [u(r), u(g), u(b), 1.0];
                 }
             }
+            (Espacio::Cmyk, [c, m, y, k, ..]) => {
+                for ((((s, &c), &m), &y), &k) in sal.iter_mut().zip(c).zip(m).zip(y).zip(k) {
+                    let [r, g, b] = de_cmyk([u(c), u(m), u(y), u(k)]);
+                    *s = [r, g, b, 1.0];
+                }
+            }
             (Espacio::Tintas { n, alterno, f, .. }, _) if c.len() >= *n => {
                 let mut t = Vec::new();
                 f.evaluar(sal.len(), &c[..*n], &mut t);
@@ -367,5 +410,40 @@ impl Espacio {
     /// Si promediar componentes y convertir es lo mismo que convertir y promediar.
     pub fn es_lineal(&self) -> bool {
         matches!(self, Espacio::Gris | Espacio::Rgb)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Los colores de una imprenta (SWOP), que es lo que enseñan los demás lectores.
+    #[test]
+    fn cmyk_como_impreso() {
+        for (t, rgb) in [
+            ([0, 0, 0, 0], [255, 255, 255]),
+            ([0, 0, 0, 100], [35, 31, 32]),
+            ([0, 0, 0, 50], [147, 149, 152]),
+            ([100, 0, 0, 0], [0, 174, 239]),
+            ([0, 100, 0, 0], [236, 0, 140]),
+            ([0, 0, 100, 0], [255, 242, 0]),
+            ([0, 100, 100, 0], [237, 28, 36]),
+            ([100, 0, 100, 0], [0, 166, 81]),
+            ([100, 100, 0, 0], [46, 49, 146]),
+            ([100, 100, 100, 100], [0, 0, 0]),
+        ] {
+            let c = t.map(|v| v as f64 / 100.0);
+            let r = Espacio::Cmyk.rgb(&c).map(|v| v * 255.0);
+            assert!(r.iter().zip(rgb).all(|(a, b)| (a - b as f32).abs() < 25.0), "{t:?}: {r:?} y no {rgb:?}");
+            // Por lotes, lo mismo.
+            let mut s = [[0.0; 4]];
+            Espacio::Cmyk.rgb_lote(&c.map(|v| vec![v]), &mut s);
+            assert_eq!(s[0][..3], Espacio::Cmyk.rgb(&c));
+        }
+        // El papel y los grises del texto, casi clavados, y más tinta nunca aclara.
+        assert_eq!(Espacio::Cmyk.rgb(&[0.0; 4]), [1.0; 3]);
+        let gris: Vec<f32> = (0..=50).map(|k| Espacio::Cmyk.rgb(&[0.0, 0.0, 0.0, k as f64 / 50.0])[1]).collect();
+        assert!(gris.windows(2).all(|g| g[1] < g[0]));
+        assert!((gris[50] * 255.0 - 31.0).abs() < 2.0);
     }
 }

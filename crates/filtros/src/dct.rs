@@ -311,6 +311,11 @@ impl Jpeg {
             }
             self.comps.push(Comp { id: c[0], h, v, tq: c[2] as usize & 3, ..Comp::default() });
         }
+        // Con un solo componente los bloques van sueltos, fila a fila, declare el submuestreo que declare (A.2.2).
+        // Muchos JPEG en gris dicen 2×2.
+        if let [c] = &mut self.comps[..] {
+            (c.h, c.v) = (1, 1);
+        }
         self.hmax = self.comps.iter().map(|c| c.h).max().unwrap_or(1);
         self.vmax = self.comps.iter().map(|c| c.v).max().unwrap_or(1);
         let (mw, mh) = (self.ancho.div_ceil(8 * self.hmax), self.alto.div_ceil(8 * self.vmax));

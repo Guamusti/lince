@@ -112,5 +112,24 @@
    "p95": 68.9,
    "suma": 71376.3
   }
+ },
+ {
+  "iteracion": "F15a · inflate con tabla junta",
+  "commit": "7a089c3",
+  "fecha": "2026-12-23T12:58",
+  "pdfs": 1133,
+  "comparados": 1045,
+  "respaldo": 39,
+  "gana_lince": 641,
+  "lince": {
+   "mediana": 5.5,
+   "p95": 79.6,
+   "suma": 33824.9
+  },
+  "pdfjs": {
+   "mediana": 7.2,
+   "p95": 74,
+   "suma": 42554.2
+  }
  }
 ]

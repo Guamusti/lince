@@ -83,7 +83,7 @@ fn par_impar_y_gris_y_cmyk() {
     let img = abrir(pdf).dibujar(1, 10).expect("dibujar");
     assert_eq!(px(&img, 0, 0), [128, 128, 128]);
     assert_eq!(px(&img, 3, 3), [255, 255, 255]); // el agujero
-    assert_eq!(px(&img, 4, 4), [0, 0, 0]); // k = 1: negro
+    assert!(px(&img, 4, 4).iter().all(|&v| v < 40)); // k = 1: el negro de la imprenta, que no llega a 0
 }
 
 #[test]
