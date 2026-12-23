@@ -1916,5 +1916,145 @@
    }
   },
   "version": "0.1.0"
+ },
+ {
+  "iteracion": "Teseo (mejor motor actual en pdf-arena, WSL)",
+  "motor": "Teseo",
+  "version": "0.1.0",
+  "commit": null,
+  "fecha": "2026-12-23T20:03",
+  "maquina": "WSL Linux x86_64, 20 hilos",
+  "lado": 1000,
+  "tope": 120,
+  "sesiones": {
+   "guiones": {
+    "estado": "ok",
+    "abrir": 5.6e-05,
+    "pagina": 0.003024,
+    "total": 0.00308,
+    "pico_mb": 12,
+    "n": 3
+   },
+   "helipuerto": {
+    "estado": "ok",
+    "abrir": 9.9e-05,
+    "pagina": 0.304834,
+    "total": 0.304933,
+    "pico_mb": 188,
+    "n": 3
+   },
+   "infinito p1": {
+    "estado": "ok",
+    "abrir": 0.075093,
+    "pagina": 0.014724,
+    "total": 0.089817,
+    "pico_mb": 86,
+    "n": 3
+   },
+   "infinito p517283": {
+    "estado": "ok",
+    "abrir": 0.075852,
+    "pagina": 0.015899,
+    "total": 0.091751,
+    "pico_mb": 90,
+    "n": 3
+   },
+   "infinito p999999": {
+    "estado": "ok",
+    "abrir": 0.071776,
+    "pagina": 0.01548,
+    "total": 0.088853,
+    "pico_mb": 84,
+    "n": 3
+   },
+   "fractal": {
+    "estado": "ok",
+    "abrir": 6.8e-05,
+    "pagina": 0.04756,
+    "total": 0.047996,
+    "pico_mb": 71,
+    "n": 3
+   },
+   "gigapixel": {
+    "estado": "ok",
+    "abrir": 7.5e-05,
+    "pagina": 2.089925,
+    "total": 2.09,
+    "pico_mb": 366,
+    "n": 3
+   },
+   "abismo": {
+    "estado": "ok",
+    "abrir": 8.5e-05,
+    "pagina": 0.495819,
+    "total": 0.495904,
+    "pico_mb": 217,
+    "n": 3
+   },
+   "malla": {
+    "estado": "ok",
+    "abrir": 8.6e-05,
+    "pagina": 0.168904,
+    "total": 0.16899,
+    "pico_mb": 124,
+    "n": 3
+   },
+   "babel p1": {
+    "estado": "ok",
+    "abrir": 7.1e-05,
+    "pagina": 0.029774,
+    "total": 0.029845,
+    "pico_mb": 19,
+    "n": 3
+   },
+   "babel p2": {
+    "estado": "ok",
+    "abrir": 6.8e-05,
+    "pagina": 0.035745,
+    "total": 0.03587,
+    "pico_mb": 20,
+    "n": 3
+   },
+   "oraculo": {
+    "estado": "ok",
+    "abrir": 5.6e-05,
+    "pagina": 0.006229,
+    "total": 0.006771,
+    "pico_mb": 16,
+    "n": 3
+   },
+   "firmamento": {
+    "estado": "ok",
+    "abrir": 5.5e-05,
+    "pagina": 0.032544,
+    "total": 0.032599,
+    "pico_mb": 28,
+    "n": 3
+   },
+   "enigma": {
+    "estado": "ok",
+    "abrir": 6e-05,
+    "pagina": 2.802612,
+    "total": 2.802672,
+    "pico_mb": 47,
+    "n": 3
+   },
+   "ovillo": {
+    "estado": "ok",
+    "abrir": 7.9e-05,
+    "pagina": 0.235348,
+    "total": 0.239424,
+    "pico_mb": 126,
+    "n": 3
+   },
+   "cebolla": {
+    "estado": "ok",
+    "abrir": 8e-05,
+    "pagina": 0.140846,
+    "total": 0.140926,
+    "pico_mb": 53,
+    "n": 3
+   }
+  }
  }
 ]
