@@ -1,0 +1,108 @@
+[
+ {
+  "iteracion": "F15a · inflate con tabla junta",
+  "commit": "7a089c3",
+  "fecha": "2026-12-23",
+  "pdfs": 1000,
+  "comparados": 995,
+  "motores": {
+   "lince": {
+    "mediana": 15.5,
+    "p95": 111.2,
+    "suma": 31.2,
+    "fallos": 4,
+    "dif_mediana": 3.53,
+    "dif_p95": 10.81
+   },
+   "lince1": {
+    "mediana": 26.8,
+    "p95": 215.5,
+    "suma": 62.6,
+    "fallos": 5,
+    "dif_mediana": 3.53,
+    "dif_p95": 10.81
+   },
+   "pdfium": {
+    "mediana": 14.3,
+    "p95": 95.5,
+    "suma": 30.9,
+    "fallos": 4
+   },
+   "mupdf": {
+    "mediana": 18.9,
+    "p95": 125.9,
+    "suma": 34.8,
+    "fallos": 2,
+    "dif_mediana": 2.53,
+    "dif_p95": 7.14
+   }
+  },
+  "mas_rapido": {
+   "lince": 328,
+   "pdfium": 514,
+   "mupdf": 153
+  }
+ },
+ {
+  "iteracion": "F15b · fallos en PDFs corrientes",
+  "commit": "7b38783",
+  "fecha": "2026-12-23",
+  "pdfs": 1000,
+  "comparados": 996,
+  "motores": {
+   "lince": {
+    "mediana": 10.1,
+    "p95": 67.9,
+    "suma": 20.0,
+    "fallos": 4,
+    "dif_mediana": 3.4,
+    "dif_p95": 8.09
+   },
+   "lince1": {
+    "mediana": 17.4,
+    "p95": 115.0,
+    "suma": 39.5,
+    "fallos": 4,
+    "dif_mediana": 3.4,
+    "dif_p95": 8.09
+   },
+   "pdfium": {
+    "mediana": 9.3,
+    "p95": 56.8,
+    "suma": 19.8,
+    "fallos": 4
+   },
+   "mupdf": {
+    "mediana": 12.1,
+    "p95": 76.9,
+    "suma": 22.7,
+    "fallos": 2,
+    "dif_mediana": 2.53,
+    "dif_p95": 7.14
+   }
+  },
+  "mas_rapido": {
+   "lince": 346,
+   "pdfium": 497,
+   "mupdf": 153
+  },
+  "chrome": {
+   "pdfs": 334,
+   "comparados": 328,
+   "respaldo": 2,
+   "gana_lince": 198,
+   "motores": {
+    "lince": {
+     "mediana": 25.0,
+     "p95": 190.8,
+     "suma": 20.3
+    },
+    "pdfjs": {
+     "mediana": 32.9,
+     "p95": 191.9,
+     "suma": 22.0
+    }
+   }
+  }
+ }
+]

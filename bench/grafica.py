@@ -17,8 +17,13 @@ def main():
     if os.path.exists(os.path.join(AQUI, "historial_navegador.json")):
         with open(os.path.join(AQUI, "historial_navegador.json"), encoding="utf8") as f:
             nav = json.load(f)
+    reales = []
+    if os.path.exists(os.path.join(AQUI, "historial_reales.json")):
+        with open(os.path.join(AQUI, "historial_reales.json"), encoding="utf8") as f:
+            reales = json.load(f)
     incrustar = lambda x: json.dumps(x, ensure_ascii=False).replace("</", "<\\/")
-    html = PLANTILLA.replace("__DATOS__", incrustar(hist)).replace("__NAVEGADOR__", incrustar(nav))
+    html = PLANTILLA.replace("__DATOS__", incrustar(hist)).replace("__NAVEGADOR__", incrustar(nav)) \
+        .replace("__REALES__", incrustar(reales))
     sal = os.path.join(AQUI, "evolucion.html")
     with open(sal, "w", encoding="utf8") as f:
         f.write(html)
@@ -107,7 +112,14 @@ header { position: relative; padding-right: 90px; }
 
 <ol class="iter" id="iteraciones"></ol>
 
-<h2>En el lector: PDFs normales en Chrome</h2>
+<section id="reales" hidden>
+<h2>Uso diario: PDFs reales de la web</h2>
+<p class="sub" id="realessub"></p>
+<div class="tabla"><table id="tablareales"></table></div>
+<p class="nota" id="realesnota"></p>
+</section>
+
+<h2>En el lector: el corpus de pruebas de pdf.js en Chrome</h2>
 <p class="sub" id="navsub"></p>
 <div class="rejilla" id="navegador"></div>
 
@@ -127,6 +139,7 @@ header { position: relative; padding-right: 90px; }
 
 <script type="application/json" id="datos">__DATOS__</script>
 <script type="application/json" id="datosnav">__NAVEGADOR__</script>
+<script type="application/json" id="datosreales">__REALES__</script>
 <script>
 "use strict";
 const hist = JSON.parse(document.getElementById("datos").textContent);
@@ -187,6 +200,40 @@ const estadoTxt = r => r.estado === "tope" ? "no termina a tiempo" : "error: " +
       + `En otras ${nf(u.respaldo, 0)} pasa el turno a pdf.js. La línea de pdf.js es la de la última medida. Escala logarítmica.`;
   }
   ol.style.listStyle = "none"; ol.style.paddingLeft = "0";
+}
+
+// Los PDFs reales: solo la última tanda, porque los tiempos de tandas distintas no se pueden comparar.
+{
+  const reales = JSON.parse(document.getElementById("datosreales").textContent);
+  const u = reales[reales.length - 1], antes = reales[reales.length - 2];
+  if (u) {
+    document.getElementById("reales").hidden = false;
+    document.getElementById("realessub").textContent = `Abrir y dibujar la primera página de ${nf(u.pdfs, 0)} PDFs recogidos de la web (SafeDocs), a 1200 px. `
+      + `Tiempos de las ${nf(u.comparados, 0)} que abren todos. ${corto(u.iteracion)}, ${u.fecha}.`;
+    const t = document.getElementById("tablareales");
+    const fila = (celdas, tag) => {
+      const tr = document.createElement("tr");
+      celdas.forEach((c, i) => { const d = document.createElement(tag); d.textContent = c; if (i) { d.className = "n"; d.style.textAlign = "right"; } tr.appendChild(d); });
+      t.appendChild(tr);
+    };
+    fila(["Motor", "Mediana", "Percentil 95", "Suma", "No abre", "Diferencia con PDFium"], "th");
+    const N = { lince: "Lince, todos los hilos", lince1: "Lince, un hilo (como en el navegador)", pdfium: "PDFium (Chrome)", mupdf: "MuPDF" };
+    for (const k in N) {
+      const m = u.motores[k];
+      fila([N[k], nf(m.mediana, 1) + " ms", nf(m.p95, 1) + " ms", nf(m.suma, 1) + " s", nf(m.fallos, 0),
+        m.dif_mediana == null ? "—" : `${nf(m.dif_mediana, 1)} (p95 ${nf(m.dif_p95, 1)})`], "td");
+    }
+    if (u.chrome) for (const [k, n] of [["lince", "En Chrome: Lince"], ["pdfjs", "En Chrome: pdf.js"]]) {
+      const m = u.chrome.motores[k];
+      fila([n, nf(m.mediana, 1) + " ms", nf(m.p95, 1) + " ms", nf(m.suma, 1) + " s", "—", "—"], "td");
+    }
+    const g = u.mas_rapido;
+    let nota = `El más rápido de los tres: Lince en ${g.lince}, PDFium en ${g.pdfium} y MuPDF en ${g.mupdf}. `;
+    if (u.chrome) nota += `En Chrome son ${u.chrome.pdfs} de esos PDFs, y Lince gana en ${u.chrome.gana_lince} de ${u.chrome.comparados}. `;
+    nota += "La diferencia es la media por canal, de 0 a 255; la de MuPDF sirve de vara de medir. ";
+    if (antes) nota += `En ${corto(antes.iteracion)} la de Lince era ${nf(antes.motores.lince.dif_mediana, 1)} (p95 ${nf(antes.motores.lince.dif_p95, 1)}).`;
+    document.getElementById("realesnota").textContent = nota;
+  }
 }
 
 const SVGNS = "http://www.w3.org/2000/svg";
