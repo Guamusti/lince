@@ -252,20 +252,50 @@ fn parece_bloque(e: &[u8], bit: usize) -> bool {
     if v & 7 != 4 || v >> 3 & 31 > 29 || v >> 8 & 31 > 29 {
         return false;
     }
-    let n = (v >> 13 & 15) as usize + 4;
     // Longitudes de tres bits: los códigos tienen que llenar el árbol entero.
-    let mut w = u128::from(v >> 17 & ((1 << 39) - 1)) | u128::from(bits_en(e, bit + 56)) << 39;
-    let mut s = 0u32;
-    for _ in 0..n {
-        s += (128 >> (w as u32 & 7)) & 127;
-        w >>= 3;
-    }
-    s == 128
+    let n = 3 * ((v >> 13 & 15) as u32 + 4);
+    let w = u128::from(v >> 17 & ((1 << 39) - 1)) | u128::from(bits_en(e, bit + 56)) << 39;
+    let w = w as u64 & (!0 >> (64 - n));
+    let de = |i: u32| CUATRO[(w >> i) as usize % 4096] as u32;
+    de(0) + de(12) + de(24) + de(36) + de(48) == 128
 }
+
+/// Cuánto árbol, de 128, llenan cuatro longitudes de tres bits.
+const CUATRO: [u16; 4096] = {
+    let mut t = [0; 4096];
+    let mut i = 0;
+    while i < 4096 {
+        let mut k = 0;
+        while k < 12 {
+            t[i] += (128 >> (i >> k & 7)) & 127;
+            k += 3;
+        }
+        i += 1;
+    }
+    t
+};
 
 /// El primer bit de `desde..hasta` donde puede empezar un bloque dinámico.
 fn buscar(e: &[u8], desde: usize, hasta: usize) -> Option<usize> {
-    (desde..hasta).find(|&b| parece_bloque(e, b))
+    let mut b = desde;
+    while b < hasta {
+        // Lo que pide `parece_bloque` de los 13 primeros bits, mirado en 40 sitios a la vez.
+        let v = bits_en(e, b);
+        let mut m = !v & !(v >> 1) & v >> 2;
+        m &= !(v >> 4 & v >> 5 & v >> 6 & v >> 7) & !(v >> 9 & v >> 10 & v >> 11 & v >> 12) & ((1 << 40) - 1);
+        while m != 0 {
+            let i = b + m.trailing_zeros() as usize;
+            if i >= hasta {
+                return None;
+            }
+            if parece_bloque(e, i) {
+                return Some(i);
+            }
+            m &= m - 1;
+        }
+        b += 40;
+    }
+    None
 }
 
 /// Lo que pasa de un trozo al siguiente en [`FlateParalelo::tuberia`].
@@ -713,5 +743,33 @@ mod tests {
             assert!(paralelo(c.clone()) == t, "nivel {nivel}");
             assert!(por_tuberia(c, usize::MAX, 1).0 == t, "nivel {nivel}, tubería");
         }
+    }
+
+    #[test]
+    fn buscar_como_mirando_uno_a_uno() {
+        // Bits al azar y, de vez en cuando, cabeceras de verdad y ristras de unos.
+        let mut x = 5u64;
+        let mut e: Vec<u8> = (0..60_000)
+            .map(|_| {
+                x = x.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f);
+                (x >> 40) as u8
+            })
+            .collect();
+        (0..60_000).step_by(997).for_each(|i| e[i..i + 3].fill(0xff));
+        // La cuenta de siempre, longitud a longitud.
+        let lento = |b: usize| {
+            let bit = |i: usize| e.get(i / 8).map_or(0, |&x| (x >> (i % 8) & 1) as usize);
+            let n = |i: usize, k: usize| (0..k).map(|j| bit(b + i + j) << j).sum::<usize>();
+            let llena = (0..n(13, 4) + 4).map(|i| (128 >> n(17 + 3 * i, 3)) & 127).sum::<usize>();
+            n(0, 3) == 4 && n(3, 5) < 30 && n(8, 5) < 30 && llena == 128
+        };
+        let total = e.len() * 8;
+        let (mut b, mut hay) = (3, 0);
+        while let Some(i) = buscar(&e, b, total) {
+            assert!((b..i).all(|k| !lento(k)) && lento(i));
+            (b, hay) = (i + 1, hay + 1);
+        }
+        assert!((b..total).all(|k| !lento(k)) && hay > 100);
+        assert_eq!(buscar(&e, 3, 4), None);
     }
 }
