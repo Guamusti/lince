@@ -181,24 +181,24 @@ impl Trozo {
         }
     }
 
-    /// Escribe la salida con la ventana de verdad (`tabla`: los 256 bytes y la ventana detrás).
-    fn completar(&self, tabla: &[u8], sal: &mut [u8]) {
+    /// Escribe la salida con la ventana de verdad.
+    fn completar(&self, tabla: &Tabla, sal: &mut [u8]) {
         let m = &self.marcas[VENTANA.min(self.nm)..self.nm];
         let (a, b) = sal.split_at_mut(m.len());
-        // Donde no hay marcas basta con estrechar las celdas, que sale con vectores.
-        const K: usize = 32;
-        for (s, m) in a.chunks_mut(K).zip(m.chunks(K)) {
-            if m.iter().fold(0, |a, &m| a | m) < 256 {
-                s.iter_mut().zip(m).for_each(|(s, &m)| *s = m as u8);
-            } else {
-                s.iter_mut().zip(m).for_each(|(s, &m)| *s = tabla[m as usize]);
-            }
+        // De cuatro en cuatro celdas: una carga y una escritura para todas.
+        let (ma, ra) = a.as_chunks_mut::<4>();
+        let (mm, rm) = m.as_chunks::<4>();
+        for (s, &[a, b, c, d]) in ma.iter_mut().zip(mm) {
+            let v = a as u64 | (b as u64) << 16 | (c as u64) << 32 | (d as u64) << 48;
+            let de = |i: u32| tabla[(v >> i) as u16 as usize] as u32;
+            *s = (de(0) | de(16) << 8 | de(32) << 16 | de(48) << 24).to_le_bytes();
         }
+        ra.iter_mut().zip(rm).for_each(|(s, &m)| *s = tabla[m as usize]);
         b.copy_from_slice(&self.bytes[self.v8..self.n8]);
     }
 
     /// Los últimos bytes de la salida, precedida de la ventana de `tabla`, a la ventana siguiente.
-    fn ventana(&self, tabla: &[u8], v: &mut Vec<u8>) {
+    fn ventana(&self, tabla: &Tabla, v: &mut Vec<u8>) {
         if self.nm == 0 || self.v8 > 0 {
             // La ventana de los bytes ya son bytes de verdad.
             *v = self.bytes[self.n8.saturating_sub(VENTANA)..self.n8].to_vec();
@@ -206,6 +206,22 @@ impl Trozo {
             *v = self.marcas[self.nm - VENTANA..self.nm].iter().map(|&m| tabla[m as usize]).collect();
         }
     }
+}
+
+/// Qué byte es cada celda: los 256 suyos y la ventana detrás. Es así de larga para no tener que comprobar el índice.
+type Tabla = [u8; 1 << 16];
+
+fn tabla_vacia() -> Box<Tabla> {
+    let mut t = Box::new([0; 1 << 16]);
+    t.iter_mut().zip(0..=255).for_each(|(t, i)| *t = i);
+    t
+}
+
+/// Pone en la tabla los últimos bytes que han salido, que pueden ser menos que una ventana.
+fn poner(tabla: &mut Tabla, v: &[u8]) {
+    let (cero, resto) = tabla[256..256 + VENTANA].split_at_mut(VENTANA - v.len());
+    cero.fill(0);
+    resto.copy_from_slice(v);
 }
 
 /// Alarga un búfer hasta `largo`. Solo conserva los `n` primeros: lo demás queda a cero sin tocarlo, y así no
@@ -381,8 +397,7 @@ impl FlateParalelo {
         (self.repartir)(self.hilos, &|h| {
             let Ok(mut t) = trozos[h].lock() else { return };
             let _aviso = Aviso(&turno, &hay);
-            let mut tabla: Vec<u8> = (0..=255).collect();
-            tabla.resize(256 + VENTANA, 0);
+            let mut tabla = tabla_vacia();
             // Quien toma una pieza la acaba: las siguientes la esperan.
             while !basta.load(Ordering::Relaxed) {
                 let k = siguiente.fetch_add(1, Ordering::Relaxed);
@@ -427,8 +442,7 @@ impl FlateParalelo {
                 }
                 let orden = c.previos.len();
                 let v = std::mem::take(&mut c.ventana);
-                tabla[256..256 + VENTANA - v.len()].fill(0);
-                tabla[256 + VENTANA - v.len()..].copy_from_slice(&v);
+                poner(&mut tabla, &v);
                 t.ventana(&tabla, &mut c.ventana);
                 let antes = c.bit;
                 c.previos.push((antes, v));
@@ -482,9 +496,8 @@ impl FlateParalelo {
             }
         });
         // Los que casan uno detrás de otro, con la ventana de cada uno.
-        let mut buenos: Vec<(usize, usize, Vec<u8>)> = Vec::new();
-        let mut tabla: Vec<u8> = (0..=255).collect();
-        tabla.resize(256 + VENTANA, 0);
+        let mut buenos: Vec<(usize, usize, Box<Tabla>)> = Vec::new();
+        let mut tabla = tabla_vacia();
         let (mut total, mut i) = (0, 0);
         let mut desmesurado = false;
         while i < n {
@@ -498,9 +511,7 @@ impl FlateParalelo {
                 desmesurado = i == 0;
                 break;
             }
-            let v = &self.ventana;
-            tabla[256..256 + VENTANA - v.len()].fill(0);
-            tabla[256 + VENTANA - v.len()..].copy_from_slice(v);
+            poner(&mut tabla, &self.ventana);
             buenos.push((i, t.salida(), tabla.clone()));
             total += t.salida();
             self.bit = t.fin;
