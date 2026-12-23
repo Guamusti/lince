@@ -175,20 +175,46 @@ fn de_cmyk(t: [f32; 4]) -> [f32; 3] {
 }
 
 /// Convierte una fila de muestras CMYK de 8 bits a RGB de 8 bits (con `inv`: `/Decode [1 0 1 0 1 0 1 0]`),
-/// usando tablas precalculadas de la ganancia de punto para evitar convertir a `f64` y reservar por fila.
+/// mediante una tabla 4D de 17⁴ puntos con interpolación simplicial (5 lecturas por píxel, error ≤ 1/255).
 pub fn cmyk8_a_rgb8(fila: &[u8], inv: bool, sal: &mut Vec<u8>) {
-    static TABLA: std::sync::OnceLock<[[[f32; 256]; 4]; 3]> = std::sync::OnceLock::new();
+    const N: usize = 17;
+    const SC: usize = N * N * N;
+    const SM: usize = N * N;
+    const SY: usize = N;
+    const SK: usize = 1;
+    static TABLA: std::sync::OnceLock<Vec<[u8; 3]>> = std::sync::OnceLock::new();
     let tab = TABLA.get_or_init(|| {
-        std::array::from_fn(|i| {
-            std::array::from_fn(|j| {
-                let [a, b] = GANANCIA[i][j];
-                std::array::from_fn(|v| {
-                    let x = v as f32 * (1.0 / 255.0);
-                    x + x * (1.0 - x) * (a + b * (1.0 - 2.0 * x))
-                })
-            })
-        })
+        let mut v = Vec::with_capacity(N * N * N * N);
+        let eje = |i: usize| ((i * 16).min(255) as f32) * (1.0 / 255.0);
+        for c in 0..N {
+            let fc = eje(c);
+            for m in 0..N {
+                let fm = eje(m);
+                for y in 0..N {
+                    let fy = eje(y);
+                    for k in 0..N {
+                        let rgb = de_cmyk([fc, fm, fy, eje(k)]);
+                        v.push(rgb.map(|x| (x.clamp(0.0, 1.0) * 255.0 + 0.5) as u8));
+                    }
+                }
+            }
+        }
+        v
     });
+    // Índice de celda (0..15) y fracción (0..=256) exactos para nodos en 0, 16, ..., 240, 255.
+    const IDX: [(u8, u16); 256] = {
+        let mut a = [(0u8, 0u16); 256];
+        let mut x = 0usize;
+        while x < 256 {
+            a[x] = if x < 240 {
+                ((x >> 4) as u8, ((x & 15) * 16) as u16)
+            } else {
+                (15, (((x - 240) * 256 + 7) / 15) as u16)
+            };
+            x += 1;
+        }
+        a
+    };
     let mut ant_in = [u8::MAX; 4];
     let mut ant_out = [0u8; 3];
     let mut hay_ant = false;
@@ -199,27 +225,33 @@ pub fn cmyk8_a_rgb8(fila: &[u8], inv: bool, sal: &mut Vec<u8>) {
             sal.extend_from_slice(&ant_out);
             continue;
         }
-        let rgb = if p == [0, 0, 0, 0] {
-            [255, 255, 255]
-        } else {
-            let (c, m, y, k) = (p[0] as usize, p[1] as usize, p[2] as usize, p[3] as usize);
-            std::array::from_fn(|i| {
-                let (pc, pm, py, pk) = (tab[i][0][c], tab[i][1][m], tab[i][2][y], tab[i][3][k]);
-                let mez = &MEZCLAS[i];
-                let mut kk = [0.0f32; 8];
-                for j in 0..8 {
-                    kk[j] = mez[2 * j] + (mez[2 * j + 1] - mez[2 * j]) * pk;
-                }
-                let mut yy = [0.0f32; 4];
-                for j in 0..4 {
-                    yy[j] = kk[2 * j] + (kk[2 * j + 1] - kk[2 * j]) * py;
-                }
-                let m0 = yy[0] + (yy[1] - yy[0]) * pm;
-                let m1 = yy[2] + (yy[3] - yy[2]) * pm;
-                let v = (m0 + (m1 - m0) * pc).clamp(0.0, 1.0);
-                (v * v * 255.0 + 0.5) as u8
-            })
-        };
+        let (ic, fc) = IDX[p[0] as usize];
+        let (im, fm) = IDX[p[1] as usize];
+        let (iy, fy) = IDX[p[2] as usize];
+        let (ik, fk) = IDX[p[3] as usize];
+        let mut base = ic as usize * SC + im as usize * SM + iy as usize * SY + ik as usize * SK;
+        // Ordenar las 4 fracciones de mayor a menor (red de 5 comparaciones) para elegir el símplice de Kuhn.
+        let mut d = [(fc as u32, SC), (fm as u32, SM), (fy as u32, SY), (fk as u32, SK)];
+        if d[0].0 < d[1].0 { d.swap(0, 1); }
+        if d[2].0 < d[3].0 { d.swap(2, 3); }
+        if d[0].0 < d[2].0 { d.swap(0, 2); }
+        if d[1].0 < d[3].0 { d.swap(1, 3); }
+        if d[1].0 < d[2].0 { d.swap(1, 2); }
+        let w = [256 - d[0].0, d[0].0 - d[1].0, d[1].0 - d[2].0, d[2].0 - d[3].0, d[3].0];
+        let v0 = tab[base];
+        base += d[0].1;
+        let v1 = tab[base];
+        base += d[1].1;
+        let v2 = tab[base];
+        base += d[2].1;
+        let v3 = tab[base];
+        base += d[3].1;
+        let v4 = tab[base];
+        let rgb = [
+            ((v0[0] as u32 * w[0] + v1[0] as u32 * w[1] + v2[0] as u32 * w[2] + v3[0] as u32 * w[3] + v4[0] as u32 * w[4] + 128) >> 8) as u8,
+            ((v0[1] as u32 * w[0] + v1[1] as u32 * w[1] + v2[1] as u32 * w[2] + v3[1] as u32 * w[3] + v4[1] as u32 * w[4] + 128) >> 8) as u8,
+            ((v0[2] as u32 * w[0] + v1[2] as u32 * w[1] + v2[2] as u32 * w[2] + v3[2] as u32 * w[3] + v4[2] as u32 * w[4] + 128) >> 8) as u8,
+        ];
         ant_in = p;
         ant_out = rgb;
         hay_ant = true;

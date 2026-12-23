@@ -57,7 +57,7 @@ impl Arista {
 }
 
 /// Trabajo (aristas × franjas) a partir del cual una fila se resuelve por muestras.
-const TOPE_FILA: usize = 1 << 20;
+const TOPE_FILA: usize = 1 << 15;
 /// Cortes por cruces que se resuelven exactos en una franja.
 const TOPE_CRUCES: usize = 256;
 /// Rejilla de las filas densas.

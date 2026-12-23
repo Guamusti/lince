@@ -25,6 +25,9 @@ pub struct Sombreado {
     pub funcion: Option<Arc<Funcion>>,
     pub fondo: Option<[f32; 3]>,
     pub caja: Option<Caja>,
+    /// Píxeles calculados en total entre todas las llamadas a este sombreado.
+    hechos: AtomicUsize,
+    tabla: OnceLock<Option<Tabla>>,
 }
 
 impl Sombreado {
@@ -87,7 +90,15 @@ impl Sombreado {
             _ => None,
         };
         let fondo = (!fondo.is_empty()).then(|| espacio.rgb(&fondo));
-        Some(Sombreado { clase, espacio, funcion, fondo, caja })
+        Some(Sombreado {
+            clase,
+            espacio,
+            funcion,
+            fondo,
+            caja,
+            hechos: AtomicUsize::new(0),
+            tabla: OnceLock::new(),
+        })
     }
 
     /// Un pintor con `m` de su espacio a píxeles. Las mallas se dibujan ya, en el `marco`.
@@ -106,7 +117,7 @@ impl Sombreado {
         let m = if let Clase::Funcion(_, n) = &self.clase { m.tras(n) } else { *m };
         let inv = m.inversa()?;
         let fondo = self.fondo.filter(|_| con_fondo);
-        Some(Arc::new(Continuo { s: self.clone(), inv, fondo, capa, hechos: AtomicUsize::new(0), tabla: OnceLock::new() }))
+        Some(Arc::new(Continuo { s: self.clone(), inv, fondo, capa }))
     }
 }
 
@@ -116,9 +127,6 @@ struct Continuo {
     inv: Matriz,
     fondo: Option<[f32; 3]>,
     capa: Option<Capa>,
-    /// Píxeles calculados hasta que se hace la tabla.
-    hechos: AtomicUsize,
-    tabla: OnceLock<Option<Tabla>>,
 }
 
 /// Los colores de un sombreado axial o radial a lo largo de t, para no evaluar su función en cada píxel. Entre dos
@@ -139,7 +147,7 @@ const MINIMO_TABLA: usize = 4096;
 impl Tabla {
     fn new(s: &Sombreado) -> Option<Tabla> {
         let (Clase::Axial(_, [a, b], _) | Clase::Radial(_, [a, b], _)) = s.clase else { return None };
-        let f = s.funcion.as_ref().filter(|_| b > a && s.espacio.es_lineal())?;
+        let f = s.funcion.as_ref().filter(|_| b > a)?;
         let cortes = f.trozos_curvos(a)?;
         // Los extremos de los intervalos y, en medio, sus mitades.
         let n = 2 * PASOS_TABLA + 1;
@@ -148,13 +156,14 @@ impl Tabla {
         let (mut c, mut px) = (Vec::new(), vec![[0.0; 4]; n]);
         f.evaluar(n, &[t], &mut c);
         s.espacio.rgb_lote(&c, &mut px);
-        // En la última entrada solo cae el final.
+        // En la última entrada solo cae el final. Se comprueba la linealidad ya en sRGB,
+        // lo que habilita la tabla también para DeviceCMYK, DeviceN, Separation, Lab y CalRGB.
         let mut v: Vec<(Px, Px)> = (0..=PASOS_TABLA)
             .map(|i| {
                 let p = px[2 * i];
                 let q = if i < PASOS_TABLA { px[2 * i + 2] } else { p };
                 let vale = i == PASOS_TABLA
-                    || c.iter().all(|c| ((c[2 * i] + c[2 * i + 2]) / 2.0 - c[2 * i + 1]).abs() <= ERROR_TABLA / 2.0);
+                    || (0..3).all(|k| ((p[k] + q[k]) * 0.5 - px[2 * i + 1][k]).abs() as f64 <= ERROR_TABLA / 2.0);
                 ([p[0], p[1], p[2], vale as u8 as f32], [q[0] - p[0], q[1] - p[1], q[2] - p[2], 0.0])
             })
             .collect();
@@ -231,10 +240,10 @@ impl Continuo {
 
     fn calcular(&self, x0: usize, y0: usize, ancho: usize, alto: usize, sal: &mut [Px]) {
         let total = ancho * alto;
-        let tabla = match self.tabla.get() {
+        let tabla = match self.s.tabla.get() {
             Some(t) => t.as_ref(),
-            None if self.hechos.fetch_add(total, Ordering::Relaxed) < MINIMO_TABLA => None,
-            None => self.tabla.get_or_init(|| Tabla::new(&self.s)).as_ref(),
+            None if self.s.hechos.fetch_add(total, Ordering::Relaxed) < MINIMO_TABLA => None,
+            None => self.s.tabla.get_or_init(|| Tabla::new(&self.s)).as_ref(),
         };
         if tabla.is_some() {
             sal.fill([0.0; 4]);

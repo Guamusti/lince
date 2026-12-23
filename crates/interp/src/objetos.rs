@@ -599,7 +599,6 @@ impl<'a> Interprete<'a> {
             return Ok(());
         }
         let Some(marco) = enteros(visible, self.destino.marco) else { return Ok(()) };
-        let mascara = self.mascara()?;
         let fino = if self.fusion_fina && self.fino == 1 && self.funde_en(f, clave) { finura(marco) } else { 1 };
         let k = fino as f64;
         let (x, y, w, h) = marco;
@@ -621,6 +620,10 @@ impl<'a> Interprete<'a> {
             let funde = d.lista.funde || self.cache.funden.get(&r) == Some(&true);
             self.cache.funden.insert(r, funde);
         }
+        if d.lista.is_empty() && !d.pintado() {
+            return Ok(());
+        }
+        let mascara = self.mascara_en(visible)?;
         self.poner_grupo(d, marco, alfa, mezcla, mascara, aislado, fino)
     }
 
@@ -790,11 +793,31 @@ impl<'a> Interprete<'a> {
 
     /// La máscara suave vigente, dibujada en lo que se ve.
     pub fn mascara(&mut self) -> Resultado<Option<Arc<Mascara>>> {
+        let visible = self.estado.visible;
+        self.mascara_en(&visible)
+    }
+
+    /// La máscara suave vigente, acotada a la caja `zona`.
+    /// Dentro de un grupo fino (`self.fino > 1`, potencia de dos), la máscara se dibuja a resolución de página y se
+    /// escala con `shift`: evita 16× píxeles innecesarios en máscaras suaves de sombras e imágenes.
+    pub fn mascara_en(&mut self, zona: &Caja) -> Resultado<Option<Arc<Mascara>>> {
         let Some(s) = self.estado.mascara.clone() else { return Ok(None) };
-        let Some(pedido) = enteros(&self.estado.visible, self.destino.marco) else { return Ok(None) };
+        let shift = if self.fino.is_power_of_two() { self.fino.trailing_zeros() } else { 0 };
+        let escala = 1usize << shift;
+        let inv = 1.0 / escala as f64;
+        let zona = zona.cortar(&self.estado.visible);
+        let zona_esc = if shift > 0 { zona.por(&Matriz::escala(inv)) } else { zona };
+        let destino_esc = if shift > 0 {
+            let (dx, dy, dw, dh) = self.destino.marco;
+            (dx >> shift, dy >> shift, dw.div_ceil(escala), dh.div_ceil(escala))
+        } else {
+            self.destino.marco
+        };
+        let Some(pedido) = enteros(&zona_esc, destino_esc) else { return Ok(None) };
         let (px, py, pw, ph) = pedido;
         if let Ok(g) = s.hecha.lock()
             && let Some(((cx, cy, cw, ch), m)) = &*g
+            && m.shift == shift
             && *cx <= px
             && *cy <= py
             && px + pw <= cx + cw
@@ -803,39 +826,41 @@ impl<'a> Interprete<'a> {
             return Ok(Some(m.clone()));
         }
         let f = &s.grupo;
-        let ctm = s.ctm.tras(&matriz(self.doc, &f.dic));
+        let s_ctm = if shift > 0 { Matriz::escala(inv).tras(&s.ctm) } else { s.ctm };
+        let ctm = s_ctm.tras(&matriz(self.doc, &f.dic));
         let bbox = caja(self.doc, &f.dic).unwrap_or(Caja::TODO);
-        let visible = if bbox != Caja::TODO { self.estado.visible.cortar(&bbox.por(&ctm)) } else { self.estado.visible };
+        let visible = if bbox != Caja::TODO { zona_esc.cortar(&bbox.por(&ctm)) } else { zona_esc };
         let mut fuera = if s.luminosidad { s.fondo } else { 0.0 };
         if let Some(tr) = &s.tr {
             fuera = tr.en(&[fuera as f64])[0].clamp(0.0, 1.0) as f32;
         }
-        let Some(marco) = enteros(&visible, self.destino.marco) else {
-            let m = Arc::new(Mascara { x0: 0, y0: 0, ancho: 0, alto: 0, v: Vec::new(), fuera });
+        let Some(marco) = enteros(&visible, destino_esc) else {
+            let m = Arc::new(Mascara { x0: 0, y0: 0, ancho: 0, alto: 0, v: Vec::new(), fuera, shift });
             if let Ok(mut g) = s.hecha.lock() {
                 *g = Some((pedido, m.clone()));
             }
             return Ok(Some(m));
         };
         let repetida = s.clave.is_some_and(|r| self.activos.contains(&r));
-        let mut e = Estado::new(s.ctm, caja_de(marco));
+        let mut e = Estado::new(s_ctm, caja_de(marco));
         e.alfa_relleno = 1.0;
-        let mut pintado = if repetida || self.nivel >= TOPE_NIVEL {
-            self.destino.otro(marco)
+        let fino_prev = std::mem::replace(&mut self.fino, 1);
+        let pintado = if repetida || self.nivel >= TOPE_NIVEL {
+            Ok(self.destino.otro(marco))
         } else {
             self.activos.extend(s.clave);
             let r = self.aparte(marco, e, |i| i.directo(f, ctm, &bbox));
             if s.clave.is_some() {
                 self.activos.pop();
             }
-            let (d, r) = r?;
-            r?;
-            d
+            r.and_then(|(d, res)| res.map(|()| d))
         };
+        self.fino = fino_prev;
+        let mut pintado = pintado?;
         // Si todas las pinturas caben en una caja menor, solo se rasteriza esa parte; fuera vale `fuera`.
         let marco = match pintado.caja_pintas() {
             Some(None) => {
-                let m = Arc::new(Mascara { x0: 0, y0: 0, ancho: 0, alto: 0, v: Vec::new(), fuera });
+                let m = Arc::new(Mascara { x0: 0, y0: 0, ancho: 0, alto: 0, v: Vec::new(), fuera, shift });
                 if let Ok(mut g) = s.hecha.lock() {
                     *g = Some((pedido, m.clone()));
                 }
@@ -847,7 +872,7 @@ impl<'a> Interprete<'a> {
                     m
                 }
                 None => {
-                    let m = Arc::new(Mascara { x0: 0, y0: 0, ancho: 0, alto: 0, v: Vec::new(), fuera });
+                    let m = Arc::new(Mascara { x0: 0, y0: 0, ancho: 0, alto: 0, v: Vec::new(), fuera, shift });
                     if let Ok(mut g) = s.hecha.lock() {
                         *g = Some((pedido, m.clone()));
                     }
@@ -867,7 +892,7 @@ impl<'a> Interprete<'a> {
             f.evaluar(v.len(), &[v.iter().map(|&v| v as f64).collect()], &mut sal);
             v.iter_mut().zip(&sal[0]).for_each(|(v, s)| *v = s.clamp(0.0, 1.0) as f32);
         }
-        let m = Arc::new(Mascara { x0: x, y0: y, ancho: w, alto: h, v, fuera });
+        let m = Arc::new(Mascara { x0: x, y0: y, ancho: w, alto: h, v, fuera, shift });
         if let Ok(mut g) = s.hecha.lock() {
             *g = Some((pedido, m.clone()));
         }
@@ -971,9 +996,9 @@ impl<'a> Interprete<'a> {
                 }));
             }
             if c.jpx {
-                // JPEG 2000: se decodifica solo hasta el doble de la resolución con la que se va a ver.
+                // JPEG 2000: se decodifica solo hasta algo más de la resolución con la que se va a ver.
                 let sobra = (c.ancho as f64 / pu).min(c.alto as f64 / pv);
-                red = (sobra.log2().floor() as i32 - 1).clamp(0, c.niveles as i32) as u32;
+                red = ((sobra / 1.5).log2().floor() as i32).clamp(0, c.niveles as i32) as u32;
                 let mut g = f.clone();
                 poner_parametro(self.doc, &mut g.dic, b"Reduccion", Objeto::Entero(red as i64))?;
                 if let (Some(e), None) = (&espacio, alfa) {
@@ -983,8 +1008,8 @@ impl<'a> Interprete<'a> {
                     poner_parametro(self.doc, &mut g.dic, b"Indices", Objeto::Bool(true))?;
                 }
                 reducida = Some(g);
-            } else if !f.dic.contiene(b"Mask") && c.niveles > 0 && c.ancho * c.alto >= 1 << 20 {
-                // JPEG grande: media exacta por bloques de 2×2, 4×4 u 8×8 si la imagen sobra respecto a la pantalla.
+            } else if !f.dic.contiene(b"Mask") && c.niveles > 0 && c.ancho * c.alto >= 1 << 18 {
+                // JPEG grande o tira ancha: media exacta por bloques de 2×2, 4×4 u 8×8 si la imagen sobra respecto a la pantalla.
                 let sobra = (c.ancho as f64 / pu).min(c.alto as f64 / pv);
                 let r = ((sobra / 1.25).log2().floor() as i32).clamp(0, c.niveles as i32) as u32;
                 if r > 0 {
@@ -1011,8 +1036,16 @@ impl<'a> Interprete<'a> {
         let propias = jpeg.map(|c| (c.ancho.div_ceil(1 << red), c.alto.div_ceil(1 << red)));
         let Some(info) = Imagen::new(doc, &f.dic, espacio, propias) else { return Ok(None) };
         let (w, h) = (info.ancho, info.alto);
-        let recto = m.b == 0.0 && m.c == 0.0;
-        let girado = m.a == 0.0 && m.d == 0.0;
+        // Tolerancia de subpíxel (< 1e-3 px en toda la imagen) frente al ruido de coma flotante de Word/InDesign.
+        let recto = m.b.abs() < 1e-3 && m.c.abs() < 1e-3 && m.a != 0.0 && m.d != 0.0;
+        let girado = m.a.abs() < 1e-3 && m.d.abs() < 1e-3 && m.b != 0.0 && m.c != 0.0;
+        let m_limpia = if recto {
+            Matriz::new(m.a, 0.0, 0.0, m.d, m.e, m.f)
+        } else if girado {
+            Matriz::new(0.0, m.b, m.c, 0.0, m.e, m.f)
+        } else {
+            *m
+        };
         let en_alfa = |t: Textura| -> Textura {
             let Some(reves) = alfa else { return t };
             let n = t.niveles.into_iter().map(|mut n| {
@@ -1024,28 +1057,24 @@ impl<'a> Interprete<'a> {
             });
             Textura { niveles: n.collect() }
         };
-        if w * h > IMAGEN_CHICA && (recto || girado) && w as f64 >= pu && h as f64 >= pv {
-            // Derecha a la rejilla de la página.
-            let c = Caja::new(0.0, 0.0, 1.0, 1.0).por(m);
+        let reducir_directo = (recto || girado)
+            && ((w * h > IMAGEN_CHICA && w as f64 >= pu && h as f64 >= pv)
+                || (w * h >= 1 << 20 && w as f64 >= pu * 1.5 && h as f64 >= pv * 1.5));
+        if reducir_directo {
+            // Derecha a la rejilla de la página (y transpuesta si viene girada, para copiar 1:1).
+            let c = Caja::new(0.0, 0.0, 1.0, 1.0).por(&m_limpia);
             let Some((x, y, nx, ny)) = enteros(&c, self.destino.marco) else { return Ok(None) };
             let (x, y) = (x as f64, y as f64);
             let (wf, hf) = (w as f64, h as f64);
-            let (ex, ey, inv) = if recto {
-                (
-                    Eje { n: nx, a: m.a / wf, b: m.e - x },
-                    Eje { n: ny, a: -m.d / hf, b: m.d + m.f - y },
-                    Matriz::mover(-x, -y),
-                )
+            let (ex, ey) = if recto {
+                (Eje { n: nx, a: m_limpia.a / wf, b: m_limpia.e - x }, Eje { n: ny, a: -m_limpia.d / hf, b: m_limpia.d + m_limpia.f - y })
             } else {
-                (
-                    Eje { n: ny, a: m.b / wf, b: m.f - y },
-                    Eje { n: nx, a: -m.c / hf, b: m.c + m.e - x },
-                    Matriz::new(0.0, 1.0, 1.0, 0.0, -y, -x),
-                )
+                (Eje { n: ny, a: m_limpia.b / wf, b: m_limpia.f - y }, Eje { n: nx, a: -m_limpia.c / hf, b: m_limpia.c + m_limpia.e - x })
             };
             let Some(o) = abrir(self)? else { return Ok(None) };
             let t = en_alfa(info.reducir(o, &ex, &ey, self.reparto)?);
-            return Ok(Some(Arc::new(Colocada::directa(Arc::new(t), inv))));
+            let t = if girado { t.transponer() } else { t };
+            return Ok(Some(Arc::new(Colocada::directa(Arc::new(t), Matriz::mover(-x, -y)))));
         }
         // Entera si es pequeña; si no, a unos dos texeles por píxel.
         let entre = |n: usize, p: f64| if w * h > IMAGEN_CHICA { ((n as f64 / (2.0 * p)) as usize).max(1) } else { 1 };
@@ -1069,7 +1098,7 @@ impl<'a> Interprete<'a> {
                 t
             }
         };
-        Ok(Colocada::new(t, m).map(|mut c| {
+        Ok(Colocada::new(t, &m_limpia).map(|mut c| {
             c.suave = self.fino > 1;
             Arc::new(c) as Arc<dyn Pintor>
         }))
@@ -1253,6 +1282,19 @@ impl Pintor for Repetida {
             a.vector(Punto::new((k % 4) as f64 * 0.25 + 0.125, (k / 4) as f64 * 0.25 + 0.125))
         });
         let (ancho, alto) = (self.c.ancho as f64, self.c.alto as f64);
+        // Sin giro, si toda la fila cae en el hueco entre copias de la celda, no hay nada que muestrear.
+        if a.b == 0.0 && a.c == 0.0 && b.b == 0.0 && b.c == 0.0 {
+            let v0 = a.d * y as f64 + a.f;
+            let v1 = a.d * (y as f64 + 1.0) + a.f;
+            if (v1 - v0).abs() < 1.0 && v0.floor() == v1.floor() {
+                let norm = |v: f64| if py < 0.0 { v.ceil() - v } else { v - v.floor() };
+                let (q0, q1) = (b.d * norm(v0) + b.f, b.d * norm(v1) + b.f);
+                if (q0 < 0.0 && q1 < 0.0) || (q0 >= alto && q1 >= alto) {
+                    sal.fill([0.0; 4]);
+                    return;
+                }
+            }
+        }
         for (i, s) in sal.iter_mut().enumerate() {
             let mut c = [0.0f32; 4];
             let p = a.aplicar(Punto::new((x0 + i) as f64, y as f64));

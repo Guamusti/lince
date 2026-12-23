@@ -326,60 +326,103 @@ impl Imagen {
     ) {
         let por = self.por_fila();
         let sin_clave = self.clave.is_none();
+        let b1 = if self.bits == 1 && self.nc == 1 && sin_clave {
+            match &self.conv {
+                Conversion::Tabla(t) if t.len() >= 2 => Some((t[0], t[1])),
+                _ => None,
+            }
+        } else {
+            None
+        };
         let mut usadas = 0usize;
         for y in filas {
             let datos = &datos[y * por..][..por];
-            let rgb: &[u8] = if matches!(self.conv, Conversion::Directa) && sin_clave {
-                datos
-            } else {
-                self.convertir(datos, rgb_buf, alfa);
-                rgb_buf
-            };
             fila.fill([0.0; 5]);
-            if sin_clave {
+            if let Some((c0, c1)) = b1 {
+                let c0f = c0.map(f32::from);
+                let c1f = c1.map(f32::from);
                 for &(c, a, b, w) in tramos {
-                    let mut s = [0u32; 3];
-                    for p in rgb[3 * a..3 * b].as_chunks::<3>().0 {
-                        s[0] += p[0] as u32;
-                        s[1] += p[1] as u32;
-                        s[2] += p[2] as u32;
-                    }
-                    let f = &mut fila[c];
+                    let unos = contar_unos(datos, a, b) as f32;
                     let n = (b - a) as f32;
-                    f[0] += s[0] as f32 * w;
-                    f[1] += s[1] as f32 * w;
-                    f[2] += s[2] as f32 * w;
+                    let ceros = n - unos;
+                    let f = &mut fila[c];
+                    f[0] += (ceros * c0f[0] + unos * c1f[0]) * w;
+                    f[1] += (ceros * c0f[1] + unos * c1f[1]) * w;
+                    f[2] += (ceros * c0f[2] + unos * c1f[2]) * w;
                     f[3] += n * w;
                     f[4] += n * w;
                 }
                 for &(i, c, w, z) in bordes {
-                    let p = &rgb[3 * i..3 * i + 3];
-                    let (r, g, b) = (p[0] as f32, p[1] as f32, p[2] as f32);
+                    let p = if (datos[i >> 3] >> (7 - (i & 7))) & 1 != 0 { c1f } else { c0f };
                     if w > 0.0 && c < ex.n {
                         let f = &mut fila[c];
-                        f[0] += r * w;
-                        f[1] += g * w;
-                        f[2] += b * w;
+                        f[0] += p[0] * w;
+                        f[1] += p[1] * w;
+                        f[2] += p[2] * w;
                         f[3] += w;
                         f[4] += w;
                     }
                     if z > 0.0 && c + 1 < ex.n {
                         let f = &mut fila[c + 1];
-                        f[0] += r * z;
-                        f[1] += g * z;
-                        f[2] += b * z;
+                        f[0] += p[0] * z;
+                        f[1] += p[1] * z;
+                        f[2] += p[2] * z;
                         f[3] += z;
                         f[4] += z;
                     }
                 }
             } else {
-                for (i, &(c, w, z)) in cols.iter().enumerate() {
-                    let a = alfa[i] as f32 * (1.0 / 255.0);
-                    let p = &rgb[3 * i..3 * i + 3];
-                    let v = [p[0] as f32 * a, p[1] as f32 * a, p[2] as f32 * a, a, 1.0];
-                    for (c, w) in [(c, w), (c + 1, z)] {
+                let rgb: &[u8] = if matches!(self.conv, Conversion::Directa) && sin_clave {
+                    datos
+                } else {
+                    self.convertir(datos, rgb_buf, alfa);
+                    rgb_buf
+                };
+                if sin_clave {
+                    for &(c, a, b, w) in tramos {
+                        let mut s = [0u32; 3];
+                        for p in rgb[3 * a..3 * b].as_chunks::<3>().0 {
+                            s[0] += p[0] as u32;
+                            s[1] += p[1] as u32;
+                            s[2] += p[2] as u32;
+                        }
+                        let f = &mut fila[c];
+                        let n = (b - a) as f32;
+                        f[0] += s[0] as f32 * w;
+                        f[1] += s[1] as f32 * w;
+                        f[2] += s[2] as f32 * w;
+                        f[3] += n * w;
+                        f[4] += n * w;
+                    }
+                    for &(i, c, w, z) in bordes {
+                        let p = &rgb[3 * i..3 * i + 3];
+                        let (r, g, b) = (p[0] as f32, p[1] as f32, p[2] as f32);
                         if w > 0.0 && c < ex.n {
-                            fila[c].iter_mut().zip(v).for_each(|(f, v)| *f += v * w);
+                            let f = &mut fila[c];
+                            f[0] += r * w;
+                            f[1] += g * w;
+                            f[2] += b * w;
+                            f[3] += w;
+                            f[4] += w;
+                        }
+                        if z > 0.0 && c + 1 < ex.n {
+                            let f = &mut fila[c + 1];
+                            f[0] += r * z;
+                            f[1] += g * z;
+                            f[2] += b * z;
+                            f[3] += z;
+                            f[4] += z;
+                        }
+                    }
+                } else {
+                    for (i, &(c, w, z)) in cols.iter().enumerate() {
+                        let a = alfa[i] as f32 * (1.0 / 255.0);
+                        let p = &rgb[3 * i..3 * i + 3];
+                        let v = [p[0] as f32 * a, p[1] as f32 * a, p[2] as f32 * a, a, 1.0];
+                        for (c, w) in [(c, w), (c + 1, z)] {
+                            if w > 0.0 && c < ex.n {
+                                fila[c].iter_mut().zip(v).for_each(|(f, v)| *f += v * w);
+                            }
                         }
                     }
                 }
@@ -484,6 +527,25 @@ impl Imagen {
         let (w, h) = (self.ancho.div_ceil(entre.0), self.alto.div_ceil(entre.1));
         self.reducir(o, &Eje::entero(w, self.ancho), &Eje::entero(h, self.alto), reparto)
     }
+}
+
+/// Cuenta bits a 1 en el rango de bits `[a, b)` de una fila empaquetada MSB primero.
+#[inline]
+fn contar_unos(datos: &[u8], a: usize, b: usize) -> u32 {
+    if a >= b {
+        return 0;
+    }
+    let (ba, bb) = (a >> 3, (b - 1) >> 3);
+    let ma = 0xffu8 >> (a & 7);
+    let mb = 0xffu8 << (7 - ((b - 1) & 7));
+    if ba == bb {
+        return (datos[ba] & ma & mb).count_ones();
+    }
+    let mut s = (datos[ba] & ma).count_ones() + (datos[bb] & mb).count_ones();
+    for &byte in &datos[ba + 1..bb] {
+        s += byte.count_ones();
+    }
+    s
 }
 
 /// Abre los datos de una imagen.

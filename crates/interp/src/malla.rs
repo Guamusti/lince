@@ -151,7 +151,7 @@ impl Datos {
         };
         match self {
             Datos::Malla(v) => pintar(v),
-            Datos::Parches(p, nc) => pintar(&teselar(p, *nc, m, fino.max(1))),
+            Datos::Parches(p, nc) => pintar(&teselar(p, *nc, m, fino.max(1), marco, reparto)),
         }
     }
 }
@@ -326,44 +326,109 @@ fn bernstein(t: f64) -> [f64; 4] {
     [s * s * s, 3.0 * s * s * t, 3.0 * s * t * t, t * t * t]
 }
 
-/// Convierte los parches en triángulos, más cuanto más grandes se ven.
-fn teselar(v: &[Parche], nc: usize, m: &Matriz, fino: usize) -> Malla {
+/// Convierte los parches visibles en triángulos, más cuanto más grandes se ven.
+fn teselar(
+    v: &[Parche],
+    nc: usize,
+    m: &Matriz,
+    fino: usize,
+    (mx0, my0, mw, mh): (usize, usize, usize, usize),
+    reparto: Reparto,
+) -> Malla {
     let mut s = Malla { pos: vec![], col: vec![], nc, tris: Tris::Reticula(2) };
     let mut tris = Vec::new();
     let inv_fino = 1.0 / fino as f64;
-    for p in v {
-        let q = p.p.map(|f| f.map(|p| m.aplicar(p)));
+    let (fx0, fy0, fx1, fy1) = (mx0 as f64 - 2.0, my0 as f64 - 2.0, (mx0 + mw) as f64 + 2.0, (my0 + mh) as f64 + 2.0);
+    // Primero se descartan parches cuya envoltura convexa (los 16 puntos de control) queda fuera del marco.
+    let mut visibles: Vec<(usize, usize)> = Vec::new();
+    let mut total_v = 0usize;
+    for (idx, p) in v.iter().enumerate() {
+        let mut x0 = f64::INFINITY;
+        let mut y0 = f64::INFINITY;
+        let mut x1 = f64::NEG_INFINITY;
+        let mut y1 = f64::NEG_INFINITY;
+        let q = p.p.map(|f| {
+            f.map(|pt| {
+                let r = m.aplicar(pt);
+                x0 = x0.min(r.x);
+                y0 = y0.min(r.y);
+                x1 = x1.max(r.x);
+                y1 = y1.max(r.y);
+                r
+            })
+        });
+        if x1 < fx0 || x0 > fx1 || y1 < fy0 || y0 > fy1 {
+            continue;
+        }
         let largo = |a: Punto, b: Punto| (a.x - b.x).hypot(a.y - b.y);
         let mut l = 0.0f64;
         for i in 0..4 {
             l = l.max((0..3).map(|j| largo(q[i][j], q[i][j + 1])).sum());
             l = l.max((0..3).map(|j| largo(q[j][i], q[j + 1][i])).sum());
         }
-        // La flecha de cada trozo de una cúbica baja con el cuadrado del número de trozos.
         let n = ((l * inv_fino).min(1e6).sqrt() * 2.0).ceil().clamp(2.0, 96.0) as usize;
-        if s.pos.len() + (n + 1) * (n + 1) > TOPE_VERTICES {
+        if total_v + (n + 1) * (n + 1) > TOPE_VERTICES {
             break;
         }
-        let base = s.pos.len() as u32;
-        for i in 0..=n {
+        total_v += (n + 1) * (n + 1);
+        visibles.push((idx, n));
+    }
+    let evaluar_parche = |p: &Parche, n: usize, pos: &mut Vec<[f32; 2]>, col: &mut Vec<f32>| {
+        let bts: Vec<[f64; 4]> = (0..=n).map(|j| bernstein(j as f64 / n as f64)).collect();
+        for (i, bu) in bts.iter().enumerate() {
             let u = i as f64 / n as f64;
-            let bu = bernstein(u);
-            for j in 0..=n {
-                let t = j as f64 / n as f64;
-                let bt = bernstein(t);
-                let (mut x, mut y) = (0.0, 0.0);
+            // Factorización de la superficie tensorial en u: 4 puntos en vez de 16 por cada j.
+            let cur: [(f64, f64); 4] = std::array::from_fn(|b| {
+                let (mut cx, mut cy) = (0.0, 0.0);
                 for a in 0..4 {
-                    for b in 0..4 {
-                        x += bu[a] * bt[b] * p.p[a][b].x;
-                        y += bu[a] * bt[b] * p.p[a][b].y;
-                    }
+                    cx += bu[a] * p.p[a][b].x;
+                    cy += bu[a] * p.p[a][b].y;
                 }
-                s.pos.push([x as f32, y as f32]);
-                // Los colores van en las esquinas (0,0), (0,3), (3,3) y (3,0).
+                (cx, cy)
+            });
+            for (j, bt) in bts.iter().enumerate() {
+                let t = j as f64 / n as f64;
+                let x = bt[0] * cur[0].0 + bt[1] * cur[1].0 + bt[2] * cur[2].0 + bt[3] * cur[3].0;
+                let y = bt[0] * cur[0].1 + bt[1] * cur[1].1 + bt[2] * cur[2].1 + bt[3] * cur[3].1;
+                pos.push([x as f32, y as f32]);
                 let k = [(1.0 - u) * (1.0 - t), (1.0 - u) * t, u * t, u * (1.0 - t)].map(|v| v as f32);
-                s.col.extend((0..nc).map(|c| (0..4).map(|e| k[e] * p.c[e][c]).sum::<f32>()));
+                col.extend((0..nc).map(|c| (0..4).map(|e| k[e] * p.c[e][c]).sum::<f32>()));
             }
         }
+    };
+    if visibles.len() >= 64 {
+        const LOTE: usize = 32;
+        type Bloque = (Vec<[f32; 2]>, Vec<f32>);
+        let bloques: Vec<Mutex<Bloque>> =
+            (0..visibles.len().div_ceil(LOTE)).map(|_| Mutex::new((Vec::new(), Vec::new()))).collect();
+        reparto(bloques.len(), &|b| {
+            let ini = b * LOTE;
+            let fin = (ini + LOTE).min(visibles.len());
+            let (mut pos, mut col) = (Vec::new(), Vec::new());
+            for &(idx, n) in &visibles[ini..fin] {
+                evaluar_parche(&v[idx], n, &mut pos, &mut col);
+            }
+            if let Ok(mut g) = bloques[b].lock() {
+                *g = (pos, col);
+            }
+        });
+        s.pos.reserve(total_v);
+        s.col.reserve(total_v * nc);
+        for b in bloques {
+            if let Ok((pos, col)) = b.into_inner() {
+                s.pos.extend_from_slice(&pos);
+                s.col.extend_from_slice(&col);
+            }
+        }
+    } else {
+        s.pos.reserve(total_v);
+        s.col.reserve(total_v * nc);
+        for &(idx, n) in &visibles {
+            evaluar_parche(&v[idx], n, &mut s.pos, &mut s.col);
+        }
+    }
+    let mut base = 0u32;
+    for &(_, n) in &visibles {
         let w = n as u32 + 1;
         for i in 0..n as u32 {
             for j in 0..n as u32 {
@@ -372,6 +437,7 @@ fn teselar(v: &[Parche], nc: usize, m: &Matriz, fino: usize) -> Malla {
                 tris.push([a + 1, a + w + 1, a + w]);
             }
         }
+        base += w * w;
     }
     s.tris = Tris::Lista(tris);
     s
@@ -559,7 +625,8 @@ impl Malla {
         let nc = self.nc;
         let directo = f.is_none() && esp.es_lineal();
         let mut comps: Vec<Vec<f64>> = vec![vec![]; nc];
-        let mut duenos: Vec<u32> = Vec::new();
+        // (columna x, peso en submuestras): 1 por muestra suelta o S*S si todo el píxel cae en un solo triángulo.
+        let mut duenos: Vec<(u32, u8)> = Vec::new();
         let (mut sal, mut cols) = (Vec::new(), Vec::new());
         for (y, fila) in px.chunks_exact_mut(ancho).enumerate() {
             comps.iter_mut().for_each(Vec::clear);
@@ -604,6 +671,23 @@ impl Malla {
                     }
                     continue;
                 }
+                // Si todas las muestras del píxel pertenecen al mismo triángulo, basta evaluar una vez en su centro.
+                let q0 = quien[(y * S) * w + x * S];
+                let todo_igual = S > 1
+                    && q0 != 0
+                    && (0..S).all(|j| (0..S).all(|i| quien[(y * S + j) * w + x * S + i] == q0));
+                if todo_igual {
+                    let v = self.tri(q0 as usize - 1);
+                    let sx = (x * S * 256 + S * 128) as f32;
+                    let sy = (y * S * 256 + S * 128) as f32;
+                    let k = pesos(v.map(|v| [pos[v][0] as f32 - sx, (pos[v][1] - y0) as f32 - sy]));
+                    let comp = |i: usize| (0..3).map(|e| k[e] * self.col[v[e] * nc + i]).sum::<f32>();
+                    for (i, s) in comps.iter_mut().enumerate() {
+                        s.push(comp(i) as f64);
+                    }
+                    duenos.push((x as u32, (S * S) as u8));
+                    continue;
+                }
                 for j in 0..S {
                     for i in 0..S {
                         let q = quien[(y * S + j) * w + x * S + i];
@@ -618,7 +702,7 @@ impl Malla {
                         for (i, s) in comps.iter_mut().enumerate() {
                             s.push(comp(i) as f64);
                         }
-                        duenos.push(x as u32);
+                        duenos.push((x as u32, 1));
                     }
                 }
             }
@@ -635,9 +719,11 @@ impl Malla {
             cols.clear();
             cols.resize(duenos.len(), [0.0; 4]);
             esp.rgb_lote(c, &mut cols);
-            for (&x, c) in duenos.iter().zip(&cols) {
+            let inv_ss = 1.0 / (S * S) as f32;
+            for (&(x, peso), c) in duenos.iter().zip(&cols) {
+                let k = peso as f32 * inv_ss;
                 for (s, c) in fila[x as usize].iter_mut().zip(c) {
-                    *s += c / (S * S) as f32;
+                    *s += c * k;
                 }
             }
         }

@@ -30,11 +30,14 @@ pub struct Mascara {
     pub v: Vec<f32>,
     /// Valor fuera de la ventana.
     pub fuera: f32,
+    /// Desplazamiento de bits para llevar las coordenadas del lienzo a las de la máscara (0 si es 1:1; 1 o 2 en grupos finos).
+    pub shift: u32,
 }
 
 impl Mascara {
     #[inline]
     pub fn en(&self, x: usize, y: usize) -> f32 {
+        let (x, y) = (x >> self.shift, y >> self.shift);
         if x >= self.x0 && y >= self.y0 && x - self.x0 < self.ancho && y - self.y0 < self.alto {
             self.v[(y - self.y0) * self.ancho + x - self.x0]
         } else {

@@ -74,6 +74,35 @@ impl Textura {
     pub fn bytes(&self) -> usize {
         self.niveles.iter().map(|n| n.ancho * n.alto * if matches!(n.t, Texeles::Bytes(_)) { 4 } else { 16 }).sum()
     }
+
+    /// Transpone una textura de un solo nivel (para imágenes giradas 90°/270° ya reducidas a la rejilla de la página).
+    pub fn transponer(self) -> Textura {
+        let n = &self.niveles[0];
+        let (w, h) = (n.ancho, n.alto);
+        let t = match &n.t {
+            Texeles::Bytes(v) => {
+                let mut sal = vec![[0u8; 4]; w * h];
+                for y in 0..h {
+                    let src = &v[y * w..(y + 1) * w];
+                    for (x, &p) in src.iter().enumerate() {
+                        sal[x * h + y] = p;
+                    }
+                }
+                Texeles::Bytes(sal)
+            }
+            Texeles::Reales(v) => {
+                let mut sal = vec![[0.0; 4]; w * h];
+                for y in 0..h {
+                    let src = &v[y * w..(y + 1) * w];
+                    for (x, &p) in src.iter().enumerate() {
+                        sal[x * h + y] = p;
+                    }
+                }
+                Texeles::Reales(sal)
+            }
+        };
+        Textura::sola(h, w, t)
+    }
 }
 
 /// Una textura colocada en la página.
@@ -154,11 +183,19 @@ fn entre(a: f64, b: f64, tope: f64, n: usize) -> Range<usize> {
 impl Pintor for Colocada {
     fn fila(&self, x0: usize, y: usize, sal: &mut [Px]) {
         let m = &self.inv;
-        if m.b == 0.0 && m.c == 0.0 && self.t.niveles.len() == 1 {
-            return self.recta(x0, y, sal);
-        }
         if self.suave {
             return self.bilineal(x0, y, sal);
+        }
+        if self.t.niveles.len() == 1 {
+            if m.b == 0.0 && m.c == 0.0 {
+                if m.a == 1.0 && m.d == 1.0 && m.e.fract() == 0.0 && m.f.fract() == 0.0 {
+                    return self.copia_1a1(x0, y, sal);
+                }
+                return self.recta(x0, y, sal);
+            }
+            if m.a == 0.0 && m.d == 0.0 {
+                return self.recta_girada(x0, y, sal);
+            }
         }
         // Un nivel en el que el píxel no pise más de 4 texeles de lado, y 4 × 4 muestras.
         let lado = m.a.hypot(m.b).max(m.c.hypot(m.d));
@@ -189,9 +226,66 @@ impl Pintor for Colocada {
             *s = suelto(c, hay);
         }
     }
+    fn bloque(&self, x0: usize, y0: usize, ancho: usize, alto: usize, sal: &mut [Px]) {
+        let m = &self.inv;
+        if !self.suave
+            && self.t.niveles.len() == 1
+            && m.b == 0.0
+            && m.c == 0.0
+            && !(m.a == 1.0 && m.d == 1.0 && m.e.fract() == 0.0 && m.f.fract() == 0.0)
+        {
+            let mut filas = Vec::new();
+            let mut junta = Vec::new();
+            for f in 0..alto {
+                self.recta_con(x0, y0 + f, &mut sal[f * ancho..(f + 1) * ancho], &mut filas, &mut junta);
+            }
+            return;
+        }
+        for f in 0..alto {
+            self.fila(x0, y0 + f, &mut sal[f * ancho..(f + 1) * ancho]);
+        }
+    }
 }
 
 impl Colocada {
+    /// Copia directa cuando la textura ya está en la rejilla exacta de la página (`m = trasladar`).
+    fn copia_1a1(&self, x0: usize, y: usize, sal: &mut [Px]) {
+        let n = &self.t.niveles[0];
+        let v = y as i64 + self.inv.f as i64;
+        if v < 0 || v >= n.alto as i64 {
+            sal.fill([0.0; 4]);
+            return;
+        }
+        let u0 = x0 as i64 + self.inv.e as i64;
+        let ini = (-u0).max(0) as usize;
+        if ini >= sal.len() {
+            sal.fill([0.0; 4]);
+            return;
+        }
+        let fin = (n.ancho as i64 - u0).clamp(ini as i64, sal.len() as i64) as usize;
+        sal[..ini].fill([0.0; 4]);
+        sal[fin..].fill([0.0; 4]);
+        if ini >= fin {
+            return;
+        }
+        let base = v as usize * n.ancho + (u0 + ini as i64) as usize;
+        let len = fin - ini;
+        let dst = &mut sal[ini..fin];
+        match &n.t {
+            Texeles::Bytes(t) => {
+                const K: f32 = 1.0 / 255.0;
+                for (s, p) in dst.iter_mut().zip(&t[base..base + len]) {
+                    *s = [p[0] as f32 * K, p[1] as f32 * K, p[2] as f32 * K, p[3] as f32 * K];
+                }
+            }
+            Texeles::Reales(t) => {
+                for (s, &p) in dst.iter_mut().zip(&t[base..base + len]) {
+                    *s = suelto(p, 1.0);
+                }
+            }
+        }
+    }
+
     /// Del nivel en el que un píxel pisa entre 0,75 y 1,5 texeles.
     fn bilineal(&self, x0: usize, y: usize, sal: &mut [Px]) {
         // Con el tipo de los texeles ya sabido en cada bucle.
@@ -260,35 +354,129 @@ impl Colocada {
         fin.iter_mut().enumerate().for_each(|(i, s)| *s = borde(dentro.end + i));
     }
 
-    fn columnas(&self, x0: usize, n: usize) -> Columnas {
-        let (m, ancho) = (&self.inv, self.t.niveles[0].ancho);
+    fn columnas_eje(&self, x0: usize, n: usize, escala: f64, origen: f64, tope: usize) -> Columnas {
         let (mut t, mut fin) = (Vec::new(), Vec::with_capacity(n));
         let mut ini = 0;
         for i in 0..n {
             let x = (x0 + i) as f64;
-            pesos(m.a * x + m.e, m.a * (x + 1.0) + m.e, ancho, &mut t);
+            pesos(escala * x + origen, escala * (x + 1.0) + origen, tope, &mut t);
             fin.push((t.len() as u32, t[ini..].iter().map(|t| t.1).sum()));
             ini = t.len();
         }
         Columnas { x0, t, fin }
     }
 
+    fn columnas(&self, x0: usize, n: usize) -> Columnas {
+        self.columnas_eje(x0, n, self.inv.a, self.inv.e, self.t.niveles[0].ancho)
+    }
+
+    fn todas_eje(&self, escala: f64, origen: f64, tope: usize) -> Option<Columnas> {
+        let (a, b) = (-origen / escala, (tope as f64 - origen) / escala);
+        let (a, b) = (a.min(b).floor().max(0.0), a.max(b).ceil().min(1e9));
+        (b > a && b - a <= TOPE_COLUMNAS).then(|| self.columnas_eje(a as usize, (b - a) as usize, escala, origen, tope))
+    }
+
     /// Las de todos los píxeles que toca la imagen.
     fn todas(&self) -> Option<Columnas> {
-        let (m, w) = (&self.inv, self.t.niveles[0].ancho as f64);
-        let (a, b) = (-m.e / m.a, (w - m.e) / m.a);
-        let (a, b) = (a.min(b).floor().max(0.0), a.max(b).ceil().min(1e9));
-        (b > a && b - a <= TOPE_COLUMNAS).then(|| self.columnas(a as usize, (b - a) as usize))
+        self.todas_eje(self.inv.a, self.inv.e, self.t.niveles[0].ancho)
+    }
+
+    /// Girada 90° o 270° (`m.a == 0 && m.d == 0`): área exacta separable, intercambiando ejes `u ↔ v`.
+    fn recta_girada(&self, x0: usize, y: usize, sal: &mut [Px]) {
+        let n = &self.t.niveles[0];
+        let m = &self.inv;
+        sal.fill([0.0; 4]);
+        let mut cols_u = Vec::new();
+        pesos(m.c * y as f64 + m.e, m.c * (y as f64 + 1.0) + m.e, n.ancho, &mut cols_u);
+        if cols_u.is_empty() {
+            return;
+        }
+        let alto_u: f32 = cols_u.iter().map(|c| c.1).sum();
+        let suya;
+        let (c, sal) = match self.columnas.get_or_init(|| self.todas_eje(m.b, m.f, n.alto)) {
+            Some(c) => {
+                let desde = c.x0.saturating_sub(x0).min(sal.len());
+                let hasta = (c.x0 + c.fin.len()).saturating_sub(x0).clamp(desde, sal.len());
+                (c, &mut sal[desde..hasta])
+            }
+            None => {
+                suya = self.columnas_eje(x0, sal.len(), m.b, m.f, n.alto);
+                (&suya, sal)
+            }
+        };
+        let i0 = x0.saturating_sub(c.x0);
+        let fin = &c.fin[i0..][..sal.len()];
+        let ini = if i0 > 0 { c.fin[i0 - 1].0 as usize } else { 0 };
+        let tv = &c.t[ini..fin.last().map_or(ini, |f| f.0 as usize)];
+        let mut desde = ini;
+        match &n.t {
+            Texeles::Bytes(tex) => {
+                const K: f32 = 1.0 / 255.0;
+                for (s, &(f, ancho_v)) in sal.iter_mut().zip(fin) {
+                    let mut sum = [0.0f32; 4];
+                    for &(v, pv) in &tv[desde - ini..f as usize - ini] {
+                        let base = v as usize * n.ancho;
+                        let mut fu = [0.0f32; 4];
+                        for &(u, pu) in &cols_u {
+                            let p = tex[base + u as usize];
+                            let a = p[3] as f32 * K * pu;
+                            fu[0] += p[0] as f32 * K * a;
+                            fu[1] += p[1] as f32 * K * a;
+                            fu[2] += p[2] as f32 * K * a;
+                            fu[3] += a;
+                        }
+                        for k in 0..4 {
+                            sum[k] += fu[k] * pv;
+                        }
+                    }
+                    *s = suelto(sum, ancho_v * alto_u);
+                    desde = f as usize;
+                }
+            }
+            Texeles::Reales(tex) => {
+                for (s, &(f, ancho_v)) in sal.iter_mut().zip(fin) {
+                    let mut sum = [0.0f32; 4];
+                    for &(v, pv) in &tv[desde - ini..f as usize - ini] {
+                        let base = v as usize * n.ancho;
+                        let mut fu = [0.0f32; 4];
+                        for &(u, pu) in &cols_u {
+                            let p = tex[base + u as usize];
+                            for k in 0..4 {
+                                fu[k] += p[k] * pu;
+                            }
+                        }
+                        for k in 0..4 {
+                            sum[k] += fu[k] * pv;
+                        }
+                    }
+                    *s = suelto(sum, ancho_v * alto_u);
+                    desde = f as usize;
+                }
+            }
+        }
     }
 
     /// Sin giro: área exacta, por ejes separados. Primero se juntan las filas de texeles que pisa la de
     /// píxeles, y luego las columnas de cada píxel.
     fn recta(&self, x0: usize, y: usize, sal: &mut [Px]) {
+        let mut filas = Vec::new();
+        let mut junta = Vec::new();
+        self.recta_con(x0, y, sal, &mut filas, &mut junta);
+    }
+
+    fn recta_con(
+        &self,
+        x0: usize,
+        y: usize,
+        sal: &mut [Px],
+        filas: &mut Vec<(u32, f32)>,
+        junta: &mut Vec<[f32; 4]>,
+    ) {
         let n = &self.t.niveles[0];
         let m = &self.inv;
         sal.fill([0.0; 4]);
-        let mut filas = Vec::new();
-        pesos(m.d * y as f64 + m.f, m.d * (y as f64 + 1.0) + m.f, n.alto, &mut filas);
+        filas.clear();
+        pesos(m.d * y as f64 + m.f, m.d * (y as f64 + 1.0) + m.f, n.alto, filas);
         let suya;
         let (c, sal) = match self.columnas.get_or_init(|| self.todas()) {
             Some(c) => {
@@ -312,8 +500,9 @@ impl Colocada {
             return;
         }
         let (u0, u1) = (u0 as usize, u1 as usize);
-        let mut junta = vec![[0.0f32; 4]; u1 - u0];
-        for &(v, pv) in &filas {
+        junta.clear();
+        junta.resize(u1 - u0, [0.0f32; 4]);
+        for &(v, pv) in filas.iter() {
             let r = v as usize * n.ancho + u0..v as usize * n.ancho + u1;
             match &n.t {
                 Texeles::Bytes(t) => {
