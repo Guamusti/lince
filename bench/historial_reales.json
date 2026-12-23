@@ -104,5 +104,67 @@
     }
    }
   }
+ },
+ {
+  "iteracion": "F16 · recortes, grupos, mallas, JPEG y CMYK8",
+  "commit": "7c5a125",
+  "fecha": "2026-12-23",
+  "pdfs": 1000,
+  "comparados": 996,
+  "motores": {
+   "lince": {
+    "mediana": 9.4,
+    "p95": 49.4,
+    "suma": 16.3,
+    "fallos": 4,
+    "dif_mediana": 3.42,
+    "dif_p95": 8.15
+   },
+   "lince1": {
+    "mediana": 14.7,
+    "p95": 94.1,
+    "suma": 28.1,
+    "fallos": 4,
+    "dif_mediana": 3.42,
+    "dif_p95": 8.15
+   },
+   "pdfium": {
+    "mediana": 9.2,
+    "p95": 56.1,
+    "suma": 19.8,
+    "fallos": 4
+   },
+   "mupdf": {
+    "mediana": 12.1,
+    "p95": 77.5,
+    "suma": 22.7,
+    "fallos": 2,
+    "dif_mediana": 2.53,
+    "dif_p95": 7.14
+   }
+  },
+  "mas_rapido": {
+   "lince": 394,
+   "pdfium": 451,
+   "mupdf": 152
+  },
+  "chrome": {
+   "pdfs": 334,
+   "comparados": 328,
+   "respaldo": 2,
+   "gana_lince": 279,
+   "motores": {
+    "lince": {
+     "mediana": 19.5,
+     "p95": 123,
+     "suma": 12.0
+    },
+    "pdfjs": {
+     "mediana": 33.6,
+     "p95": 175.1,
+     "suma": 21.8
+    }
+   }
+  }
  }
 ]
