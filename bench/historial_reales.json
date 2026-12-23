@@ -228,5 +228,67 @@
     }
    }
   }
+ },
+ {
+  "iteracion": "F18 · Flate sin sobrereserva, MQ multibit, JPX y DCT paralelos",
+  "commit": "de92825",
+  "fecha": "2026-12-23",
+  "pdfs": 1000,
+  "comparados": 996,
+  "motores": {
+   "lince": {
+    "mediana": 9.1,
+    "p95": 42.1,
+    "suma": 14.8,
+    "fallos": 4,
+    "dif_mediana": 3.43,
+    "dif_p95": 8.09
+   },
+   "lince1": {
+    "mediana": 14.8,
+    "p95": 81.1,
+    "suma": 26.8,
+    "fallos": 4,
+    "dif_mediana": 3.43,
+    "dif_p95": 8.09
+   },
+   "pdfium": {
+    "mediana": 9.7,
+    "p95": 59.4,
+    "suma": 20.6,
+    "fallos": 4
+   },
+   "mupdf": {
+    "mediana": 12.5,
+    "p95": 80.8,
+    "suma": 23.6,
+    "fallos": 2,
+    "dif_mediana": 2.53,
+    "dif_p95": 7.0
+   }
+  },
+  "mas_rapido": {
+   "lince": 508,
+   "pdfium": 372,
+   "mupdf": 116
+  },
+  "chrome": {
+   "pdfs": 334,
+   "comparados": 328,
+   "respaldo": 2,
+   "gana_lince": 284,
+   "motores": {
+    "lince": {
+     "mediana": 19.0,
+     "p95": 102.6,
+     "suma": 11.1
+    },
+    "pdfjs": {
+     "mediana": 33.6,
+     "p95": 179.4,
+     "suma": 21.7
+    }
+   }
+  }
  }
 ]
