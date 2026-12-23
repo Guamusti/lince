@@ -166,5 +166,67 @@
     }
    }
   }
+ },
+ {
+  "iteracion": "F17 · giradas/1bpp, sombreados, mallas, LUT CMYK8 y SMask",
+  "commit": "ac891bc",
+  "fecha": "2026-12-23",
+  "pdfs": 1000,
+  "comparados": 996,
+  "motores": {
+   "lince": {
+    "mediana": 9.1,
+    "p95": 46.4,
+    "suma": 15.9,
+    "fallos": 4,
+    "dif_mediana": 3.43,
+    "dif_p95": 8.09
+   },
+   "lince1": {
+    "mediana": 14.5,
+    "p95": 80.5,
+    "suma": 26.2,
+    "fallos": 4,
+    "dif_mediana": 3.43,
+    "dif_p95": 8.09
+   },
+   "pdfium": {
+    "mediana": 9.5,
+    "p95": 57.3,
+    "suma": 20.0,
+    "fallos": 4
+   },
+   "mupdf": {
+    "mediana": 12.3,
+    "p95": 77.8,
+    "suma": 22.8,
+    "fallos": 2,
+    "dif_mediana": 2.53,
+    "dif_p95": 7.0
+   }
+  },
+  "mas_rapido": {
+   "lince": 463,
+   "pdfium": 399,
+   "mupdf": 134
+  },
+  "chrome": {
+   "pdfs": 334,
+   "comparados": 328,
+   "respaldo": 2,
+   "gana_lince": 284,
+   "motores": {
+    "lince": {
+     "mediana": 19.6,
+     "p95": 103.7,
+     "suma": 11.5
+    },
+    "pdfjs": {
+     "mediana": 34.6,
+     "p95": 200.5,
+     "suma": 22.8
+    }
+   }
+  }
  }
 ]
