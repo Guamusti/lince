@@ -10,9 +10,12 @@ on:
         description: Sesiones, «pdf» o «pdf:página», separadas por espacios
         default: "fractal infinito:999999 firmamento cebolla"
       maquina:
+        description: Máquina
         type: choice
         options: [macos-15, macos-26]
+        default: macos-15
       semilla:
+        description: Semilla de los PDFs
         default: "55190823"
 
 permissions:
