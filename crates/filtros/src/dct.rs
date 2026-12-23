@@ -19,7 +19,7 @@ fn error(s: &str) -> ErrorFiltro {
     ErrorFiltro(format!("DCTDecode: {s}"))
 }
 
-const RAPIDOS: u32 = 9;
+const RAPIDOS: u32 = 11;
 
 #[derive(Clone)]
 struct Huffman {
@@ -72,6 +72,28 @@ struct Bits {
 impl Bits {
     #[inline]
     fn llenar(&mut self, d: &[u8], pos: &mut usize) {
+        if !self.marcador && self.hay <= 56 && *pos + 8 <= d.len() {
+            let p = *pos;
+            let w = u64::from_be_bytes([d[p], d[p + 1], d[p + 2], d[p + 3], d[p + 4], d[p + 5], d[p + 6], d[p + 7]]);
+            // Si ningún byte es 0xFF, entran todos de golpe sin comprobar rellenos.
+            if (!w).wrapping_sub(0x0101_0101_0101_0101) & w & 0x8080_8080_8080_8080 == 0 {
+                let bytes = ((64 - self.hay) >> 3) as usize;
+                if bytes == 8 {
+                    self.acum = w;
+                } else {
+                    let shift = 64 - bytes * 8;
+                    self.acum |= (w >> shift) << (shift - self.hay as usize);
+                }
+                self.hay += (bytes * 8) as u32;
+                *pos = p + bytes;
+                return;
+            }
+        }
+        self.llenar_lento(d, pos);
+    }
+
+    #[cold]
+    fn llenar_lento(&mut self, d: &[u8], pos: &mut usize) {
         while self.hay <= 56 {
             let mut b = 0;
             if !self.marcador {
@@ -517,18 +539,81 @@ fn bloque(l: &mut Lector, dc: &Huffman, ac: &Huffman, b: &mut [i16], pred: &mut 
     }
 }
 
-/// Transformada inversa de 8 valores (o de 8 columnas a la vez).
-#[inline(always)]
-fn idct8(v: [[f32; 8]; 8]) -> [[f32; 8]; 8] {
-    // cos(kπ/16) / 2
+/// Un bloque secuencial cuando solo se necesita el coeficiente DC (reducción 1/8).
+fn bloque_dc(l: &mut Lector, dc: &Huffman, ac: &Huffman, b: &mut [i16], pred: &mut i32) {
+    let t = l.simbolo(dc).min(15);
+    *pred = pred.wrapping_add(l.recibir(t as u32));
+    b[0] = *pred as i16;
+    let mut k = 1;
+    while k < 64 {
+        let rs = l.simbolo(ac);
+        let (r, s) = ((rs >> 4) as usize, (rs & 15) as u32);
+        if s == 0 {
+            if r != 15 {
+                break;
+            }
+            k += 16;
+            continue;
+        }
+        k += r + 1;
+        if k > 64 {
+            break;
+        }
+        if l.b.hay < 32 {
+            l.b.llenar(l.d, &mut l.pos);
+        }
+        l.b.acum <<= s;
+        l.b.hay -= s;
+    }
+}
+
+/// Transformada inversa de un bloque 8×8, sin doble trasposición y saltando filas solo con DC.
+fn muestras_8(b: &[i16], q: &[u16; 64], sal: &mut [u8], paso: usize) {
     const C: [f32; 8] =
         [0.353_553_4, 0.490_392_64, 0.461_939_77, 0.415_734_8, 0.353_553_4, 0.277_785_12, 0.191_341_72, 0.097_545_16];
-    let mut s = [[0.0f32; 8]; 8];
-    for i in 0..8 {
-        let x: [f32; 8] = std::array::from_fn(|k| v[k][i]);
-        let (a, b) = (C[4] * (x[0] + x[4]), C[4] * (x[0] - x[4]));
+    if b[1..].iter().all(|&v| v == 0) {
+        let v = (b[0] as f32 * q[0] as f32 / 8.0 + 128.5).clamp(0.0, 255.0) as u8;
+        (0..8).for_each(|y| sal[y * paso..][..8].fill(v));
+        return;
+    }
+    // Pasada 1: por filas, escribiendo traspuesto en `t[col][fila]`.
+    let mut t = [[0.0f32; 8]; 8];
+    for f in 0..8 {
+        let off = 8 * f;
+        let x0 = b[off] as f32 * q[off] as f32;
+        if b[off + 1..off + 8] == [0; 7] {
+            let dc = C[4] * x0;
+            for col in &mut t {
+                col[f] = dc;
+            }
+            continue;
+        }
+        let x1 = b[off + 1] as f32 * q[off + 1] as f32;
+        let x2 = b[off + 2] as f32 * q[off + 2] as f32;
+        let x3 = b[off + 3] as f32 * q[off + 3] as f32;
+        let x4 = b[off + 4] as f32 * q[off + 4] as f32;
+        let x5 = b[off + 5] as f32 * q[off + 5] as f32;
+        let x6 = b[off + 6] as f32 * q[off + 6] as f32;
+        let x7 = b[off + 7] as f32 * q[off + 7] as f32;
+        let (a, b4) = (C[4] * (x0 + x4), C[4] * (x0 - x4));
+        let (c, d) = (C[2] * x2 + C[6] * x6, C[6] * x2 - C[2] * x6);
+        let e = [a + c, b4 + d, b4 - d, a - c];
+        let o = [
+            C[1] * x1 + C[3] * x3 + C[5] * x5 + C[7] * x7,
+            C[3] * x1 - C[7] * x3 - C[1] * x5 - C[5] * x7,
+            C[5] * x1 - C[1] * x3 + C[7] * x5 + C[3] * x7,
+            C[7] * x1 - C[5] * x3 + C[3] * x5 - C[1] * x7,
+        ];
+        for k in 0..4 {
+            t[k][f] = e[k] + o[k];
+            t[7 - k][f] = e[k] - o[k];
+        }
+    }
+    // Pasada 2: por columnas, escribiendo directo en `sal`.
+    for (col, x) in t.iter().enumerate() {
+        let (a, b4) = (C[4] * (x[0] + x[4]), C[4] * (x[0] - x[4]));
         let (c, d) = (C[2] * x[2] + C[6] * x[6], C[6] * x[2] - C[2] * x[6]);
-        let e = [a + c, b + d, b - d, a - c];
+        let e = [a + c, b4 + d, b4 - d, a - c];
         let o = [
             C[1] * x[1] + C[3] * x[3] + C[5] * x[5] + C[7] * x[7],
             C[3] * x[1] - C[7] * x[3] - C[1] * x[5] - C[5] * x[7],
@@ -536,31 +621,104 @@ fn idct8(v: [[f32; 8]; 8]) -> [[f32; 8]; 8] {
             C[7] * x[1] - C[5] * x[3] + C[3] * x[5] - C[1] * x[7],
         ];
         for k in 0..4 {
-            s[k][i] = e[k] + o[k];
-            s[7 - k][i] = e[k] - o[k];
+            sal[k * paso + col] = (e[k] + o[k] + 128.5).clamp(0.0, 255.0) as u8;
+            sal[(7 - k) * paso + col] = (e[k] - o[k] + 128.5).clamp(0.0, 255.0) as u8;
         }
     }
-    s
 }
 
-fn traspuesta(v: [[f32; 8]; 8]) -> [[f32; 8]; 8] {
-    std::array::from_fn(|i| std::array::from_fn(|j| v[j][i]))
-}
-
-/// Descuantiza y transforma un bloque a muestras de 8 bits.
-fn muestras(b: &[i16], q: &[u16; 64], sal: &mut [u8], paso: usize) {
-    if b[1..].iter().all(|&v| v == 0) {
-        let v = (b[0] as f32 * q[0] as f32 / 8.0 + 128.5).clamp(0.0, 255.0) as u8;
-        (0..8).for_each(|y| sal[y * paso..][..8].fill(v));
-        return;
-    }
-    let v: [[f32; 8]; 8] =
-        std::array::from_fn(|i| std::array::from_fn(|j| b[8 * i + j] as f32 * q[8 * i + j] as f32));
-    let r = traspuesta(idct8(traspuesta(idct8(v))));
-    for (y, f) in r.iter().enumerate() {
-        for (s, v) in sal[y * paso..][..8].iter_mut().zip(f) {
-            *s = (v + 128.5).clamp(0.0, 255.0) as u8;
+/// Media exacta de cada 2×2 del bloque 8×8 (reducción 1/2: salida 4×4).
+fn muestras_4(b: &[i16], q: &[u16; 64], sal: &mut [u8], paso: usize) {
+    const C0: f32 = 0.353_553_4;
+    const E2: f32 = 0.326_640_74;
+    const E6: f32 = 0.135_299_03;
+    const A1: f32 = 0.453_063_72;
+    const A3: f32 = 0.159_094_82;
+    const A5: f32 = -0.106_303_76;
+    const A7: f32 = -0.090_119_98;
+    const B1: f32 = 0.187_665_14;
+    const B3: f32 = -0.384_088_88;
+    const B5: f32 = 0.256_64;
+    const B7: f32 = -0.037_328_92;
+    let mut t = [[0.0f32; 8]; 4];
+    for f in [0, 1, 2, 3, 5, 6, 7] {
+        let off = 8 * f;
+        let x0 = b[off] as f32 * q[off] as f32;
+        if b[off + 1..off + 8] == [0; 7] {
+            let dc = C0 * x0;
+            for col in &mut t {
+                col[f] = dc;
+            }
+            continue;
         }
+        let x1 = b[off + 1] as f32 * q[off + 1] as f32;
+        let x2 = b[off + 2] as f32 * q[off + 2] as f32;
+        let x3 = b[off + 3] as f32 * q[off + 3] as f32;
+        let x5 = b[off + 5] as f32 * q[off + 5] as f32;
+        let x6 = b[off + 6] as f32 * q[off + 6] as f32;
+        let x7 = b[off + 7] as f32 * q[off + 7] as f32;
+        let dc = C0 * x0;
+        let p = E2 * x2 - E6 * x6;
+        let (e0, e1) = (dc + p, dc - p);
+        let o0 = A1 * x1 + A3 * x3 + A5 * x5 + A7 * x7;
+        let o1 = B1 * x1 + B3 * x3 + B5 * x5 + B7 * x7;
+        t[0][f] = e0 + o0;
+        t[1][f] = e1 + o1;
+        t[2][f] = e1 - o1;
+        t[3][f] = e0 - o0;
+    }
+    for (col, x) in t.iter().enumerate() {
+        let dc = C0 * x[0];
+        let p = E2 * x[2] - E6 * x[6];
+        let (e0, e1) = (dc + p, dc - p);
+        let o0 = A1 * x[1] + A3 * x[3] + A5 * x[5] + A7 * x[7];
+        let o1 = B1 * x[1] + B3 * x[3] + B5 * x[5] + B7 * x[7];
+        sal[col] = (e0 + o0 + 128.5).clamp(0.0, 255.0) as u8;
+        sal[paso + col] = (e1 + o1 + 128.5).clamp(0.0, 255.0) as u8;
+        sal[2 * paso + col] = (e1 - o1 + 128.5).clamp(0.0, 255.0) as u8;
+        sal[3 * paso + col] = (e0 - o0 + 128.5).clamp(0.0, 255.0) as u8;
+    }
+}
+
+/// Media exacta de cada 4×4 del bloque 8×8 (reducción 1/4: salida 2×2).
+fn muestras_2(b: &[i16], q: &[u16; 64], sal: &mut [u8], paso: usize) {
+    const C0: f32 = 0.353_553_4;
+    const K1: f32 = 0.320_364_43;
+    const K3: f32 = -0.112_497_03;
+    const K5: f32 = 0.075_168_11;
+    const K7: f32 = -0.063_724_45;
+    let mut t = [[0.0f32; 8]; 2];
+    for f in [0, 1, 3, 5, 7] {
+        let off = 8 * f;
+        let e = C0 * (b[off] as f32 * q[off] as f32);
+        let o = K1 * (b[off + 1] as f32 * q[off + 1] as f32)
+            + K3 * (b[off + 3] as f32 * q[off + 3] as f32)
+            + K5 * (b[off + 5] as f32 * q[off + 5] as f32)
+            + K7 * (b[off + 7] as f32 * q[off + 7] as f32);
+        t[0][f] = e + o;
+        t[1][f] = e - o;
+    }
+    for (col, x) in t.iter().enumerate() {
+        let e = C0 * x[0];
+        let o = K1 * x[1] + K3 * x[3] + K5 * x[5] + K7 * x[7];
+        sal[col] = (e + o + 128.5).clamp(0.0, 255.0) as u8;
+        sal[paso + col] = (e - o + 128.5).clamp(0.0, 255.0) as u8;
+    }
+}
+
+/// Media exacta del bloque 8×8 entero (reducción 1/8: salida 1×1).
+#[inline]
+fn muestras_1(b: &[i16], q: &[u16; 64], sal: &mut [u8]) {
+    sal[0] = (b[0] as f32 * q[0] as f32 / 8.0 + 128.5).clamp(0.0, 255.0) as u8;
+}
+
+/// Descuantiza y transforma un bloque a muestras de 8 bits según `reduccion` (0..=3).
+fn muestras(b: &[i16], q: &[u16; 64], sal: &mut [u8], paso: usize, reduccion: u32) {
+    match reduccion {
+        0 => muestras_8(b, q, sal, paso),
+        1 => muestras_4(b, q, sal, paso),
+        2 => muestras_2(b, q, sal, paso),
+        _ => muestras_1(b, q, sal),
     }
 }
 
@@ -579,7 +737,7 @@ pub fn cabecera_jpeg(d: &[u8]) -> Option<Cabecera> {
                 let u16_en = |i: usize| u16::from_be_bytes([d[i], d[i + 1]]) as usize;
                 let n = d[p + 9] as usize;
                 let (ancho, alto) = (u16_en(p + 7), u16_en(p + 5));
-                return Some(Cabecera { ancho, alto, canales: n, todos: n, jpx: false, niveles: 0 });
+                return Some(Cabecera { ancho, alto, canales: n, todos: n, jpx: false, niveles: 3 });
             }
             _ => p += 2 + u16::from_be_bytes([d[p + 2], d[p + 3]]) as usize,
         }
@@ -592,6 +750,8 @@ pub struct Dct<O: Origen> {
     origen: Option<O>,
     /// `/ColorTransform` de los parámetros.
     transforma: Option<i64>,
+    /// Veces que se reduce a la mitad por cada eje (0..=3: salida de 8, 4, 2 o 1 muestra por bloque).
+    reduccion: u32,
     j: Option<Jpeg>,
     sal: Vec<u8>,
     pos: usize,
@@ -599,19 +759,28 @@ pub struct Dct<O: Origen> {
     fila: usize,
     bits: Bits,
     en_reinicio: usize,
+    vacia: Huffman,
+    planos: Vec<(Vec<u8>, usize)>,
 }
 
 impl<O: Origen> Dct<O> {
     pub fn new(origen: O, transforma: Option<i64>) -> Self {
+        Self::con_reduccion(origen, transforma, 0)
+    }
+
+    pub fn con_reduccion(origen: O, transforma: Option<i64>, reduccion: u32) -> Self {
         Dct {
             origen: Some(origen),
             transforma,
+            reduccion: reduccion.min(3),
             j: None,
             sal: vec![],
             pos: 0,
             fila: 0,
             bits: Bits { acum: 0, hay: 0, marcador: false },
             en_reinicio: 0,
+            vacia: Huffman::new(&[0; 16], vec![]),
+            planos: vec![],
         }
     }
 
@@ -665,6 +834,8 @@ impl<O: Origen> Dct<O> {
         self.sal.clear();
         self.pos = 0;
         let Some(j) = &mut self.j else { return };
+        let red = self.reduccion;
+        let lado = 8usize >> red;
         let (mw, mh) = (j.ancho.div_ceil(8 * j.hmax), j.alto.div_ceil(8 * j.vmax));
         if self.fila >= mh {
             return;
@@ -673,7 +844,8 @@ impl<O: Origen> Dct<O> {
             let d = std::mem::take(&mut j.d);
             let b = std::mem::replace(&mut self.bits, Bits { acum: 0, hay: 0, marcador: false });
             let mut l = Lector { d: &d, pos: j.pos, b };
-            let vacia = Huffman::new(&[0; 16], vec![]);
+            let vacia = &self.vacia;
+            let solo_dc = red == 3;
             for m in 0..mw {
                 if j.reinicio > 0 && self.en_reinicio == j.reinicio {
                     Jpeg::saltar_rst(&mut l);
@@ -682,12 +854,16 @@ impl<O: Origen> Dct<O> {
                 }
                 self.en_reinicio += 1;
                 for c in &mut j.comps {
-                    let dc = j.dc[c.td].as_ref().unwrap_or(&vacia);
-                    let ac = j.ac[c.ta].as_ref().unwrap_or(&vacia);
+                    let dc = j.dc[c.td].as_ref().unwrap_or(vacia);
+                    let ac = j.ac[c.ta].as_ref().unwrap_or(vacia);
                     for by in 0..c.v {
                         for bx in 0..c.h {
                             let i = (by * c.bw + m * c.h + bx) * 64;
-                            bloque(&mut l, dc, ac, &mut c.coef[i..i + 64], &mut c.pred);
+                            if solo_dc {
+                                bloque_dc(&mut l, dc, ac, &mut c.coef[i..i + 64], &mut c.pred);
+                            } else {
+                                bloque(&mut l, dc, ac, &mut c.coef[i..i + 64], &mut c.pred);
+                            }
                         }
                     }
                 }
@@ -696,39 +872,82 @@ impl<O: Origen> Dct<O> {
             self.bits = l.b;
             j.d = d;
         }
-        // Cada componente a muestras, en filas de MCU enteras.
-        let planos: Vec<(Vec<u8>, usize)> = j
-            .comps
-            .iter()
-            .map(|c| {
-                let w = c.bw * 8;
-                let mut p = vec![0u8; w * c.v * 8];
-                let base = if j.progresivo { self.fila * c.v * c.bw } else { 0 };
-                for by in 0..c.v {
-                    for bx in 0..c.bw {
-                        let i = (base + by * c.bw + bx) * 64;
-                        muestras(&c.coef[i..i + 64], &j.q[c.tq], &mut p[by * 8 * w + bx * 8..], w);
-                    }
-                }
-                (p, w)
-            })
-            .collect();
+        // Cada componente a muestras, en filas de MCU enteras, reutilizando los búferes.
         let n = j.comps.len();
-        let ids: Vec<u8> = j.comps.iter().map(|c| c.id).collect();
+        if self.planos.len() != n {
+            self.planos = (0..n).map(|_| (Vec::new(), 0)).collect();
+        }
+        for (c, (p, pw)) in j.comps.iter().zip(&mut self.planos) {
+            let w = c.bw * lado;
+            *pw = w;
+            let tam = w * c.v * lado;
+            if p.len() < tam {
+                p.resize(tam, 0);
+            }
+            let base = if j.progresivo { self.fila * c.v * c.bw } else { 0 };
+            for by in 0..c.v {
+                for bx in 0..c.bw {
+                    let i = (base + by * c.bw + bx) * 64;
+                    muestras(&c.coef[i..i + 64], &j.q[c.tq], &mut p[by * lado * w + bx * lado..], w, red);
+                }
+            }
+        }
+        let ids: [u8; 4] = std::array::from_fn(|k| j.comps.get(k).map_or(0, |c| c.id));
         let ycc = match (n, j.adobe, self.transforma) {
             (3, Some(t), _) => t != 0,
             (3, None, Some(t)) => t != 0,
-            (3, None, None) => ids != b"RGB",
+            (3, None, None) => &ids[..3] != b"RGB",
             (4, Some(t), _) => t == 2,
             (4, None, Some(t)) => t != 0,
             _ => false,
         };
-        let filas = (8 * j.vmax).min(j.alto - self.fila * 8 * j.vmax);
-        self.sal.reserve(filas * j.ancho * n);
-        let mut linea = vec![0u8; j.ancho * n];
+        let ancho_sal = j.ancho.div_ceil(1 << red);
+        let alto_sal = j.alto.div_ceil(1 << red);
+        let filas = (lado * j.vmax).min(alto_sal.saturating_sub(self.fila * lado * j.vmax));
+        let total = filas * ancho_sal * n;
+        self.sal.resize(total, 0);
+        if n == 3 && ycc {
+            let (c0, c1, c2) = (&j.comps[0], &j.comps[1], &j.comps[2]);
+            let ((p0, w0), (p1, w1), (p2, w2)) = (&self.planos[0], &self.planos[1], &self.planos[2]);
+            let (hm, vm) = (j.hmax, j.vmax);
+            let igual_h = c0.h == hm && c1.h == hm && c2.h == hm;
+            let mitad_c = c0.h == hm && c1.h * 2 == hm && c2.h * 2 == hm;
+            for y in 0..filas {
+                let fy = &p0[(y * c0.v / vm) * *w0..];
+                let fb = &p1[(y * c1.v / vm) * *w1..];
+                let fr = &p2[(y * c2.v / vm) * *w2..];
+                let dst = &mut self.sal[y * ancho_sal * 3..(y + 1) * ancho_sal * 3];
+                if igual_h {
+                    for (x, p) in dst.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+                        ycc_a_rgb(fy[x], fb[x], fr[x], p);
+                    }
+                } else if mitad_c {
+                    for (x, p) in dst.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+                        let cx = x >> 1;
+                        ycc_a_rgb(fy[x], fb[cx], fr[cx], p);
+                    }
+                } else {
+                    for (x, p) in dst.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+                        ycc_a_rgb(fy[x * c0.h / hm], fb[x * c1.h / hm], fr[x * c2.h / hm], p);
+                    }
+                }
+            }
+            self.fila += 1;
+            return;
+        }
+        if n == 1 {
+            let (p0, w0) = &self.planos[0];
+            for y in 0..filas {
+                let src = &p0[y * *w0..][..ancho_sal];
+                self.sal[y * ancho_sal..(y + 1) * ancho_sal].copy_from_slice(src);
+            }
+            self.fila += 1;
+            return;
+        }
         for y in 0..filas {
-            for (k, (c, (p, w))) in j.comps.iter().zip(&planos).enumerate() {
-                let f = &p[(y * c.v / j.vmax) * w..][..*w];
+            let linea = &mut self.sal[y * ancho_sal * n..(y + 1) * ancho_sal * n];
+            for (k, (c, (p, w))) in j.comps.iter().zip(&self.planos).enumerate() {
+                let f = &p[(y * c.v / j.vmax) * *w..][..*w];
                 if c.h == j.hmax {
                     linea[k..].iter_mut().step_by(n).zip(f).for_each(|(s, v)| *s = *v);
                 } else {
@@ -738,18 +957,25 @@ impl<O: Origen> Dct<O> {
             }
             if ycc {
                 for p in linea.chunks_exact_mut(n) {
-                    let (y, cb, cr) = (p[0] as f32 + 0.5, p[1] as f32 - 128.0, p[2] as f32 - 128.0);
-                    let r = (y + 1.402 * cr).clamp(0.0, 255.0) as u8;
-                    let g = (y - 0.344_136 * cb - 0.714_136 * cr).clamp(0.0, 255.0) as u8;
-                    let b = (y + 1.772 * cb).clamp(0.0, 255.0) as u8;
+                    let mut rgb = [0u8; 3];
+                    ycc_a_rgb(p[0], p[1], p[2], &mut rgb);
                     // En YCCK lo que sale son las tintas al revés.
-                    [p[0], p[1], p[2]] = if n == 4 { [255 - r, 255 - g, 255 - b] } else { [r, g, b] };
+                    [p[0], p[1], p[2]] = if n == 4 { [255 - rgb[0], 255 - rgb[1], 255 - rgb[2]] } else { rgb };
                 }
             }
-            self.sal.extend_from_slice(&linea);
         }
         self.fila += 1;
     }
+}
+
+#[inline(always)]
+fn ycc_a_rgb(y: u8, cb: u8, cr: u8, sal: &mut [u8]) {
+    let y = (y as i32) << 16;
+    let cb = cb as i32 - 128;
+    let cr = cr as i32 - 128;
+    sal[0] = ((y + 91_881 * cr + 32_768) >> 16).clamp(0, 255) as u8;
+    sal[1] = ((y - 22_553 * cb - 46_802 * cr + 32_768) >> 16).clamp(0, 255) as u8;
+    sal[2] = ((y + 116_130 * cb + 32_768) >> 16).clamp(0, 255) as u8;
 }
 
 impl Jpeg {
@@ -803,5 +1029,108 @@ impl<O: Origen> Origen for Dct<O> {
         buf[..n].copy_from_slice(&r[..n]);
         self.pos += n;
         Ok(n)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn idct_reducida_igual_que_media_por_bloques() {
+        let mut q = [0u16; 64];
+        for (i, v) in q.iter_mut().enumerate() {
+            *v = (2 + i % 4) as u16;
+        }
+        let mut x = 0x1234_5678u32;
+        for _ in 0..40 {
+            let mut b = [0i16; 64];
+            for (i, v) in b.iter_mut().enumerate() {
+                x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+                // Coeficientes pequeños para que ningún píxel sature 0 o 255 y la media sea exacta.
+                let amp = if i == 0 { 20 } else { 2 };
+                *v = ((x >> 16) as i16 % (2 * amp + 1)) - amp;
+            }
+            let mut full = [0u8; 64];
+            muestras_8(&b, &q, &mut full, 8);
+            assert!(full.iter().all(|&v| v > 0 && v < 255));
+            // Comprobar 1/2 (4×4) contra la media exacta de cada 2×2 de `full`.
+            let mut m4 = [0u8; 16];
+            muestras_4(&b, &q, &mut m4, 4);
+            for y in 0..4 {
+                for x in 0..4 {
+                    let s: i32 = [
+                        full[2 * y * 8 + 2 * x],
+                        full[2 * y * 8 + 2 * x + 1],
+                        full[(2 * y + 1) * 8 + 2 * x],
+                        full[(2 * y + 1) * 8 + 2 * x + 1],
+                    ]
+                    .into_iter()
+                    .map(i32::from)
+                    .sum();
+                    assert!(
+                        (m4[y * 4 + x] as i32 - (s + 2) / 4).abs() <= 1,
+                        "m4({x},{y})={} avg={} full={:?}",
+                        m4[y * 4 + x],
+                        (s + 2) / 4,
+                        [
+                            full[2 * y * 8 + 2 * x],
+                            full[2 * y * 8 + 2 * x + 1],
+                            full[(2 * y + 1) * 8 + 2 * x],
+                            full[(2 * y + 1) * 8 + 2 * x + 1],
+                        ]
+                    );
+                }
+            }
+            // Comprobar 1/4 (2×2) contra la media exacta de cada 4×4 de `full`.
+            let mut m2 = [0u8; 4];
+            muestras_2(&b, &q, &mut m2, 2);
+            for y in 0..2 {
+                for x in 0..2 {
+                    let mut s = 0i32;
+                    for dy in 0..4 {
+                        for dx in 0..4 {
+                            s += full[(4 * y + dy) * 8 + 4 * x + dx] as i32;
+                        }
+                    }
+                    assert!((m2[y * 2 + x] as i32 - (s + 8) / 16).abs() <= 1);
+                }
+            }
+            // Comprobar 1/8 (1×1) contra la media exacta del bloque 8×8.
+            let mut m1 = [0u8; 1];
+            muestras_1(&b, &q, &mut m1);
+            let s: i32 = full.iter().map(|&v| v as i32).sum();
+            assert!((m1[0] as i32 - (s + 32) / 64).abs() <= 1);
+        }
+    }
+
+    #[test]
+    fn bits_swar_con_y_sin_relleno_ff() {
+        // Mezcla de bytes normales y secuencias 0xFF 0x00 (byte stuffed) + marcador 0xFF 0xD9.
+        let d = [0x12u8, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0x01, 0xff, 0x00, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x02, 0xff, 0xd9];
+        let esperado = [0x12u8, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0x01, 0xff, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x02];
+        for paso in [1u32, 3, 5, 7, 8, 11] {
+            let mut b = Bits { acum: 0, hay: 0, marcador: false };
+            let mut pos = 0;
+            let mut bits_leidos = Vec::new();
+            let total_bits = esperado.len() * 8;
+            while bits_leidos.len() < total_bits {
+                if b.hay < 32 {
+                    b.llenar(&d, &mut pos);
+                }
+                let n = paso.min((total_bits - bits_leidos.len()) as u32);
+                let v = b.bits(n);
+                for k in (0..n).rev() {
+                    bits_leidos.push(((v >> k) & 1) as u8);
+                }
+            }
+            for (i, &exp) in esperado.iter().enumerate() {
+                let mut byte = 0u8;
+                for k in 0..8 {
+                    byte = (byte << 1) | bits_leidos[i * 8 + k];
+                }
+                assert_eq!(byte, exp, "paso {paso}, byte {i}");
+            }
+        }
     }
 }

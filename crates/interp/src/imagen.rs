@@ -45,6 +45,8 @@ impl Eje {
 enum Conversion {
     /// Las muestras ya son RGB.
     Directa,
+    /// CMYK de 8 bits (normal o invertido con `/Decode [1 0 1 0 1 0 1 0]`).
+    Cmyk8 { inv: bool },
     /// Un componente de hasta 8 bits: una tabla.
     Tabla(Vec<[u8; 3]>),
     /// Alfa de una máscara: una tabla de un solo canal.
@@ -108,6 +110,8 @@ impl Imagen {
             if dec.len() >= 2 * nc { dec.as_chunks::<2>().0[..nc].iter().map(|p| (p[0], p[1])).collect() } else { defecto.clone() };
         let conv = if bits == 8 && matches!(*espacio, Espacio::Rgb) && dec == defecto {
             Conversion::Directa
+        } else if bits == 8 && matches!(*espacio, Espacio::Cmyk) && (dec == defecto || dec == [(1.0, 0.0); 4]) {
+            Conversion::Cmyk8 { inv: dec != defecto }
         } else if nc == 1 && bits <= 8 {
             let max = ((1u32 << bits) - 1) as f64;
             let (a, b) = dec[0];
@@ -142,6 +146,7 @@ impl Imagen {
         };
         match &self.conv {
             Conversion::Directa => sal.extend_from_slice(&fila[..self.ancho * 3]),
+            Conversion::Cmyk8 { inv } => crate::color::cmyk8_a_rgb8(&fila[..self.ancho * 4], *inv, sal),
             Conversion::Tabla(t) => sal.extend((0..self.ancho).flat_map(|i| t[muestra(i) as usize])),
             Conversion::General(dec) => {
                 let max = ((1u64 << bits) - 1) as f64;

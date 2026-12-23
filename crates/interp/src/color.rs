@@ -174,6 +174,59 @@ fn de_cmyk(t: [f32; 4]) -> [f32; 3] {
     })
 }
 
+/// Convierte una fila de muestras CMYK de 8 bits a RGB de 8 bits (con `inv`: `/Decode [1 0 1 0 1 0 1 0]`),
+/// usando tablas precalculadas de la ganancia de punto para evitar convertir a `f64` y reservar por fila.
+pub fn cmyk8_a_rgb8(fila: &[u8], inv: bool, sal: &mut Vec<u8>) {
+    static TABLA: std::sync::OnceLock<[[[f32; 256]; 4]; 3]> = std::sync::OnceLock::new();
+    let tab = TABLA.get_or_init(|| {
+        std::array::from_fn(|i| {
+            std::array::from_fn(|j| {
+                let [a, b] = GANANCIA[i][j];
+                std::array::from_fn(|v| {
+                    let x = v as f32 * (1.0 / 255.0);
+                    x + x * (1.0 - x) * (a + b * (1.0 - 2.0 * x))
+                })
+            })
+        })
+    });
+    let mut ant_in = [u8::MAX; 4];
+    let mut ant_out = [0u8; 3];
+    let mut hay_ant = false;
+    let inv_mask = if inv { 0xffu8 } else { 0u8 };
+    for px in fila.as_chunks::<4>().0 {
+        let p = [px[0] ^ inv_mask, px[1] ^ inv_mask, px[2] ^ inv_mask, px[3] ^ inv_mask];
+        if hay_ant && p == ant_in {
+            sal.extend_from_slice(&ant_out);
+            continue;
+        }
+        let rgb = if p == [0, 0, 0, 0] {
+            [255, 255, 255]
+        } else {
+            let (c, m, y, k) = (p[0] as usize, p[1] as usize, p[2] as usize, p[3] as usize);
+            std::array::from_fn(|i| {
+                let (pc, pm, py, pk) = (tab[i][0][c], tab[i][1][m], tab[i][2][y], tab[i][3][k]);
+                let mez = &MEZCLAS[i];
+                let mut kk = [0.0f32; 8];
+                for j in 0..8 {
+                    kk[j] = mez[2 * j] + (mez[2 * j + 1] - mez[2 * j]) * pk;
+                }
+                let mut yy = [0.0f32; 4];
+                for j in 0..4 {
+                    yy[j] = kk[2 * j] + (kk[2 * j + 1] - kk[2 * j]) * py;
+                }
+                let m0 = yy[0] + (yy[1] - yy[0]) * pm;
+                let m1 = yy[2] + (yy[3] - yy[2]) * pm;
+                let v = (m0 + (m1 - m0) * pc).clamp(0.0, 1.0);
+                (v * v * 255.0 + 0.5) as u8
+            })
+        };
+        ant_in = p;
+        ant_out = rgb;
+        hay_ant = true;
+        sal.extend_from_slice(&rgb);
+    }
+}
+
 /// De XYZ con blanco D65 a sRGB.
 fn de_xyz([x, y, z]: [f64; 3]) -> [f32; 3] {
     let s = |v: f64| {
@@ -445,5 +498,32 @@ mod tests {
         let gris: Vec<f32> = (0..=50).map(|k| Espacio::Cmyk.rgb(&[0.0, 0.0, 0.0, k as f64 / 50.0])[1]).collect();
         assert!(gris.windows(2).all(|g| g[1] < g[0]));
         assert!((gris[50] * 255.0 - 31.0).abs() < 2.0);
+    }
+
+    #[test]
+    fn cmyk8_igual_que_general() {
+        let mut fila = Vec::new();
+        for c in [0u8, 64, 128, 192, 255] {
+            for m in [0u8, 85, 170, 255] {
+                for y in [0u8, 128, 255] {
+                    for k in [0u8, 50, 200, 255] {
+                        fila.extend_from_slice(&[c, m, y, k]);
+                    }
+                }
+            }
+        }
+        fila.extend_from_slice(&[64, 85, 128, 50, 64, 85, 128, 50]);
+        for inv in [false, true] {
+            let mut sal = Vec::new();
+            cmyk8_a_rgb8(&fila, inv, &mut sal);
+            assert_eq!(sal.len(), fila.len() / 4 * 3);
+            for (px, rgb) in fila.as_chunks::<4>().0.iter().zip(sal.as_chunks::<3>().0) {
+                let c = px.map(|v| (if inv { 255 - v } else { v }) as f64 / 255.0);
+                let ref_rgb = Espacio::Cmyk.rgb(&c).map(|v| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
+                for i in 0..3 {
+                    assert!(rgb[i].abs_diff(ref_rgb[i]) <= 1, "{px:?} inv={inv}: {rgb:?} vs {ref_rgb:?}");
+                }
+            }
+        }
     }
 }

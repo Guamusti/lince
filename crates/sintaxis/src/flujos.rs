@@ -69,9 +69,11 @@ pub fn aplicar_filtros(
             b"ASCIIHexDecode" | b"AHx" => Box::new(PorGolpes::new(Hex(Bytes::new(o)))),
             b"ASCII85Decode" | b"A85" => Box::new(PorGolpes::new(A85(Bytes::new(o)))),
             b"RunLengthDecode" | b"RL" => Box::new(PorGolpes::new(Tiradas(Bytes::new(o)))),
-            b"DCTDecode" | b"DCT" => {
-                Box::new(Dct::new(o, dp.and_then(|d| d.get(b"ColorTransform")).and_then(Objeto::como_entero)))
-            }
+            b"DCTDecode" | b"DCT" => Box::new(Dct::con_reduccion(
+                o,
+                dp.and_then(|d| d.get(b"ColorTransform")).and_then(Objeto::como_entero),
+                ent(b"Reduccion", 0).clamp(0, 3) as u32,
+            )),
             b"CCITTFaxDecode" | b"CCF" => Box::new(PorGolpes::new(Fax::new(
                 o,
                 ParametrosFax {
