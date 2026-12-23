@@ -702,16 +702,27 @@ impl Documento {
             }
             _ => self.flujo_crudo(f).ok()?,
         };
-        // En JP2 puede ir antes un perfil de color.
-        let mut b = vec![0u8; if jpx { 1 << 22 } else { 1 << 16 }];
+        // En JP2 puede ir antes un perfil de color: leemos poco primero y solo crecemos si falta la cabecera.
+        let tope = if jpx { 1 << 22 } else { 1 << 16 };
+        let mut b = vec![0u8; 1 << 14];
         let mut n = 0;
-        while let Ok(k) = o.leer(&mut b[n..]) {
-            n += k;
-            if k == 0 {
-                break;
+        loop {
+            while n < b.len() {
+                match o.leer(&mut b[n..]) {
+                    Ok(0) => break,
+                    Ok(k) => n += k,
+                    Err(_) => break,
+                }
             }
+            if let Some(c) = if jpx { filtros::cabecera_jpx(&b[..n]) } else { filtros::cabecera_jpeg(&b[..n]) } {
+                return Some(c);
+            }
+            if n < b.len() || b.len() >= tope {
+                return None;
+            }
+            let nuevo = (b.len() * 4).min(tope);
+            b.resize(nuevo, 0);
         }
-        if jpx { filtros::cabecera_jpx(&b[..n]) } else { filtros::cabecera_jpeg(&b[..n]) }
     }
 
     /// Un stream decodificado, en streaming.
@@ -782,7 +793,11 @@ impl Documento {
             };
             d.poner(crate::Nombre::new(b"JBIG2Globals"), Objeto::Cadena(datos));
         }
-        aplicar_filtros(crudo, filtro.as_ref(), parms.as_ref())
+        let repartir = (self.ejecutor.hilos() >= 2).then(|| {
+            let ej = self.ejecutor.clone();
+            Arc::new(move |n, g: &(dyn Fn(usize) + Sync)| ej.para_cada(n, g)) as filtros::Repartir
+        });
+        aplicar_filtros(crudo, filtro.as_ref(), parms.as_ref(), repartir)
     }
 
     /// Número de páginas. Usa el `/Count` de la raíz si es creíble; si no, indexa el árbol.

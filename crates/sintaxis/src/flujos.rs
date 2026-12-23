@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use filtros::{MINIMO_PARALELO, A85, Bytes, Dct, Fax, Flate, FlateParalelo, Hex, Jbig2, Jpx, Lzw, Origen, Parametros, ParametrosFax, ParametrosJpx, PorGolpes, Predictor, Tiradas};
+use filtros::{MINIMO_PARALELO, A85, Bytes, Dct, Fax, Flate, FlateParalelo, Hex, Jbig2, Jpx, Lzw, Origen, Parametros, ParametrosFax, ParametrosJpx, PorGolpes, Predictor, Repartir, Tiradas};
 
 use crate::xref::leer_exacto;
 use crate::{Ejecutor, Fuente, Objeto, Resultado, error};
@@ -34,6 +34,7 @@ pub fn aplicar_filtros(
     crudo: Box<dyn Origen + Send>,
     filtro: Option<&Objeto>,
     parms: Option<&Objeto>,
+    repartir: Option<Repartir>,
 ) -> Resultado<Box<dyn Origen + Send>> {
     let filtros: Vec<&Objeto> = match filtro {
         None | Some(Objeto::Nulo) => vec![],
@@ -69,10 +70,11 @@ pub fn aplicar_filtros(
             b"ASCIIHexDecode" | b"AHx" => Box::new(PorGolpes::new(Hex(Bytes::new(o)))),
             b"ASCII85Decode" | b"A85" => Box::new(PorGolpes::new(A85(Bytes::new(o)))),
             b"RunLengthDecode" | b"RL" => Box::new(PorGolpes::new(Tiradas(Bytes::new(o)))),
-            b"DCTDecode" | b"DCT" => Box::new(Dct::con_reduccion(
+            b"DCTDecode" | b"DCT" => Box::new(Dct::con_reparto(
                 o,
                 dp.and_then(|d| d.get(b"ColorTransform")).and_then(Objeto::como_entero),
                 ent(b"Reduccion", 0).clamp(0, 3) as u32,
+                repartir.clone(),
             )),
             b"CCITTFaxDecode" | b"CCF" => Box::new(PorGolpes::new(Fax::new(
                 o,
@@ -92,7 +94,7 @@ pub fn aplicar_filtros(
                 Box::new(Jbig2::new(o, globales))
             }
             // Estos parámetros no son de PDF: los pone el intérprete.
-            b"JPXDecode" => Box::new(Jpx::new(
+            b"JPXDecode" => Box::new(Jpx::con_reparto(
                 o,
                 ParametrosJpx {
                     opacidad: si(b"Opacidad"),
@@ -100,6 +102,7 @@ pub fn aplicar_filtros(
                     colores: ent(b"Colores", 0).max(0) as usize,
                     reduccion: ent(b"Reduccion", 0).clamp(0, 32) as u32,
                 },
+                repartir.clone(),
             )),
             b"Crypt" => o,
             otro => return Err(error!("filtro /{} sin implementar todavía", String::from_utf8_lossy(otro))),

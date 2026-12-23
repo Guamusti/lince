@@ -62,6 +62,32 @@ fn reducida_mide_lo_que_debe() {
 }
 
 #[test]
+fn en_paralelo_igual_que_en_secuencia() {
+    let rep: filtros::Repartir = std::sync::Arc::new(|n, f| {
+        std::thread::scope(|s| {
+            for i in 0..n {
+                s.spawn(move || f(i));
+            }
+        });
+    });
+    for d in [EXACTA, APROXIMADA] {
+        for red in [0, 1] {
+            let seq = leer(d, red).expect("seq");
+            let par = leer_todo(
+                &mut Jpx::con_reparto(
+                    EnMemoria::new(d),
+                    ParametrosJpx { reduccion: red, ..Default::default() },
+                    Some(rep.clone()),
+                ),
+                1 << 24,
+            )
+            .expect("par");
+            assert_eq!(seq, par, "reduccion {red}");
+        }
+    }
+}
+
+#[test]
 fn estropeada_no_rompe() {
     let mut x = 7u32;
     for d in [EXACTA, APROXIMADA] {

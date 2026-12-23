@@ -94,15 +94,24 @@ impl<'a> Mq<'a> {
             self.a >= qe
         };
         *cx = if probable { mps } else { lps };
-        loop {
-            if self.ct == 0 {
+        // Renormalización de varios bits de golpe: `a` está siempre en 1..0x8000.
+        let mut falta = self.a.leading_zeros() - 16;
+        self.a <<= falta;
+        if falta <= self.ct {
+            self.c <<= falta;
+            self.ct -= falta;
+        } else {
+            self.c <<= self.ct;
+            falta -= self.ct;
+            loop {
                 self.entrar();
-            }
-            self.a <<= 1;
-            self.c <<= 1;
-            self.ct -= 1;
-            if self.a & 0x8000 != 0 {
-                break;
+                if falta <= self.ct {
+                    self.c <<= falta;
+                    self.ct -= falta;
+                    break;
+                }
+                self.c <<= self.ct;
+                falta -= self.ct;
             }
         }
         if probable { e & 1 } else { 1 - (e & 1) }
@@ -128,5 +137,67 @@ mod tests {
         let mut cx = 0;
         let sal: Vec<u8> = (0..32).map(|_| (0..8).fold(0, |a, _| a << 1 | m.bit(&mut cx))).collect();
         assert_eq!(sal, bien);
+    }
+
+    #[test]
+    fn renorm_multibit_como_bit_a_bit() {
+        // Compara con la renormalización bit a bit sobre datos con muchos 0xFF y saltos largos.
+        let mut d = Vec::with_capacity(512);
+        let mut s = 0x9e37_79b9u32;
+        for i in 0..512 {
+            s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+            d.push(if i % 7 == 0 { 0xff } else { (s >> 24) as u8 });
+        }
+        let mut m = Mq::new(&d);
+        let mut r = Mq::new(&d);
+        let mut c1 = [0u8; 19];
+        let mut c2 = [0u8; 19];
+        for i in 0..4000usize {
+            let k = i % 19;
+            let b1 = m.bit(&mut c1[k]);
+            // Referencia paso a paso sobre `r`.
+            let e = c2[k];
+            let (qe, mps, lps) = T[e as usize];
+            r.a -= qe;
+            let b2 = if (r.c >> 16) < qe {
+                let p = r.a < qe;
+                r.a = qe;
+                c2[k] = if p { mps } else { lps };
+                loop {
+                    if r.ct == 0 {
+                        r.entrar();
+                    }
+                    r.a <<= 1;
+                    r.c <<= 1;
+                    r.ct -= 1;
+                    if r.a & 0x8000 != 0 {
+                        break;
+                    }
+                }
+                if p { e & 1 } else { 1 - (e & 1) }
+            } else {
+                r.c -= qe << 16;
+                if r.a & 0x8000 != 0 {
+                    e & 1
+                } else {
+                    let p = r.a >= qe;
+                    c2[k] = if p { mps } else { lps };
+                    loop {
+                        if r.ct == 0 {
+                            r.entrar();
+                        }
+                        r.a <<= 1;
+                        r.c <<= 1;
+                        r.ct -= 1;
+                        if r.a & 0x8000 != 0 {
+                            break;
+                        }
+                    }
+                    if p { e & 1 } else { 1 - (e & 1) }
+                }
+            };
+            assert_eq!(b1, b2, "bit {i}");
+            assert_eq!((m.a, m.c, m.ct, m.p), (r.a, r.c, r.ct, r.p), "estado en bit {i}");
+        }
     }
 }

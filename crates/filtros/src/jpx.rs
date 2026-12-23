@@ -3,8 +3,10 @@
 //! Da los canales de color (o, si se pide, el de opacidad) a 8 bits, entrelazados por filas. Se decodifica
 //! tesela a tesela, pero la imagen se guarda entera porque las teselas pueden venir en cualquier orden.
 
+use std::sync::Mutex;
+
 use crate::mq::{Ctx, Mq};
-use crate::{Cabecera, ErrorFiltro, Origen, leer_todo};
+use crate::{Cabecera, ErrorFiltro, Origen, Repartir, leer_todo};
 
 /// Muestras de la imagen, entre todos los componentes.
 const TOPE_MUESTRAS: u64 = 1 << 29;
@@ -866,12 +868,29 @@ const CEROS: [[u8; 256]; 4] = {
     t
 };
 
-/// Contexto del signo y si se invierte (tabla D.3).
+/// Contexto del signo y si se invierte (tabla D.3), precalculado por los 4 vecinos directos y sus 4 signos.
+const SIGNOS: [(u8, u8); 256] = {
+    let mut t = [(0, 0); 256];
+    let mut i = 0;
+    while i < 256 {
+        let s = i as u16;
+        let ve = if s & E == 0 { 0i32 } else if s & (E << 4) != 0 { -1 } else { 1 };
+        let vo = if s & O == 0 { 0i32 } else if s & (O << 4) != 0 { -1 } else { 1 };
+        let vn = if s & N == 0 { 0i32 } else if s & (N << 4) != 0 { -1 } else { 1 };
+        let vs = if s & S == 0 { 0i32 } else if s & (S << 4) != 0 { -1 } else { 1 };
+        let h = (ve + vo).signum();
+        let u = (vn + vs).signum();
+        let (h, u, x) = if h < 0 || (h == 0 && u < 0) { (-h, -u, 1) } else { (h, u, 0) };
+        t[i] = ((9 + if h == 1 { 3 + u } else { u }) as u8, x);
+        i += 1;
+    }
+    t
+};
+
+#[inline(always)]
 fn signo_de(f: u16) -> (usize, u32) {
-    let v = |b: u16| if f & b == 0 { 0i32 } else { 1 - 2 * (f >> SIGNO & b != 0) as i32 };
-    let (h, u) = ((v(E) + v(O)).signum(), (v(N) + v(S)).signum());
-    let (h, u, x) = if h < 0 || h == 0 && u < 0 { (-h, -u, 1) } else { (h, u, 0) };
-    ((9 + if h == 1 { 3 + u } else { u }) as usize, x)
+    let (c, x) = SIGNOS[((f & 15) | ((f >> 4) & 0xf0)) as usize];
+    (c as usize, x as u32)
 }
 
 enum Entropia<'a> {
@@ -923,54 +942,120 @@ impl Trabajo {
     }
 
     fn significacion(&mut self, e: &mut Entropia, cx: &mut [Ctx; 19], tabla: &[u8; 256], uno: u32, causal: bool) {
+        let p = self.paso;
         for y0 in (0..self.h).step_by(4) {
-            for x in 0..self.w {
-                for y in y0..(y0 + 4).min(self.h) {
-                    let i = (y + 1) * self.paso + x + 1;
-                    let mut f = self.f[i];
-                    if causal && y == y0 + 3 {
-                        f &= !SUR;
-                    }
-                    if f & SIG != 0 || f & VECINOS == 0 {
+            if y0 + 4 <= self.h {
+                let base = (y0 + 1) * p + 1;
+                for x in 0..self.w {
+                    let i0 = base + x;
+                    let abajo = if causal { self.f[i0 + 3 * p] & !SUR } else { self.f[i0 + 3 * p] };
+                    // Si ningún píxel de la columna de 4 tiene vecinos significativos, ninguno se codifica aquí.
+                    if (self.f[i0] | self.f[i0 + p] | self.f[i0 + 2 * p] | abajo) & VECINOS == 0 {
                         continue;
                     }
-                    let neg = match e {
-                        Entropia::Mq(m) => {
-                            (m.bit(&mut cx[tabla[(f & VECINOS) as usize] as usize]) == 1).then(|| Self::signo(m, cx, f))
+                    for k in 0..4 {
+                        let y = y0 + k;
+                        let i = i0 + k * p;
+                        let mut f = self.f[i];
+                        if causal && k == 3 {
+                            f &= !SUR;
                         }
-                        Entropia::Cruda(b) => (b.bit() == 1).then(|| b.bit()),
-                    };
-                    if let Some(neg) = neg {
-                        self.enciende(i, y * self.w + x, neg, uno);
+                        if f & SIG != 0 || f & VECINOS == 0 {
+                            continue;
+                        }
+                        let neg = match e {
+                            Entropia::Mq(m) => {
+                                (m.bit(&mut cx[tabla[(f & VECINOS) as usize] as usize]) == 1).then(|| Self::signo(m, cx, f))
+                            }
+                            Entropia::Cruda(b) => (b.bit() == 1).then(|| b.bit()),
+                        };
+                        if let Some(neg) = neg {
+                            self.enciende(i, y * self.w + x, neg, uno);
+                        }
+                        self.f[i] |= VISTO;
                     }
-                    self.f[i] |= VISTO;
+                }
+            } else {
+                for x in 0..self.w {
+                    for y in y0..self.h {
+                        let i = (y + 1) * p + x + 1;
+                        let mut f = self.f[i];
+                        if causal && y == y0 + 3 {
+                            f &= !SUR;
+                        }
+                        if f & SIG != 0 || f & VECINOS == 0 {
+                            continue;
+                        }
+                        let neg = match e {
+                            Entropia::Mq(m) => {
+                                (m.bit(&mut cx[tabla[(f & VECINOS) as usize] as usize]) == 1).then(|| Self::signo(m, cx, f))
+                            }
+                            Entropia::Cruda(b) => (b.bit() == 1).then(|| b.bit()),
+                        };
+                        if let Some(neg) = neg {
+                            self.enciende(i, y * self.w + x, neg, uno);
+                        }
+                        self.f[i] |= VISTO;
+                    }
                 }
             }
         }
     }
 
     fn refinamiento(&mut self, e: &mut Entropia, cx: &mut [Ctx; 19], uno: u32, causal: bool) {
+        let p = self.paso;
         for y0 in (0..self.h).step_by(4) {
-            for x in 0..self.w {
-                for y in y0..(y0 + 4).min(self.h) {
-                    let i = (y + 1) * self.paso + x + 1;
-                    let mut f = self.f[i];
-                    if f & (SIG | VISTO) != SIG {
+            if y0 + 4 <= self.h {
+                let base = (y0 + 1) * p + 1;
+                for x in 0..self.w {
+                    let i0 = base + x;
+                    if (self.f[i0] | self.f[i0 + p] | self.f[i0 + 2 * p] | self.f[i0 + 3 * p]) & SIG == 0 {
                         continue;
                     }
-                    if causal && y == y0 + 3 {
-                        f &= !SUR;
-                    }
-                    let b = match e {
-                        Entropia::Mq(m) => {
-                            let c = if f & REFINADO != 0 { 16 } else { 14 + (f & VECINOS != 0) as usize };
-                            m.bit(&mut cx[c]) as u32
+                    for k in 0..4 {
+                        let y = y0 + k;
+                        let i = i0 + k * p;
+                        let mut f = self.f[i];
+                        if f & (SIG | VISTO) != SIG {
+                            continue;
                         }
-                        Entropia::Cruda(b) => b.bit(),
-                    };
-                    let v = &mut self.v[y * self.w + x];
-                    *v = if b == 1 { *v + (uno >> 1) } else { *v - (uno >> 1) };
-                    self.f[i] |= REFINADO;
+                        if causal && k == 3 {
+                            f &= !SUR;
+                        }
+                        let b = match e {
+                            Entropia::Mq(m) => {
+                                let c = if f & REFINADO != 0 { 16 } else { 14 + (f & VECINOS != 0) as usize };
+                                m.bit(&mut cx[c]) as u32
+                            }
+                            Entropia::Cruda(b) => b.bit(),
+                        };
+                        let v = &mut self.v[y * self.w + x];
+                        *v = if b == 1 { *v + (uno >> 1) } else { *v - (uno >> 1) };
+                        self.f[i] |= REFINADO;
+                    }
+                }
+            } else {
+                for x in 0..self.w {
+                    for y in y0..self.h {
+                        let i = (y + 1) * p + x + 1;
+                        let mut f = self.f[i];
+                        if f & (SIG | VISTO) != SIG {
+                            continue;
+                        }
+                        if causal && y == y0 + 3 {
+                            f &= !SUR;
+                        }
+                        let b = match e {
+                            Entropia::Mq(m) => {
+                                let c = if f & REFINADO != 0 { 16 } else { 14 + (f & VECINOS != 0) as usize };
+                                m.bit(&mut cx[c]) as u32
+                            }
+                            Entropia::Cruda(b) => b.bit(),
+                        };
+                        let v = &mut self.v[y * self.w + x];
+                        *v = if b == 1 { *v + (uno >> 1) } else { *v - (uno >> 1) };
+                        self.f[i] |= REFINADO;
+                    }
                 }
             }
         }
@@ -1027,16 +1112,24 @@ impl Trabajo {
         let (causal, tabla) = (modo & 8 != 0, &CEROS[b.tipo]);
         let mut t = 0u32;
         for s in &c.segmentos {
-            let mut datos = std::mem::take(&mut self.datos);
-            datos.clear();
-            s.datos.iter().for_each(|&(a, b)| datos.extend_from_slice(&d[a..b]));
+            let mut guardados = None;
+            let tramo: &[u8] = if let &[(a, b)] = s.datos.as_slice() {
+                &d[a..b]
+            } else {
+                let mut datos = std::mem::take(&mut self.datos);
+                datos.clear();
+                s.datos.iter().for_each(|&(a, b)| datos.extend_from_slice(&d[a..b]));
+                guardados = Some(datos);
+                guardados.as_deref().unwrap_or(&[])
+            };
+            let vacio = tramo.is_empty();
             // Con los datos cortados, lo que no ha llegado se deja como está.
-            if !datos.is_empty() {
+            if !vacio {
                 let cruda = modo & 1 != 0 && t >= 10 && (t - 10) % 3 != 2;
                 let mut e = if cruda {
-                    Entropia::Cruda(Bits { d: &datos, p: 0, b: 0, n: 0 })
+                    Entropia::Cruda(Bits { d: tramo, p: 0, b: 0, n: 0 })
                 } else {
-                    Entropia::Mq(Mq::new(&datos))
+                    Entropia::Mq(Mq::new(tramo))
                 };
                 for t in t..t + s.pasadas {
                     let Some(plano) = alto.checked_sub(t.div_ceil(3)) else { break };
@@ -1059,8 +1152,9 @@ impl Trabajo {
                 }
             }
             t += s.pasadas;
-            let vacio = datos.is_empty();
-            self.datos = datos;
+            if let Some(datos) = guardados {
+                self.datos = datos;
+            }
             if vacio {
                 // Un segmento puede no ocupar nada si solo dice ceros, pero sin él no se sabe seguir.
                 if modo & 5 == 0 {
@@ -1217,7 +1311,14 @@ fn sintesis<T: Muestra>(v: &mut [T], ancho: usize, n: &Nivel, tmp: &mut Vec<T>) 
 }
 
 /// Un componente de una tesela, reconstruido con los niveles que se dan.
-fn plano<T: Muestra>(niveles: &[Nivel], e: &Estilo, roi: u32, d: &[u8], tr: &mut Trabajo) -> Vec<T> {
+fn plano<T: Muestra + Send + Sync>(
+    niveles: &[Nivel],
+    e: &Estilo,
+    roi: u32,
+    d: &[u8],
+    tr: &mut Trabajo,
+    repartir: Option<&Repartir>,
+) -> Vec<T> {
     let (w, h) = niveles.last().map_or((0, 0), |n| ((n.x1 - n.x0) as usize, (n.y1 - n.y0) as usize));
     let mut v = vec![T::default(); w * h];
     if v.is_empty() {
@@ -1225,6 +1326,49 @@ fn plano<T: Muestra>(niveles: &[Nivel], e: &Estilo, roi: u32, d: &[u8], tr: &mut
     }
     let mut tmp = Vec::new();
     for (r, n) in niveles.iter().enumerate() {
+        if let Some(rep) = repartir {
+            let lista: Vec<(&Banda, &Bloque)> = n
+                .bandas
+                .iter()
+                .flat_map(|b| b.precintos.iter().flat_map(move |q| q.bloques.iter().filter(|c| c.pasadas > 0).map(move |c| (b, c))))
+                .collect();
+            if lista.len() >= 4 {
+                let bolsa: Mutex<Vec<Trabajo>> = Mutex::new(Vec::new());
+                let salidas: Vec<Mutex<Vec<u32>>> = (0..lista.len()).map(|_| Mutex::new(Vec::new())).collect();
+                rep(lista.len(), &|k| {
+                    let (b, c) = lista[k];
+                    let mut t = bolsa.lock().ok().and_then(|mut g| g.pop()).unwrap_or_default();
+                    t.bloque(c, b, e.modo, d);
+                    let res = std::mem::take(&mut t.v);
+                    if let Ok(mut s) = salidas[k].lock() {
+                        *s = res;
+                    }
+                    if let Ok(mut g) = bolsa.lock() {
+                        g.push(t);
+                    }
+                });
+                for (k, (b, c)) in lista.into_iter().enumerate() {
+                    let Ok(mut res) = salidas[k].lock() else { continue };
+                    let bw = (c.x1 - c.x0) as usize;
+                    let x = b.ox + (c.x0 - b.x0) as usize;
+                    let y = b.oy + (c.y0 - b.y0) as usize;
+                    for (j, f) in res.chunks_exact(bw).enumerate() {
+                        for (s, &q) in v[(y + j) * w + x..][..bw].iter_mut().zip(f) {
+                            let mut m = q & 0x7fff_ffff;
+                            if roi > 0 && m as u64 >= 2u64 << roi {
+                                m >>= roi;
+                            }
+                            *s = T::de(m, q >> 31 != 0, b.paso);
+                        }
+                    }
+                    res.clear();
+                }
+                if r > 0 {
+                    sintesis(&mut v, w, n, &mut tmp);
+                }
+                continue;
+            }
+        }
         for b in &n.bandas {
             for c in b.precintos.iter().flat_map(|q| &q.bloques).filter(|c| c.pasadas > 0) {
                 tr.bloque(c, b, e.modo, d);
@@ -1272,16 +1416,126 @@ struct Imagen {
     planos: Vec<Vec<u16>>,
 }
 
+struct SalidaTesela {
+    comp: usize,
+    x0: usize,
+    y0: usize,
+    ancho: usize,
+    alto: usize,
+    datos: Vec<u16>,
+}
+
+fn lado_de(t: &Tamano, red: u32, c: usize) -> (u32, u32, usize, usize) {
+    let c = &t.comps[c];
+    let l = |v: u32, d: u32| techo(v.div_ceil(d), red);
+    let (x0, y0) = (l(t.x0, c.dx), l(t.y0, c.dy));
+    (x0, y0, (l(t.x1, c.dx) - x0) as usize, (l(t.y1, c.dy) - y0) as usize)
+}
+
+fn decodificar_tesela(
+    t: &Tamano,
+    red: u32,
+    i: u32,
+    j: u32,
+    te: &Tesela,
+    tr: &mut Trabajo,
+    rep_bloques: Option<&Repartir>,
+) -> R<Vec<SalidaTesela>> {
+    let corte = |o: u32, l: u32, i: u32, a: u32, b: u32| {
+        let ini = o as u64 + l as u64 * i as u64;
+        (ini.clamp(a as u64, b as u64) as u32, (ini + l as u64).clamp(a as u64, b as u64) as u32)
+    };
+    let (x0, x1) = corte(t.tx0, t.tw, i, t.x0, t.x1);
+    let (y0, y1) = corte(t.ty0, t.th, j, t.y0, t.y1);
+    let caja = [x0, y0, x1, y1];
+    let a = &te.ajustes;
+    let mut piezas = 0;
+    let mut ps = Vec::new();
+    for (c, k) in t.comps.iter().enumerate() {
+        if a.estilos[c].0.precintos.is_empty() {
+            return error("no dice cómo está codificada");
+        }
+        ps.push(Pieza::new(caja, k, &a.estilos[c].0, &a.cuantos[c].0, a.roi[c], &mut piezas)?);
+    }
+    let unido;
+    let datos: &[u8] = if te.datos.len() == 1 {
+        te.datos[0]
+    } else {
+        unido = te.datos.concat();
+        &unido
+    };
+    paquetes(&mut ps, t, a, datos, te.aparte.then_some(&te.cabeceras), caja);
+    let mut v: Vec<Plano> = Vec::new();
+    for (c, p) in ps.iter().enumerate() {
+        let e = &a.estilos[c].0;
+        // Con menos niveles que los demás se queda en lo mínimo, y el hueco sin pintar.
+        let n = &p.niveles[..p.niveles.len().saturating_sub(red as usize)];
+        v.push(if e.reversible {
+            Plano::Entero(plano(n, e, a.roi[c], datos, tr, rep_bloques))
+        } else {
+            Plano::Real(plano(n, e, a.roi[c], datos, tr, rep_bloques))
+        });
+    }
+    if a.mezcla
+        && let [x, y, z, ..] = &mut v[..]
+    {
+        desmezclar(x, y, z);
+    }
+    let mut salidas = Vec::with_capacity(ps.len());
+    for (c, (p, v)) in ps.iter().zip(v).enumerate() {
+        let (cx, cy, _, _) = lado_de(t, red, c);
+        let k = t.comps[c];
+        // Los de más de 16 bits se quedan con los altos.
+        let baja = k.bits.saturating_sub(16);
+        let (max, medio) = ((1i64 << k.bits) - 1, 1i64 << (k.bits - 1));
+        let Some(p) = p.niveles.len().checked_sub(1 + red as usize).map(|idx| &p.niveles[idx]) else { continue };
+        let ancho = (p.x1 - p.x0) as usize;
+        let alto = if ancho == 0 { 0 } else { (p.y1 - p.y0) as usize };
+        if alto == 0 {
+            continue;
+        }
+        let mut out = vec![0u16; ancho * alto];
+        match &v {
+            Plano::Entero(v) => out
+                .iter_mut()
+                .zip(v)
+                .for_each(|(d, &v)| *d = ((v as i64 + medio).clamp(0, max) >> baja) as u16),
+            Plano::Real(v) => {
+                let (medio, max) = (medio as f32 + 0.5, max as f32);
+                out.iter_mut()
+                    .zip(v)
+                    .for_each(|(d, &v)| *d = ((v + medio).clamp(0.0, max) as i64 >> baja) as u16);
+            }
+        }
+        salidas.push(SalidaTesela {
+            comp: c,
+            x0: (p.x0 - cx) as usize,
+            y0: (p.y0 - cy) as usize,
+            ancho,
+            alto,
+            datos: out,
+        });
+    }
+    Ok(salidas)
+}
+
 impl Imagen {
     /// Comienzo y tamaño del plano de un componente.
     fn lado(&self, c: usize) -> (u32, u32, usize, usize) {
-        let (t, c) = (&self.t, &self.t.comps[c]);
-        let l = |v: u32, d: u32| techo(v.div_ceil(d), self.red);
-        let (x0, y0) = (l(t.x0, c.dx), l(t.y0, c.dy));
-        (x0, y0, (l(t.x1, c.dx) - x0) as usize, (l(t.y1, c.dy) - y0) as usize)
+        lado_de(&self.t, self.red, c)
     }
 
-    fn leer(d: &[u8], red: u32) -> R<Imagen> {
+    fn volcar(&mut self, bloques: Vec<SalidaTesela>) {
+        for s in bloques {
+            let (_, _, w, _) = self.lado(s.comp);
+            let plano = &mut self.planos[s.comp];
+            for y in 0..s.alto {
+                plano[(s.y0 + y) * w + s.x0..][..s.ancho].copy_from_slice(&s.datos[y * s.ancho..][..s.ancho]);
+            }
+        }
+    }
+
+    fn leer(d: &[u8], red: u32, repartir: Option<&Repartir>) -> R<Imagen> {
         let mut l = Lee(d);
         let (t, generales, ppm) = principal(&mut l)?;
         let (w, h) = t.lados(red);
@@ -1339,109 +1593,124 @@ impl Imagen {
             let (_, _, w, h) = im.lado(c);
             im.planos.push(vec![0; w * h]);
         }
-        let mut tr = Trabajo::default();
-        for (i, te) in teselas.into_iter().enumerate().filter(|t| !t.1.datos.is_empty()) {
-            im.tesela((i % nx) as u32, (i / nx) as u32, te, &mut tr)?;
+        let activas: Vec<(u32, u32, Tesela)> = teselas
+            .into_iter()
+            .enumerate()
+            .filter(|t| !t.1.datos.is_empty())
+            .map(|(i, te)| ((i % nx) as u32, (i / nx) as u32, te))
+            .collect();
+        if activas.len() >= 2
+            && let Some(rep) = repartir
+        {
+            let bolsa: Mutex<Vec<Trabajo>> = Mutex::new(Vec::new());
+            let resultados: Vec<Mutex<Option<R<Vec<SalidaTesela>>>>> = (0..activas.len()).map(|_| Mutex::new(None)).collect();
+            let t_ref = &im.t;
+            rep(activas.len(), &|k| {
+                let (i, j, ref te) = activas[k];
+                let mut tr = bolsa.lock().ok().and_then(|mut g| g.pop()).unwrap_or_default();
+                let res = decodificar_tesela(t_ref, red, i, j, te, &mut tr, None);
+                if let Ok(mut s) = resultados[k].lock() {
+                    *s = Some(res);
+                }
+                if let Ok(mut g) = bolsa.lock() {
+                    g.push(tr);
+                }
+            });
+            for r in resultados {
+                if let Some(res) = r.into_inner().ok().flatten() {
+                    im.volcar(res?);
+                }
+            }
+        } else {
+            let mut tr = Trabajo::default();
+            for (i, j, te) in &activas {
+                let bloques = decodificar_tesela(&im.t, red, *i, *j, te, &mut tr, repartir)?;
+                im.volcar(bloques);
+            }
         }
         Ok(im)
     }
 
-    fn tesela(&mut self, i: u32, j: u32, te: Tesela, tr: &mut Trabajo) -> R<()> {
-        let t = &self.t;
-        let corte = |o: u32, l: u32, i: u32, a: u32, b: u32| {
-            let ini = o as u64 + l as u64 * i as u64;
-            (ini.clamp(a as u64, b as u64) as u32, (ini + l as u64).clamp(a as u64, b as u64) as u32)
-        };
-        let (x0, x1) = corte(t.tx0, t.tw, i, t.x0, t.x1);
-        let (y0, y1) = corte(t.ty0, t.th, j, t.y0, t.y1);
-        let caja = [x0, y0, x1, y1];
-        let a = &te.ajustes;
-        let mut piezas = 0;
-        let mut ps = Vec::new();
-        for (c, k) in t.comps.iter().enumerate() {
-            if a.estilos[c].0.precintos.is_empty() {
-                return error("no dice cómo está codificada");
-            }
-            ps.push(Pieza::new(caja, k, &a.estilos[c].0, &a.cuantos[c].0, a.roi[c], &mut piezas)?);
-        }
-        let datos = te.datos.concat();
-        paquetes(&mut ps, t, a, &datos, te.aparte.then_some(&te.cabeceras), caja);
-        let mut v: Vec<Plano> = Vec::new();
-        for (c, p) in ps.iter().enumerate() {
-            let e = &a.estilos[c].0;
-            // Con menos niveles que los demás se queda en lo mínimo, y el hueco sin pintar.
-            let n = &p.niveles[..p.niveles.len().saturating_sub(self.red as usize)];
-            v.push(if e.reversible {
-                Plano::Entero(plano(n, e, a.roi[c], &datos, tr))
-            } else {
-                Plano::Real(plano(n, e, a.roi[c], &datos, tr))
-            });
-        }
-        if a.mezcla
-            && let [x, y, z, ..] = &mut v[..]
-        {
-            desmezclar(x, y, z);
-        }
-        for (c, (p, v)) in ps.iter().zip(v).enumerate() {
-            let (cx, cy, w, _) = self.lado(c);
-            let k = self.t.comps[c];
-            // Los de más de 16 bits se quedan con los altos.
-            let baja = k.bits.saturating_sub(16);
-            let (max, medio) = ((1i64 << k.bits) - 1, 1i64 << (k.bits - 1));
-            let Some(p) = p.niveles.len().checked_sub(1 + self.red as usize).map(|i| &p.niveles[i]) else { continue };
-            let ancho = (p.x1 - p.x0) as usize;
-            for y in 0..if ancho == 0 { 0 } else { (p.y1 - p.y0) as usize } {
-                let d = &mut self.planos[c][((p.y0 - cy) as usize + y) * w + (p.x0 - cx) as usize..][..ancho];
-                match &v {
-                    Plano::Entero(v) => d
-                        .iter_mut()
-                        .zip(&v[y * ancho..])
-                        .for_each(|(d, &v)| *d = ((v as i64 + medio).clamp(0, max) >> baja) as u16),
-                    Plano::Real(v) => {
-                        let (medio, max) = (medio as f32 + 0.5, max as f32);
-                        d.iter_mut()
-                            .zip(&v[y * ancho..])
-                            .for_each(|(d, &v)| *d = ((v + medio).clamp(0.0, max) as i64 >> baja) as u16);
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
     /// Los canales pedidos, a 8 bits y entrelazados.
-    fn entrelazar(&self, canales: &[Canal], e: &Envoltorio) -> Vec<u8> {
+    fn entrelazar(&self, canales: &[Canal], e: &Envoltorio, repartir: Option<&Repartir>) -> Vec<u8> {
         let ((w, h), n) = (self.t.lados(self.red), canales.len());
         let (x0, y0) = (techo(self.t.x0, self.red), techo(self.t.y0, self.red));
         let mut sal = vec![0u8; w * h * n];
-        for (i, &(c, columna)) in canales.iter().enumerate() {
-            let k = self.t.comps[c];
-            let (cx, cy, cw, ch) = self.lado(c);
-            if cw == 0 || ch == 0 {
-                continue;
-            }
-            let bits = k.bits.min(16);
-            let columna = columna.and_then(|j| e.paleta.get(j)).filter(|c| !c.is_empty());
-            let tabla: Vec<u8> = (0..1u32 << bits)
-                .map(|v| match columna {
-                    Some(c) => c[(v as usize).min(c.len() - 1)],
-                    None => a_8(v, bits),
-                })
-                .collect();
-            for y in 0..h {
-                let fy = ((y0 + y as u32) / k.dy).saturating_sub(cy) as usize;
-                let f = &self.planos[c][fy.min(ch - 1) * cw..][..cw];
-                let d = sal[y * w * n..][..w * n].iter_mut().skip(i).step_by(n);
-                if k.dx == 1 {
-                    d.zip(f).for_each(|(d, &v)| *d = tabla[v as usize]);
-                } else {
-                    for (x, d) in d.enumerate() {
-                        let fx = ((x0 + x as u32) / k.dx).saturating_sub(cx) as usize;
-                        *d = tabla[f[fx.min(cw - 1)] as usize];
+        if w == 0 || h == 0 || n == 0 {
+            return sal;
+        }
+        struct CanalTabla {
+            c: usize,
+            cx: u32,
+            cy: u32,
+            cw: usize,
+            ch: usize,
+            dx: u32,
+            dy: u32,
+            tabla: Vec<u8>,
+        }
+        let tablas: Vec<Option<CanalTabla>> = canales
+            .iter()
+            .map(|&(c, columna)| {
+                let k = self.t.comps[c];
+                let (cx, cy, cw, ch) = self.lado(c);
+                if cw == 0 || ch == 0 {
+                    return None;
+                }
+                let bits = k.bits.min(16);
+                let columna = columna.and_then(|j| e.paleta.get(j)).filter(|c| !c.is_empty());
+                let tabla: Vec<u8> = (0..1u32 << bits)
+                    .map(|v| match columna {
+                        Some(c) => c[(v as usize).min(c.len() - 1)],
+                        None => a_8(v, bits),
+                    })
+                    .collect();
+                Some(CanalTabla { c, cx, cy, cw, ch, dx: k.dx, dy: k.dy, tabla })
+            })
+            .collect();
+        let llenar = |y_ini: usize, y_fin: usize, dst: &mut [u8]| {
+            for (i, info) in tablas.iter().enumerate() {
+                let Some(t) = info else { continue };
+                let plano = &self.planos[t.c];
+                for y in y_ini..y_fin {
+                    let fy = ((y0 + y as u32) / t.dy).saturating_sub(t.cy) as usize;
+                    let f = &plano[fy.min(t.ch - 1) * t.cw..][..t.cw];
+                    let d = dst[(y - y_ini) * w * n..][..w * n].iter_mut().skip(i).step_by(n);
+                    if t.dx == 1 {
+                        d.zip(f).for_each(|(d, &v)| *d = t.tabla[v as usize]);
+                    } else {
+                        for (x, d) in d.enumerate() {
+                            let fx = ((x0 + x as u32) / t.dx).saturating_sub(t.cx) as usize;
+                            *d = t.tabla[f[fx.min(t.cw - 1)] as usize];
+                        }
                     }
                 }
             }
+        };
+        if let Some(rep) = repartir
+            && w.saturating_mul(h) >= 256 * 1024
+            && h >= 64
+        {
+            let filas_banda = h.div_ceil(32).max(16);
+            let mut bandas: Vec<(usize, usize, Mutex<&mut [u8]>)> = Vec::new();
+            let mut resto = sal.as_mut_slice();
+            let mut y = 0;
+            while y < h {
+                let y1 = (y + filas_banda).min(h);
+                let (trozo, sig) = resto.split_at_mut((y1 - y) * w * n);
+                bandas.push((y, y1, Mutex::new(trozo)));
+                resto = sig;
+                y = y1;
+            }
+            rep(bandas.len(), &|k| {
+                let (y0, y1, ref m) = bandas[k];
+                if let Ok(mut dst) = m.lock() {
+                    llenar(y0, y1, &mut dst);
+                }
+            });
+            return sal;
         }
+        llenar(0, h, &mut sal);
         sal
     }
 }
@@ -1468,13 +1737,13 @@ fn a_rgb(l: f32, b: f32, r: f32) -> (f32, f32, f32) {
     (l + 1.402 * r, l - 0.344_136 * b - 0.714_136 * r, l + 1.772 * b)
 }
 
-fn decodificar(d: &[u8], q: ParametrosJpx) -> R<Vec<u8>> {
+fn decodificar(d: &[u8], q: ParametrosJpx, repartir: Option<&Repartir>) -> R<Vec<u8>> {
     let (e, c) = abrir(d)?;
-    let im = Imagen::leer(c, q.reduccion)?;
+    let im = Imagen::leer(c, q.reduccion, repartir)?;
     let (color, alfa) = e.reparto(im.t.comps.len(), q.colores);
     if q.opacidad {
         return Ok(match alfa {
-            Some(a) => im.entrelazar(&[a], &e),
+            Some(a) => im.entrelazar(&[a], &e, repartir),
             None => {
                 let (w, h) = im.t.lados(q.reduccion);
                 vec![255; w * h]
@@ -1484,7 +1753,7 @@ fn decodificar(d: &[u8], q: ParametrosJpx) -> R<Vec<u8>> {
     if q.indices {
         return Ok(im.planos[0].iter().map(|&v| v.min(255) as u8).collect());
     }
-    let mut sal = im.entrelazar(&color, &e);
+    let mut sal = im.entrelazar(&color, &e, repartir);
     if e.espacio == 18 && color.len() == 3 {
         // sYCC
         for p in sal.as_chunks_mut::<3>().0 {
@@ -1511,20 +1780,25 @@ pub struct ParametrosJpx {
 pub struct Jpx<O: Origen> {
     origen: Option<O>,
     p: ParametrosJpx,
+    repartir: Option<Repartir>,
     sal: Vec<u8>,
     pos: usize,
 }
 
 impl<O: Origen> Jpx<O> {
     pub fn new(origen: O, p: ParametrosJpx) -> Self {
-        Jpx { origen: Some(origen), p, sal: vec![], pos: 0 }
+        Self::con_reparto(origen, p, None)
+    }
+
+    pub fn con_reparto(origen: O, p: ParametrosJpx, repartir: Option<Repartir>) -> Self {
+        Jpx { origen: Some(origen), p, repartir, sal: vec![], pos: 0 }
     }
 }
 
 impl<O: Origen> Origen for Jpx<O> {
     fn leer(&mut self, buf: &mut [u8]) -> R<usize> {
         if let Some(mut o) = self.origen.take() {
-            self.sal = decodificar(&leer_todo(&mut o, TOPE_DATOS)?, self.p)?;
+            self.sal = decodificar(&leer_todo(&mut o, TOPE_DATOS)?, self.p, self.repartir.as_ref())?;
         }
         let r = &self.sal[self.pos..];
         let n = r.len().min(buf.len());

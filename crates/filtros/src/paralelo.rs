@@ -64,6 +64,8 @@ struct Trozo {
     inf: Inflador,
     /// Donde se completa en [`FlateParalelo::tuberia`].
     sal: Vec<u8>,
+    /// Tabla reutilizada al resolver marcas en paralelo.
+    tabla: Option<Box<Tabla>>,
 }
 
 impl Trozo {
@@ -80,6 +82,7 @@ impl Trozo {
             como: Como::Nada,
             inf: Inflador::new(),
             sal: vec![],
+            tabla: None,
         }
     }
 
@@ -113,18 +116,20 @@ impl Trozo {
         let mut pos = 0;
         let mut bit = (desde - base * 8) as usize;
         let tope_busca = ((hasta - base) as usize * 8).min(self.e.len() * 8);
+        // Tamaño inicial proporcional al trozo comprimido: evita reservar 12 MB por trozos de 200 KB.
+        let inicio = (((hasta - base) as usize).saturating_mul(2) + VENTANA + MARGEN).clamp(128 << 10, SALIDA);
         loop {
             if let Some(v) = ventana {
                 self.inf.empezar(&self.e, bit, &mut pos);
                 self.v8 = v.len();
                 self.n8 = v.len();
-                ampliar(&mut self.bytes, 0, SALIDA);
+                ampliar(&mut self.bytes, 0, inicio);
                 self.bytes[..v.len()].copy_from_slice(v);
             } else {
                 let Some(b) = buscar(&self.e, bit, tope_busca) else { return };
                 bit = b;
                 self.inf.empezar(&self.e, bit, &mut pos);
-                ampliar(&mut self.marcas, 0, SALIDA);
+                ampliar(&mut self.marcas, 0, inicio);
                 self.marcas[..VENTANA].iter_mut().zip(256..).for_each(|(m, v)| *m = v);
                 self.nm = VENTANA;
                 (self.n8, self.v8) = (0, 0);
@@ -162,7 +167,7 @@ impl Trozo {
                         }
                         if con_marcas(self) && self.marcas[self.nm - VENTANA..self.nm].iter().all(|&m| m < 256) {
                             // Ya no se puede copiar nada desconocido.
-                            ampliar(&mut self.bytes, 0, SALIDA);
+                            ampliar(&mut self.bytes, 0, inicio);
                             self.bytes.iter_mut().zip(&self.marcas[self.nm - VENTANA..self.nm]).for_each(|(b, &m)| *b = m as u8);
                             (self.v8, self.n8) = (VENTANA, VENTANA);
                         }
@@ -179,6 +184,27 @@ impl Trozo {
             self.fin = base * 8 + self.inf.bit(pos) as u64;
             return;
         }
+    }
+
+    /// Escribe la salida con la ventana de verdad, reutilizando la tabla del trozo si hay marcas.
+    fn completar_con(&mut self, ventana: Option<&[u8]>, sal: &mut [u8]) {
+        if self.nm <= VENTANA {
+            sal.copy_from_slice(&self.bytes[self.v8..self.n8]);
+            return;
+        }
+        let tabla = self.tabla.get_or_insert_with(tabla_vacia);
+        poner(tabla, ventana.unwrap_or(&[]));
+        let m = &self.marcas[VENTANA..self.nm];
+        let (a, b) = sal.split_at_mut(m.len());
+        let (ma, ra) = a.as_chunks_mut::<4>();
+        let (mm, rm) = m.as_chunks::<4>();
+        for (s, &[a, b, c, d]) in ma.iter_mut().zip(mm) {
+            let v = a as u64 | (b as u64) << 16 | (c as u64) << 32 | (d as u64) << 48;
+            let de = |i: u32| tabla[(v >> i) as u16 as usize] as u32;
+            *s = (de(0) | de(16) << 8 | de(32) << 16 | de(48) << 24).to_le_bytes();
+        }
+        ra.iter_mut().zip(rm).for_each(|(s, &m)| *s = tabla[m as usize]);
+        b.copy_from_slice(&self.bytes[self.v8..self.n8]);
     }
 
     /// Escribe la salida con la ventana de verdad.
@@ -525,9 +551,9 @@ impl FlateParalelo {
                 t.decodificar(leer, ini * 8, fin, largo, None);
             }
         });
-        // Los que casan uno detrás de otro, con la ventana de cada uno.
-        let mut buenos: Vec<(usize, usize, Box<Tabla>)> = Vec::new();
-        let mut tabla = tabla_vacia();
+        // Los que casan uno detrás de otro; solo se guarda la ventana previa si el trozo tiene marcas.
+        let mut buenos: Vec<(usize, usize, Option<Vec<u8>>)> = Vec::new();
+        let mut tabla: Option<Box<Tabla>> = None;
         let (mut total, mut i) = (0, 0);
         let mut desmesurado = false;
         while i < n {
@@ -541,11 +567,17 @@ impl FlateParalelo {
                 desmesurado = i == 0;
                 break;
             }
-            poner(&mut tabla, &self.ventana);
-            buenos.push((i, t.salida(), tabla.clone()));
+            let necesita_marcas = t.nm > VENTANA;
+            buenos.push((i, t.salida(), necesita_marcas.then(|| self.ventana.clone())));
             total += t.salida();
             self.bit = t.fin;
-            t.ventana(&tabla, &mut self.ventana);
+            if t.nm == 0 || t.v8 > 0 {
+                self.ventana = t.bytes[t.n8.saturating_sub(VENTANA)..t.n8].to_vec();
+            } else {
+                let tb = tabla.get_or_insert_with(tabla_vacia);
+                poner(tb, &self.ventana);
+                t.ventana(tb, &mut self.ventana);
+            }
             if t.como == Como::Fin {
                 self.acabado = true;
                 break;
@@ -569,9 +601,9 @@ impl FlateParalelo {
         }
         let trozos = &self.trozos;
         (self.repartir)(buenos.len(), &|k| {
-            let (i, _, tabla) = &buenos[k];
-            if let (Ok(t), Ok(mut s)) = (trozos[*i].lock(), partes[k].lock()) {
-                t.completar(tabla, &mut s);
+            let (i, _, vent) = &buenos[k];
+            if let (Ok(mut t), Ok(mut s)) = (trozos[*i].lock(), partes[k].lock()) {
+                t.completar_con(vent.as_deref(), &mut s);
             }
         });
         let mala = n > 4 && buenos.len() * 4 < n && !self.acabado;

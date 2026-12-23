@@ -3,7 +3,9 @@
 //! Los coeficientes de un JPEG progresivo se guardan enteros; los secuenciales se decodifican y se
 //! entregan fila de bloques a fila de bloques.
 
-use crate::{Cabecera, ErrorFiltro, Origen, leer_todo};
+use std::sync::Mutex;
+
+use crate::{Cabecera, ErrorFiltro, Origen, Repartir, leer_todo};
 
 /// Bytes comprimidos y píxeles que se admiten.
 const TOPE_CRUDO: usize = 1 << 30;
@@ -517,7 +519,8 @@ fn refinar(l: &mut Lector, ac: &Huffman, b: &mut [i16], ss: usize, se: usize, al
 fn bloque(l: &mut Lector, dc: &Huffman, ac: &Huffman, b: &mut [i16], pred: &mut i32) {
     b.fill(0);
     let t = l.simbolo(dc).min(15);
-    *pred = pred.wrapping_add(l.recibir(t as u32));
+    // Tras `simbolo`, siempre quedan al menos 16 bits en `l.b` (>= t <= 15).
+    *pred = pred.wrapping_add(l.b.con_signo(t as u32));
     b[0] = *pred as i16;
     let mut k = 1;
     while k < 64 {
@@ -534,7 +537,7 @@ fn bloque(l: &mut Lector, dc: &Huffman, ac: &Huffman, b: &mut [i16], pred: &mut 
         if k > 63 {
             break;
         }
-        b[ZIGZAG[k] as usize] = l.recibir(s) as i16;
+        b[ZIGZAG[k] as usize] = l.b.con_signo(s) as i16;
         k += 1;
     }
 }
@@ -542,7 +545,7 @@ fn bloque(l: &mut Lector, dc: &Huffman, ac: &Huffman, b: &mut [i16], pred: &mut 
 /// Un bloque secuencial cuando solo se necesita el coeficiente DC (reducción 1/8).
 fn bloque_dc(l: &mut Lector, dc: &Huffman, ac: &Huffman, b: &mut [i16], pred: &mut i32) {
     let t = l.simbolo(dc).min(15);
-    *pred = pred.wrapping_add(l.recibir(t as u32));
+    *pred = pred.wrapping_add(l.b.con_signo(t as u32));
     b[0] = *pred as i16;
     let mut k = 1;
     while k < 64 {
@@ -558,9 +561,6 @@ fn bloque_dc(l: &mut Lector, dc: &Huffman, ac: &Huffman, b: &mut [i16], pred: &m
         k += r + 1;
         if k > 64 {
             break;
-        }
-        if l.b.hay < 32 {
-            l.b.llenar(l.d, &mut l.pos);
         }
         l.b.acum <<= s;
         l.b.hay -= s;
@@ -752,6 +752,7 @@ pub struct Dct<O: Origen> {
     transforma: Option<i64>,
     /// Veces que se reduce a la mitad por cada eje (0..=3: salida de 8, 4, 2 o 1 muestra por bloque).
     reduccion: u32,
+    repartir: Option<Repartir>,
     j: Option<Jpeg>,
     sal: Vec<u8>,
     pos: usize,
@@ -765,14 +766,19 @@ pub struct Dct<O: Origen> {
 
 impl<O: Origen> Dct<O> {
     pub fn new(origen: O, transforma: Option<i64>) -> Self {
-        Self::con_reduccion(origen, transforma, 0)
+        Self::con_reparto(origen, transforma, 0, None)
     }
 
     pub fn con_reduccion(origen: O, transforma: Option<i64>, reduccion: u32) -> Self {
+        Self::con_reparto(origen, transforma, reduccion, None)
+    }
+
+    pub fn con_reparto(origen: O, transforma: Option<i64>, reduccion: u32, repartir: Option<Repartir>) -> Self {
         Dct {
             origen: Some(origen),
             transforma,
             reduccion: reduccion.min(3),
+            repartir,
             j: None,
             sal: vec![],
             pos: 0,
@@ -825,8 +831,137 @@ impl<O: Origen> Dct<O> {
                 }
             }
         }
+        if let Some(rep) = self.repartir.clone()
+            && self.decodificar_en_paralelo(&j, &rep)
+        {
+            self.j = None;
+            return Ok(());
+        }
         self.j = Some(j);
         Ok(())
+    }
+
+    /// Si hay intervalos de reinicio alineados a filas de MCU (o es progresivo grande), decodifica toda la imagen en
+    /// paralelo en `self.sal` y devuelve `true`.
+    fn decodificar_en_paralelo(&mut self, j: &Jpeg, rep: &Repartir) -> bool {
+        let n = j.comps.len();
+        if n == 0 || j.ancho.saturating_mul(j.alto) < 65_536 {
+            return false;
+        }
+        let red = self.reduccion;
+        let lado = 8usize >> red;
+        let (mw, mh) = (j.ancho.div_ceil(8 * j.hmax), j.alto.div_ceil(8 * j.vmax));
+        let ancho_sal = j.ancho.div_ceil(1 << red);
+        let alto_sal = j.alto.div_ceil(1 << red);
+        let ycc = es_ycc(j, self.transforma);
+        let fila_px = lado * j.vmax;
+        let paso_px = ancho_sal * n;
+        if !j.progresivo {
+            if j.reinicio == 0 || !j.reinicio.is_multiple_of(mw) {
+                return false;
+            }
+            let filas_int = j.reinicio / mw;
+            let n_int = mh.div_ceil(filas_int);
+            if n_int < 4 {
+                return false;
+            }
+            let Some(inicios) = buscar_reinicios(&j.d, j.pos, n_int) else { return false };
+            let mut sal = vec![0u8; alto_sal * paso_px];
+            let por_grupo = n_int.div_ceil(32).max(1);
+            let mut lotes: Vec<(usize, usize, Mutex<&mut [u8]>)> = Vec::new();
+            let mut resto = sal.as_mut_slice();
+            let mut g_ini = 0;
+            while g_ini < n_int {
+                let g_fin = (g_ini + por_grupo).min(n_int);
+                let py0 = (g_ini * filas_int * fila_px).min(alto_sal);
+                let py1 = (g_fin * filas_int * fila_px).min(alto_sal);
+                let (trozo, sig) = resto.split_at_mut((py1 - py0) * paso_px);
+                lotes.push((g_ini, g_fin, Mutex::new(trozo)));
+                resto = sig;
+                g_ini = g_fin;
+            }
+            let vacia = &self.vacia;
+            let solo_dc = red == 3;
+            rep(lotes.len(), &|idx| {
+                let (g_ini, g_fin, ref mut_dst) = lotes[idx];
+                let Ok(mut dst_lote) = mut_dst.lock() else { return };
+                let mut coefs: Vec<Vec<i16>> = j.comps.iter().map(|c| vec![0i16; c.v * c.bw * 64]).collect();
+                let mut planos: Vec<(Vec<u8>, usize)> = (0..n).map(|_| (Vec::new(), 0)).collect();
+                let mut preds = vec![0i32; n];
+                let py_base = (g_ini * filas_int * fila_px).min(alto_sal);
+                for (off_k, &ini_pos) in inicios[g_ini..g_fin].iter().enumerate() {
+                    let k = g_ini + off_k;
+                    preds.fill(0);
+                    let mut l = Lector { d: &j.d, pos: ini_pos, b: Bits { acum: 0, hay: 0, marcador: false } };
+                    let f0 = k * filas_int;
+                    let f1 = (f0 + filas_int).min(mh);
+                    for fila in f0..f1 {
+                        for m in 0..mw {
+                            for (ci, c) in j.comps.iter().enumerate() {
+                                let dc = j.dc[c.td].as_ref().unwrap_or(vacia);
+                                let ac = j.ac[c.ta].as_ref().unwrap_or(vacia);
+                                let cb = &mut coefs[ci];
+                                for by in 0..c.v {
+                                    for bx in 0..c.h {
+                                        let i = (by * c.bw + m * c.h + bx) * 64;
+                                        if solo_dc {
+                                            bloque_dc(&mut l, dc, ac, &mut cb[i..i + 64], &mut preds[ci]);
+                                        } else {
+                                            bloque(&mut l, dc, ac, &mut cb[i..i + 64], &mut preds[ci]);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        let py = fila * fila_px;
+                        let filas = fila_px.min(alto_sal.saturating_sub(py));
+                        let off = (py - py_base) * paso_px;
+                        let dst = &mut dst_lote[off..off + filas * paso_px];
+                        pintar_fila_mcu(j, red, ycc, filas, &coefs, 0, &mut planos, dst);
+                    }
+                }
+            });
+            self.sal = sal;
+            self.pos = 0;
+            self.fila = mh;
+            return true;
+        }
+        // Progresivo grande: los coeficientes ya están decodificados, se reparte IDCT + color por bandas.
+        if mh < 8 || j.ancho.saturating_mul(j.alto) < 131_072 {
+            return false;
+        }
+        let mut sal = vec![0u8; alto_sal * paso_px];
+        let por_grupo = mh.div_ceil(32).max(1);
+        let mut lotes: Vec<(usize, usize, Mutex<&mut [u8]>)> = Vec::new();
+        let mut resto = sal.as_mut_slice();
+        let mut f_ini = 0;
+        while f_ini < mh {
+            let f_fin = (f_ini + por_grupo).min(mh);
+            let py0 = (f_ini * fila_px).min(alto_sal);
+            let py1 = (f_fin * fila_px).min(alto_sal);
+            let (trozo, sig) = resto.split_at_mut((py1 - py0) * paso_px);
+            lotes.push((f_ini, f_fin, Mutex::new(trozo)));
+            resto = sig;
+            f_ini = f_fin;
+        }
+        let coefs_vacios: Vec<Vec<i16>> = Vec::new();
+        rep(lotes.len(), &|idx| {
+            let (f_ini, f_fin, ref mut_dst) = lotes[idx];
+            let Ok(mut dst_lote) = mut_dst.lock() else { return };
+            let mut planos: Vec<(Vec<u8>, usize)> = (0..n).map(|_| (Vec::new(), 0)).collect();
+            let py_base = (f_ini * fila_px).min(alto_sal);
+            for fila in f_ini..f_fin {
+                let py = fila * fila_px;
+                let filas = fila_px.min(alto_sal.saturating_sub(py));
+                let off = (py - py_base) * paso_px;
+                let dst = &mut dst_lote[off..off + filas * paso_px];
+                pintar_fila_mcu(j, red, ycc, filas, &coefs_vacios, fila, &mut planos, dst);
+            }
+        });
+        self.sal = sal;
+        self.pos = 0;
+        self.fila = mh;
+        true
     }
 
     /// Decodifica la siguiente fila de MCU y la deja en `sal`.
@@ -872,99 +1007,152 @@ impl<O: Origen> Dct<O> {
             self.bits = l.b;
             j.d = d;
         }
-        // Cada componente a muestras, en filas de MCU enteras, reutilizando los búferes.
         let n = j.comps.len();
         if self.planos.len() != n {
             self.planos = (0..n).map(|_| (Vec::new(), 0)).collect();
         }
-        for (c, (p, pw)) in j.comps.iter().zip(&mut self.planos) {
-            let w = c.bw * lado;
-            *pw = w;
-            let tam = w * c.v * lado;
-            if p.len() < tam {
-                p.resize(tam, 0);
-            }
-            let base = if j.progresivo { self.fila * c.v * c.bw } else { 0 };
-            for by in 0..c.v {
-                for bx in 0..c.bw {
-                    let i = (base + by * c.bw + bx) * 64;
-                    muestras(&c.coef[i..i + 64], &j.q[c.tq], &mut p[by * lado * w + bx * lado..], w, red);
-                }
-            }
-        }
-        let ids: [u8; 4] = std::array::from_fn(|k| j.comps.get(k).map_or(0, |c| c.id));
-        let ycc = match (n, j.adobe, self.transforma) {
-            (3, Some(t), _) => t != 0,
-            (3, None, Some(t)) => t != 0,
-            (3, None, None) => &ids[..3] != b"RGB",
-            (4, Some(t), _) => t == 2,
-            (4, None, Some(t)) => t != 0,
-            _ => false,
-        };
+        let ycc = es_ycc(j, self.transforma);
         let ancho_sal = j.ancho.div_ceil(1 << red);
         let alto_sal = j.alto.div_ceil(1 << red);
         let filas = (lado * j.vmax).min(alto_sal.saturating_sub(self.fila * lado * j.vmax));
         let total = filas * ancho_sal * n;
         self.sal.resize(total, 0);
-        if n == 3 && ycc {
-            let (c0, c1, c2) = (&j.comps[0], &j.comps[1], &j.comps[2]);
-            let ((p0, w0), (p1, w1), (p2, w2)) = (&self.planos[0], &self.planos[1], &self.planos[2]);
-            let (hm, vm) = (j.hmax, j.vmax);
-            let igual_h = c0.h == hm && c1.h == hm && c2.h == hm;
-            let mitad_c = c0.h == hm && c1.h * 2 == hm && c2.h * 2 == hm;
-            for y in 0..filas {
-                let fy = &p0[(y * c0.v / vm) * *w0..];
-                let fb = &p1[(y * c1.v / vm) * *w1..];
-                let fr = &p2[(y * c2.v / vm) * *w2..];
-                let dst = &mut self.sal[y * ancho_sal * 3..(y + 1) * ancho_sal * 3];
-                if igual_h {
-                    for (x, p) in dst.as_chunks_mut::<3>().0.iter_mut().enumerate() {
-                        ycc_a_rgb(fy[x], fb[x], fr[x], p);
-                    }
-                } else if mitad_c {
-                    for (x, p) in dst.as_chunks_mut::<3>().0.iter_mut().enumerate() {
-                        let cx = x >> 1;
-                        ycc_a_rgb(fy[x], fb[cx], fr[cx], p);
-                    }
-                } else {
-                    for (x, p) in dst.as_chunks_mut::<3>().0.iter_mut().enumerate() {
-                        ycc_a_rgb(fy[x * c0.h / hm], fb[x * c1.h / hm], fr[x * c2.h / hm], p);
-                    }
-                }
-            }
-            self.fila += 1;
-            return;
-        }
-        if n == 1 {
-            let (p0, w0) = &self.planos[0];
-            for y in 0..filas {
-                let src = &p0[y * *w0..][..ancho_sal];
-                self.sal[y * ancho_sal..(y + 1) * ancho_sal].copy_from_slice(src);
-            }
-            self.fila += 1;
-            return;
-        }
-        for y in 0..filas {
-            let linea = &mut self.sal[y * ancho_sal * n..(y + 1) * ancho_sal * n];
-            for (k, (c, (p, w))) in j.comps.iter().zip(&self.planos).enumerate() {
-                let f = &p[(y * c.v / j.vmax) * *w..][..*w];
-                if c.h == j.hmax {
-                    linea[k..].iter_mut().step_by(n).zip(f).for_each(|(s, v)| *s = *v);
-                } else {
-                    let (h, m) = (c.h, j.hmax);
-                    linea[k..].iter_mut().step_by(n).enumerate().for_each(|(x, s)| *s = f[x * h / m]);
-                }
-            }
-            if ycc {
-                for p in linea.chunks_exact_mut(n) {
-                    let mut rgb = [0u8; 3];
-                    ycc_a_rgb(p[0], p[1], p[2], &mut rgb);
-                    // En YCCK lo que sale son las tintas al revés.
-                    [p[0], p[1], p[2]] = if n == 4 { [255 - rgb[0], 255 - rgb[1], 255 - rgb[2]] } else { rgb };
-                }
-            }
-        }
+        let fila_prog = if j.progresivo { self.fila } else { 0 };
+        pintar_fila_mcu(j, red, ycc, filas, &[], fila_prog, &mut self.planos, &mut self.sal);
         self.fila += 1;
+    }
+}
+
+/// Decide si el JPEG está en YCbCr / YCCK según el marcador Adobe y `/ColorTransform`.
+fn es_ycc(j: &Jpeg, transforma: Option<i64>) -> bool {
+    let n = j.comps.len();
+    let ids: [u8; 4] = std::array::from_fn(|k| j.comps.get(k).map_or(0, |c| c.id));
+    match (n, j.adobe, transforma) {
+        (3, Some(t), _) => t != 0,
+        (3, None, Some(t)) => t != 0,
+        (3, None, None) => &ids[..3] != b"RGB",
+        (4, Some(t), _) => t == 2,
+        (4, None, Some(t)) => t != 0,
+        _ => false,
+    }
+}
+
+/// Localiza el comienzo de cada intervalo de reinicio (`0xFF 0xD0..=0xD7`) en un barrido secuencial.
+fn buscar_reinicios(d: &[u8], desde: usize, esperados: usize) -> Option<Vec<usize>> {
+    let mut inicios = Vec::with_capacity(esperados);
+    inicios.push(desde);
+    let mut p = desde;
+    let mut rst = 0u8;
+    while p + 1 < d.len() && inicios.len() < esperados {
+        let Some(rel) = d[p..].iter().position(|&b| b == 0xff) else { break };
+        p += rel;
+        while p + 1 < d.len() && d[p + 1] == 0xff {
+            p += 1;
+        }
+        if p + 1 >= d.len() {
+            break;
+        }
+        let m = d[p + 1];
+        if m == 0x00 {
+            p += 2;
+        } else if m == 0xd0 + (rst & 7) {
+            p += 2;
+            rst = rst.wrapping_add(1);
+            inicios.push(p);
+        } else {
+            return None;
+        }
+    }
+    (inicios.len() == esperados).then_some(inicios)
+}
+
+/// Transforma una fila de MCU (IDCT + conversión de color) y la escribe en `sal`.
+/// Si `coefs_fila` no está vacío, lee los coeficientes de ahí; si no, de `j.comps[ci].coef` desde `fila_prog`.
+#[allow(clippy::too_many_arguments)]
+fn pintar_fila_mcu(
+    j: &Jpeg,
+    red: u32,
+    ycc: bool,
+    filas: usize,
+    coefs_fila: &[Vec<i16>],
+    fila_prog: usize,
+    planos: &mut [(Vec<u8>, usize)],
+    sal: &mut [u8],
+) {
+    let lado = 8usize >> red;
+    let n = j.comps.len();
+    for (ci, (c, (p, pw))) in j.comps.iter().zip(planos.iter_mut()).enumerate() {
+        let w = c.bw * lado;
+        *pw = w;
+        let tam = w * c.v * lado;
+        if p.len() < tam {
+            p.resize(tam, 0);
+        }
+        let coef: &[i16] = if coefs_fila.is_empty() { &c.coef } else { &coefs_fila[ci] };
+        let base = if coefs_fila.is_empty() && j.progresivo { fila_prog * c.v * c.bw } else { 0 };
+        for by in 0..c.v {
+            for bx in 0..c.bw {
+                let i = (base + by * c.bw + bx) * 64;
+                muestras(&coef[i..i + 64], &j.q[c.tq], &mut p[by * lado * w + bx * lado..], w, red);
+            }
+        }
+    }
+    let ancho_sal = j.ancho.div_ceil(1 << red);
+    if n == 3 && ycc {
+        let (c0, c1, c2) = (&j.comps[0], &j.comps[1], &j.comps[2]);
+        let ((p0, w0), (p1, w1), (p2, w2)) = (&planos[0], &planos[1], &planos[2]);
+        let (hm, vm) = (j.hmax, j.vmax);
+        let igual_h = c0.h == hm && c1.h == hm && c2.h == hm;
+        let mitad_c = c0.h == hm && c1.h * 2 == hm && c2.h * 2 == hm;
+        for y in 0..filas {
+            let fy = &p0[(y * c0.v / vm) * *w0..];
+            let fb = &p1[(y * c1.v / vm) * *w1..];
+            let fr = &p2[(y * c2.v / vm) * *w2..];
+            let dst = &mut sal[y * ancho_sal * 3..(y + 1) * ancho_sal * 3];
+            if igual_h {
+                for (x, p) in dst.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+                    ycc_a_rgb(fy[x], fb[x], fr[x], p);
+                }
+            } else if mitad_c {
+                for (x, p) in dst.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+                    let cx = x >> 1;
+                    ycc_a_rgb(fy[x], fb[cx], fr[cx], p);
+                }
+            } else {
+                for (x, p) in dst.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+                    ycc_a_rgb(fy[x * c0.h / hm], fb[x * c1.h / hm], fr[x * c2.h / hm], p);
+                }
+            }
+        }
+        return;
+    }
+    if n == 1 {
+        let (p0, w0) = &planos[0];
+        for y in 0..filas {
+            let src = &p0[y * *w0..][..ancho_sal];
+            sal[y * ancho_sal..(y + 1) * ancho_sal].copy_from_slice(src);
+        }
+        return;
+    }
+    for y in 0..filas {
+        let linea = &mut sal[y * ancho_sal * n..(y + 1) * ancho_sal * n];
+        for (k, (c, (p, w))) in j.comps.iter().zip(planos.iter()).enumerate() {
+            let f = &p[(y * c.v / j.vmax) * *w..][..*w];
+            if c.h == j.hmax {
+                linea[k..].iter_mut().step_by(n).zip(f).for_each(|(s, v)| *s = *v);
+            } else {
+                let (h, m) = (c.h, j.hmax);
+                linea[k..].iter_mut().step_by(n).enumerate().for_each(|(x, s)| *s = f[x * h / m]);
+            }
+        }
+        if ycc {
+            for p in linea.chunks_exact_mut(n) {
+                let mut rgb = [0u8; 3];
+                ycc_a_rgb(p[0], p[1], p[2], &mut rgb);
+                // En YCCK lo que sale son las tintas al revés.
+                [p[0], p[1], p[2]] = if n == 4 { [255 - rgb[0], 255 - rgb[1], 255 - rgb[2]] } else { rgb };
+            }
+        }
     }
 }
 
@@ -1131,6 +1319,74 @@ mod tests {
                 }
                 assert_eq!(byte, exp, "paso {paso}, byte {i}");
             }
+        }
+    }
+
+    #[test]
+    fn buscar_reinicios_salta_relleno_y_detecta_errores() {
+        // Dos intervalos válidos con 0xFF 0x00 y relleno 0xFF 0xFF 0xD0, 0xFF 0xD1.
+        let d = [0x11, 0xff, 0x00, 0x22, 0xff, 0xff, 0xd0, 0x33, 0xff, 0xd1, 0x44, 0xff, 0xd9];
+        assert_eq!(buscar_reinicios(&d, 0, 3), Some(vec![0, 7, 10]));
+        // Marcador fuera de secuencia -> None (se cae a secuencial).
+        let mal = [0x11, 0xff, 0xd1, 0x33, 0xff, 0xd9];
+        assert_eq!(buscar_reinicios(&mal, 0, 2), None);
+    }
+
+    #[test]
+    fn paralelo_con_dri_igual_que_secuencial() {
+        // JPEG gris sintético de 256×256 (32×32 bloques) con DRI = 32 (una fila de MCU por intervalo).
+        let (w, h) = (256u16, 256u16);
+        let mut d = vec![0xff, 0xd8];
+        // DQT id=0, tabla toda de 1.
+        d.extend_from_slice(&[0xff, 0xdb, 0x00, 0x43, 0x00]);
+        d.extend_from_slice(&[1u8; 64]);
+        // SOF0: 8 bits, h, w, 1 componente (id=1, 1x1, q=0).
+        d.extend_from_slice(&[0xff, 0xc0, 0x00, 0x0b, 0x08]);
+        d.extend_from_slice(&h.to_be_bytes());
+        d.extend_from_slice(&w.to_be_bytes());
+        d.extend_from_slice(&[0x01, 0x01, 0x11, 0x00]);
+        // DHT DC id=0: 0 -> '0' (1 bit), 1 -> '10' (2 bits).
+        let mut dc_cnt = [0u8; 16];
+        dc_cnt[0] = 1;
+        dc_cnt[1] = 1;
+        d.extend_from_slice(&[0xff, 0xc4, 0x00, 21, 0x00]);
+        d.extend_from_slice(&dc_cnt);
+        d.extend_from_slice(&[0x00, 0x01]);
+        // DHT AC id=0: EOB (0x00) -> '0' (1 bit).
+        let mut ac_cnt = [0u8; 16];
+        ac_cnt[0] = 1;
+        d.extend_from_slice(&[0xff, 0xc4, 0x00, 20, 0x10]);
+        d.extend_from_slice(&ac_cnt);
+        d.push(0x00);
+        // DRI = 32 (una fila de MCU por intervalo).
+        d.extend_from_slice(&[0xff, 0xdd, 0x00, 0x04, 0x00, 32]);
+        // SOS: 1 componente id=1, td=0 ta=0.
+        d.extend_from_slice(&[0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3f, 0x00]);
+        for fila in 0..32usize {
+            if fila > 0 {
+                d.extend_from_slice(&[0xff, 0xd0 + ((fila - 1) & 7) as u8]);
+            }
+            // Cada bloque: DC=±1 según `fila + col` ('10' + bit signo) y AC=EOB ('0') = 4 bits -> 2 bloques por byte.
+            for col in (0..32usize).step_by(2) {
+                let s0 = ((fila + col) & 1) as u8;
+                let s1 = ((fila + col + 1) & 1) as u8;
+                let byte = ((0b1000 | (s0 << 1)) << 4) | (0b1000 | (s1 << 1));
+                d.push(byte);
+            }
+        }
+        d.extend_from_slice(&[0xff, 0xd9]);
+        let rep: Repartir = std::sync::Arc::new(|n, f| {
+            std::thread::scope(|s| {
+                for i in 0..n {
+                    s.spawn(move || f(i));
+                }
+            });
+        });
+        for red in 0..=3 {
+            let seq = leer_todo(&mut Dct::con_reduccion(crate::EnMemoria::new(&d), None, red), 1 << 20).expect("seq");
+            let par =
+                leer_todo(&mut Dct::con_reparto(crate::EnMemoria::new(&d), None, red, Some(rep.clone())), 1 << 20).expect("par");
+            assert_eq!(seq, par, "reduccion {red}");
         }
     }
 }

@@ -288,7 +288,7 @@ impl Xref {
             origen = o;
             *f = Objeto::Nombre(crate::Nombre::new(FLATE_HECHO));
         }
-        let mut origen = aplicar_filtros(origen, filtro.as_ref(), d.get(b"DecodeParms"))?;
+        let mut origen = aplicar_filtros(origen, filtro.as_ref(), d.get(b"DecodeParms"), None)?;
         let datos = leer_hasta(&mut origen, tope, (fin - inicio) as usize)?;
         let cruda = |datos, ini, n| {
             let w = [w[0], w[1], w[2]].map(|w| w as usize);
