@@ -71,16 +71,27 @@ pub struct Corrupto;
 /// Bits de las tablas principales; los códigos más largos siguen en otra.
 const BITS_LIT: u32 = 12;
 const BITS_DIST: u32 = 9;
+const BITS_JUNTA: u32 = 11;
 
-// Entradas de las tablas: bits del código en 0..5; tipo en 5..7. Un literal lleva en 16.. sus bytes, en el 7
-// si son dos y en 8.. los bits del primero solo. Una base lleva en 0..5 los bits del código y los extra juntos, en
-// 8.. los del código solo y en 16.. el valor (en `LARGOS` y `DISTANCIAS`, en 8.. los extra).
+// Entradas de las tablas: bits del código en 0..5; tipo en 5..7. Un literal lleva en 16.. su byte. Una base lleva
+// en 0..5 los bits del código y los extra juntos, en 8.. los del código solo y en 16.. el valor (en `LARGOS` y
+// `DISTANCIAS`, en 8.. los extra).
 const TIPO: u32 = 3 << 5;
 const BASE: u32 = 1 << 5;
 const OTRA: u32 = 2 << 5;
 const FIN: u32 = 3 << 5 | 1 << 7;
 const MAL: u32 = 3 << 5;
-const DOS: u32 = 1 << 7;
+/// En un `MAL`, que es el final del bloque.
+const ACABA: u32 = 1 << 7;
+
+// Entradas de la tabla conjunta, que con una sola consulta da hasta tres literales o una copia entera, si los códigos
+// de su largo y su distancia caben en el índice (Teseo también los junta); los bits extra de la distancia pueden quedar fuera. En 0..6, los
+// bits que gasta (25 como mucho); en 6..10, dónde empiezan los extra de la distancia; en 10..14, cuántos son; en
+// 14..29, la base de la distancia (cero si son literales); en 29..38, cuántos bytes salen; en 38..62, los literales.
+/// No cabe: hay que ir por las otras tablas.
+const SUELTO: u64 = 1 << 63;
+/// Son literales, no una copia.
+const LITERAL: u64 = 1 << 62;
 
 const fn bases<const K: usize>(ini: u32, sin: usize, por: usize) -> [u32; K] {
     let mut t = [0; K];
@@ -110,7 +121,15 @@ enum Estado {
 }
 
 /// Construye la tabla de un código canónico. `que`: la entrada de cada símbolo, sin sus bits.
-fn tabla(largos: &[u8], bits: u32, t: &mut [u32], otras: &mut Vec<u32>, que: impl Fn(usize) -> u32) -> Result<(), Corrupto> {
+/// Deja en `codigos` los de los símbolos que caben en ella, al revés, como se leen.
+fn tabla(
+    largos: &[u8],
+    bits: u32,
+    t: &mut [u32],
+    otras: &mut Vec<u32>,
+    codigos: &mut [u16],
+    que: impl Fn(usize) -> u32,
+) -> Result<(), Corrupto> {
     let mut cuantos = [0u32; 16];
     for &l in largos {
         cuantos[l as usize] += 1;
@@ -136,6 +155,7 @@ fn tabla(largos: &[u8], bits: u32, t: &mut [u32], otras: &mut Vec<u32>, que: imp
         let c = codigo[l as usize];
         codigo[l as usize] += 1;
         let c = c.reverse_bits() >> (32 - l);
+        codigos[s] = c as u16;
         let e = match que(s) {
             e if e & TIPO == BASE => e & !(31 << 8) | l << 8 | (l + (e >> 8 & 31)),
             e => e | l,
@@ -169,6 +189,7 @@ pub struct Inflador {
     lit2: Vec<u32>,
     dist: Box<[u32; 1 << BITS_DIST]>,
     dist2: Vec<u32>,
+    junta: Box<[u64; 1 << BITS_JUNTA]>,
 }
 
 /// El valor de una base con sus bits extra, que están en `buf` detrás del código.
@@ -195,6 +216,7 @@ impl Inflador {
             lit2: vec![],
             dist: Box::new([MAL; 1 << BITS_DIST]),
             dist2: vec![],
+            junta: Box::new([SUELTO; 1 << BITS_JUNTA]),
         }
     }
 
@@ -281,7 +303,7 @@ impl Inflador {
                     l[i] = self.bits(e, pos, 3)? as u8;
                 }
                 let mut t = [0u32; 128];
-                if let Err(e) = tabla(&l, 7, &mut t, &mut vec![], |s| (s as u32) << 16) {
+                if let Err(e) = tabla(&l, 7, &mut t, &mut vec![], &mut [0; 19], |s| (s as u32) << 16) {
                     return Some(Err(e));
                 }
                 let mut l = [0u8; 286 + 30 + 138];
@@ -322,28 +344,65 @@ impl Inflador {
     }
 
     fn tablas(&mut self, lit: &[u8], dist: &[u8]) -> Result<(), Corrupto> {
-        tabla(lit, BITS_LIT, &mut self.lit[..], &mut self.lit2, |s| match s {
+        let (mut cl, mut cd) = ([0u16; 288], [0u16; 32]);
+        tabla(lit, BITS_LIT, &mut self.lit[..], &mut self.lit2, &mut cl, |s| match s {
             0..256 => (s as u32) << 16,
             256 => FIN,
             _ => LARGOS.get(s - 257).copied().unwrap_or(MAL),
         })?;
-        tabla(dist, BITS_DIST, &mut self.dist[..], &mut self.dist2, |s| DISTANCIAS.get(s).copied().unwrap_or(MAL))?;
-        // Dos literales seguidos que quepan en los bits de la tabla salen de una vez. De arriba abajo, para que
-        // los siguientes estén todavía sin juntar.
-        for i in (0..1usize << BITS_LIT).rev() {
-            let a = self.lit[i];
-            if a & TIPO != 0 {
+        tabla(dist, BITS_DIST, &mut self.dist[..], &mut self.dist2, &mut cd, |s| DISTANCIAS.get(s).copied().unwrap_or(MAL))?;
+        self.juntar(lit, dist, &cl, &cd);
+        Ok(())
+    }
+
+    /// Rellena la tabla conjunta. Cada casilla se escribe una vez, más la primera limpieza.
+    fn juntar(&mut self, lit: &[u8], dist: &[u8], cl: &[u16; 288], cd: &[u16; 32]) {
+        const N: usize = 1 << BITS_JUNTA;
+        let (uno, junta) = (&*self.lit, &mut *self.junta);
+        junta.fill(SUELTO);
+        for (s, &l) in lit.iter().enumerate().take(256).filter(|x| (1..=BITS_JUNTA as u8).contains(x.1)) {
+            let l = l as u32;
+            for i in (cl[s] as usize..N).step_by(1 << l) {
+                // Detrás pueden caber enteros uno o dos literales más.
+                let (mut k, mut cuantos, mut v) = (l, 1u64, s as u64);
+                let b = uno[i >> k];
+                if b & TIPO == 0 && k + (b & 31) <= BITS_JUNTA {
+                    k += b & 31;
+                    (cuantos, v) = (2, v | (b as u64 >> 16) << 8);
+                    let c = uno[i >> k];
+                    if c & TIPO == 0 && k + (c & 31) <= BITS_JUNTA {
+                        k += c & 31;
+                        (cuantos, v) = (3, v | (c as u64 >> 16) << 16);
+                    }
+                }
+                junta[i] = LITERAL | k as u64 | cuantos << 29 | v << 38;
+            }
+        }
+        // Las distancias que hay: código, bits y el resto de la entrada.
+        let mut ds = [(0usize, 0u32, 0u64); 30];
+        let mut n = 0;
+        for (s, &l) in dist.iter().enumerate().take(30).filter(|x| *x.1 > 0) {
+            let extra = DISTANCIAS[s] >> 8 & 31;
+            let base = DISTANCIAS[s] >> 16;
+            ds[n] = (cd[s] as usize, l as u32, (l as u32 + extra) as u64 | (extra as u64) << 10 | (base as u64) << 14);
+            n += 1;
+        }
+        for (s, &l) in lit.iter().enumerate().skip(257).take(29).filter(|x| *x.1 > 0) {
+            let (l, extra, base) = (l as u32, LARGOS[s - 257] >> 8 & 31, LARGOS[s - 257] >> 16);
+            let k = l + extra;
+            if k >= BITS_JUNTA {
                 continue;
             }
-            let k = a & 31;
-            let b = self.lit[i >> k];
-            self.lit[i] = if b & TIPO == 0 && k + (b & 31) <= BITS_LIT {
-                (k + (b & 31)) | DOS | k << 8 | (a >> 16 & 255) << 16 | (b >> 16 & 255) << 24
-            } else {
-                a | k << 8
-            };
+            for v in 0..1usize << extra {
+                let (c, sale) = (cl[s] as usize | v << l, (base as u64 + v as u64) << 29);
+                for &(c2, l2, resto) in ds[..n].iter().filter(|d| k + d.1 <= BITS_JUNTA) {
+                    let x = (resto + k as u64) | (((k + l2) as u64) << 6) | sale;
+                    for i in (c | c2 << k..N).step_by(1 << (k + l2)) {
+                        junta[i] = x;
+                    }
+                }
+            }
         }
-        Ok(())
     }
 
     /// Decodifica de `e` (desde `pos`) a `s` (desde `q`; lo de antes es la ventana) hasta que algo lo pare.
@@ -403,80 +462,100 @@ impl Inflador {
     fn deprisa<T: Celda>(&mut self, e: &[u8], pos: &mut usize, s: &mut [T], q: &mut usize) -> Result<bool, Corrupto> {
         const ML: u64 = (1 << BITS_LIT) - 1;
         const MD: u64 = (1 << BITS_DIST) - 1;
+        const MJ: u64 = (1 << BITS_JUNTA) - 1;
         let (mut buf, mut n, mut p, mut w) = (self.buf, self.n, *pos, *q);
-        let (lit, dist) = (&*self.lit, &*self.dist);
+        let (lit, dist, junta) = (&*self.lit, &*self.dist, &*self.junta);
+        if p + 16 > e.len() || w + MARGEN > s.len() {
+            return Ok(false);
+        }
+        // Deja 64 bits de verdad en `buf`, aunque solo se cuenten de 56 en adelante.
+        macro_rules! cargar {
+            () => {
+                buf |= carga(e, p) << n;
+                p += ((63 - n) >> 3) as usize;
+                n |= 56;
+            };
+        }
+        cargar!();
+        // De esos 64, entre dos cargas se gastan 48 como mucho: siempre quedan los 11 del índice siguiente, que se busca
+        // sin esperar a que termine la carga ni la copia.
+        let mut sig = junta[(buf & MJ) as usize];
         let r = loop {
             if p + 16 > e.len() || w + MARGEN > s.len() {
                 break Ok(false);
             }
-            // Quedan al menos 56 bits.
-            macro_rules! cargar {
+            let mut x = sig;
+            macro_rules! literales {
                 () => {
-                    buf |= carga(e, p) << n;
-                    p += ((63 - n) >> 3) as usize;
-                    n |= 56;
+                    let c = &mut s[w..w + 3];
+                    c[0] = ((x >> 38) as u8).into();
+                    c[1] = ((x >> 46) as u8).into();
+                    c[2] = ((x >> 54) as u8).into();
+                    w += (x >> 29 & 3) as usize;
+                    buf = buf.wrapping_shr(x as u32);
+                    n -= x as u32 & 31;
+                    x = junta[(buf & MJ) as usize];
                 };
             }
-            macro_rules! literal {
-                ($x:expr) => {{
-                    let d = &mut s[w..w + 2];
-                    d[0] = (($x >> 16) as u8).into();
-                    d[1] = (($x >> 24) as u8).into();
-                    w += 1 + ($x >> 7 & 1) as usize;
-                    buf >>= $x & 31;
-                    n -= $x & 31;
-                }};
-            }
-            cargar!();
-            let mut x = lit[(buf & ML) as usize];
-            if x & TIPO == 0 {
-                literal!(x);
-                x = lit[(buf & ML) as usize];
-                if x & TIPO == 0 {
-                    literal!(x);
-                    x = lit[(buf & ML) as usize];
-                    if x & TIPO == 0 {
-                        literal!(x);
-                        x = lit[(buf & ML) as usize];
-                        if x & TIPO == 0 {
-                            literal!(x);
+            if x & LITERAL != 0 {
+                literales!();
+                if x & LITERAL != 0 {
+                    literales!();
+                    if x & LITERAL != 0 {
+                        literales!();
+                        if x & LITERAL != 0 {
+                            literales!();
+                            sig = x;
+                            cargar!();
                             continue;
                         }
                     }
                 }
                 cargar!();
             }
-            if x & TIPO == OTRA {
-                x = self.lit2[(x >> 16) as usize + (buf >> BITS_LIT) as usize % (1 << (15 - BITS_LIT))];
-                if x & TIPO == 0 {
-                    s[w] = ((x >> 16) as u8).into();
-                    w += 1;
+            let (d, largo);
+            if x & SUELTO == 0 {
+                let extra = buf >> (x >> 6 & 15) & ((1 << (x >> 10 & 15)) - 1);
+                d = (x >> 14 & 0x7fff) as usize + extra as usize;
+                largo = (x >> 29 & 0x1ff) as usize;
+                buf = buf.wrapping_shr(x as u32);
+                n -= x as u32 & 63;
+            } else {
+                let mut x = lit[(buf & ML) as usize];
+                if x & TIPO == OTRA {
+                    x = self.lit2[(x >> 16) as usize + (buf >> BITS_LIT) as usize % (1 << (15 - BITS_LIT))];
+                }
+                if x & TIPO != BASE {
+                    if x & TIPO != 0 && x & ACABA == 0 {
+                        break Err(Corrupto);
+                    }
                     buf >>= x & 31;
                     n -= x & 31;
+                    if x & TIPO != 0 {
+                        break Ok(true);
+                    }
+                    s[w] = ((x >> 16) as u8).into();
+                    w += 1;
+                    sig = junta[(buf & MJ) as usize];
+                    cargar!();
                     continue;
                 }
-            }
-            if x & TIPO != BASE {
-                if x & DOS == 0 {
-                    break Err(Corrupto);
-                }
+                largo = valor(x, buf);
                 buf >>= x & 31;
                 n -= x & 31;
-                break Ok(true);
+                let mut y = dist[(buf & MD) as usize];
+                if y & TIPO == OTRA {
+                    y = self.dist2[(y >> 16) as usize + (buf >> BITS_DIST) as usize % (1 << (15 - BITS_DIST))];
+                }
+                if y & TIPO != BASE {
+                    break Err(Corrupto);
+                }
+                d = valor(y, buf);
+                buf >>= y & 31;
+                n -= y & 31;
             }
-            let largo = valor(x, buf);
-            buf >>= x & 31;
-            n -= x & 31;
-            let mut y = dist[(buf & MD) as usize];
-            if y & TIPO == OTRA {
-                y = self.dist2[(y >> 16) as usize + (buf >> BITS_DIST) as usize % (1 << (15 - BITS_DIST))];
-            }
-            if y & TIPO != BASE {
-                break Err(Corrupto);
-            }
-            let d = valor(y, buf);
-            buf >>= y & 31;
-            n -= y & 31;
+            sig = junta[(buf & MJ) as usize];
+            cargar!();
             if d > w {
                 break Err(Corrupto);
             }
@@ -494,19 +573,14 @@ impl Inflador {
             let otra = |x: u32, t: &[u32], b: u32| {
                 if x & TIPO == OTRA { t[(x >> 16) as usize + (self.buf >> b) as usize % (1 << (15 - b))] } else { x }
             };
-            let mut x = otra(self.lit[self.buf as usize % (1 << BITS_LIT)], &self.lit2, BITS_LIT);
-            if x & TIPO == 0 && x & DOS != 0 && x & 31 > self.n {
-                // Solo cabe el primero.
-                x = x & 0xff_0000 | x >> 8 & 31;
-            }
+            let x = otra(self.lit[self.buf as usize % (1 << BITS_LIT)], &self.lit2, BITS_LIT);
             if x & 31 > self.n {
                 return Ok(false);
             }
             match x & TIPO {
                 0 => {
                     s[*q] = ((x >> 16) as u8).into();
-                    s[*q + 1] = ((x >> 24) as u8).into();
-                    *q += 1 + (x >> 7 & 1) as usize;
+                    *q += 1;
                     self.quitar(x & 31);
                 }
                 BASE => {
@@ -529,7 +603,7 @@ impl Inflador {
                     copiar(s, *q, d, largo);
                     *q += largo;
                 }
-                _ if x & DOS != 0 => {
+                _ if x & ACABA != 0 => {
                     self.quitar(x & 31);
                     return Ok(true);
                 }
@@ -571,6 +645,146 @@ fn copiar<T: Celda>(s: &mut [T], q: usize, d: usize, largo: usize) {
         while i < largo {
             s[q + i..][..K].copy_from_slice(&t);
             i += paso;
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    struct Azar(u64);
+    impl Azar {
+        fn menor(&mut self, n: usize) -> usize {
+            self.0 = self.0.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f);
+            ((self.0 >> 33) as usize) % n
+        }
+    }
+
+    #[derive(Default)]
+    struct Bits(Vec<u8>, usize);
+    impl Bits {
+        fn pon(&mut self, v: usize, k: usize) {
+            for i in 0..k {
+                if self.1.is_multiple_of(8) {
+                    self.0.push(0);
+                }
+                *self.0.last_mut().unwrap() |= ((v >> i & 1) as u8) << (self.1 % 8);
+                self.1 += 1;
+            }
+        }
+    }
+
+    /// Un código completo para los símbolos de `usa`: parte hojas al azar, más a menudo la última si `torcido`.
+    fn codigo(z: &mut Azar, usa: &[usize], total: usize, torcido: bool) -> (Vec<u8>, Vec<usize>) {
+        let mut hojas = vec![1u8, 1];
+        while hojas.len() < usa.len() {
+            let i = if torcido && z.menor(3) > 0 { hojas.len() - 1 } else { z.menor(hojas.len()) };
+            // Con 15 bits no se puede partir más: se busca otra.
+            let i = (0..hojas.len()).map(|k| (i + k) % hojas.len()).find(|&i| hojas[i] < 15).unwrap();
+            hojas[i] += 1;
+            hojas.push(hojas[i]);
+        }
+        let mut l = vec![0u8; total];
+        for &s in usa {
+            let i = z.menor(hojas.len());
+            l[s] = hojas.swap_remove(i);
+        }
+        // Códigos canónicos, ya al revés.
+        let (mut c, mut cod) = (0usize, vec![0; total]);
+        for b in 1..16 {
+            for s in 0..total {
+                if l[s] == b {
+                    cod[s] = c.reverse_bits() >> (usize::BITS - b as u32);
+                    c += 1;
+                }
+            }
+            c <<= 1;
+        }
+        (l, cod)
+    }
+
+    /// Un bloque con códigos al azar y lo que tiene que salir de él.
+    fn bloque(z: &mut Azar, b: &mut Bits, sale: &mut Vec<u8>, ultimo: bool) {
+        let cuales = |z: &mut Azar, de: usize, a: usize, n: usize| {
+            let mut v: Vec<usize> = (de..a).collect();
+            while v.len() > n {
+                let i = z.menor(v.len());
+                v.swap_remove(i);
+            }
+            v
+        };
+        let n = [2, 5, 40, 256][z.menor(4)];
+        let lits = cuales(z, 0, 256, n);
+        let n = [1, 4, 29][z.menor(3)];
+        let largos = cuales(z, 257, 286, n);
+        let n = [2, 6, 30][z.menor(3)];
+        let dists = cuales(z, 0, 30, n);
+        let usa: Vec<usize> = lits.iter().copied().chain([256]).chain(largos.iter().copied()).collect();
+        let torcido = z.menor(2) == 0;
+        let (ll, cl) = codigo(z, &usa, 286, torcido);
+        let (ld, cd) = codigo(z, &dists, 30, torcido);
+        b.pon(ultimo as usize | 2 << 1, 3);
+        // Los largos de los códigos van con un código fijo de cuatro bits para 0..=15.
+        b.pon(286 - 257, 5);
+        b.pon(29, 5);
+        b.pon(15, 4);
+        for s in [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15] {
+            b.pon(if s < 16 { 4 } else { 0 }, 3);
+        }
+        for &l in ll.iter().chain(&ld) {
+            b.pon((l as usize).reverse_bits() >> (usize::BITS - 4), 4);
+        }
+        let copias = [0, 1, 5, 9][z.menor(4)];
+        for _ in 0..z.menor(6000) {
+            if z.menor(10) < copias {
+                let (s, d) = (largos[z.menor(largos.len())], dists[z.menor(dists.len())]);
+                let (x, y) = (LARGOS[s - 257], DISTANCIAS[d]);
+                let (ex, ey) = ((x >> 8 & 31) as usize, (y >> 8 & 31) as usize);
+                let (vx, vy) = (z.menor(1 << ex), z.menor(1 << ey));
+                let (largo, lejos) = ((x >> 16) as usize + vx, (y >> 16) as usize + vy);
+                if lejos <= sale.len() {
+                    b.pon(cl[s], ll[s] as usize);
+                    b.pon(vx, ex);
+                    b.pon(cd[d], ld[d] as usize);
+                    b.pon(vy, ey);
+                    (0..largo).for_each(|_| sale.push(sale[sale.len() - lejos]));
+                    continue;
+                }
+            }
+            let s = lits[z.menor(lits.len())];
+            b.pon(cl[s], ll[s] as usize);
+            sale.push(s as u8);
+        }
+        b.pon(cl[256], ll[256] as usize);
+    }
+
+    fn inflar<T: Celda + Into<u16>>(e: &[u8], sitio: usize) -> Result<Vec<u16>, Corrupto> {
+        let (mut s, mut q, mut pos) = (vec![T::default(); sitio + MARGEN], 0, 0);
+        Inflador::new().avanzar(e, &mut pos, true, &mut s, &mut q)?;
+        s.truncate(q);
+        Ok(s.into_iter().map(Into::into).collect())
+    }
+
+    #[test]
+    fn codigos_al_azar() {
+        let mut z = Azar(7);
+        for _ in 0..400 {
+            let (mut b, mut sale) = (Bits::default(), vec![]);
+            // Un bloque por llamada: `avanzar` para al final de cada uno.
+            bloque(&mut z, &mut b, &mut sale, true);
+            let espera: Vec<u16> = sale.iter().map(|&b| b as u16).collect();
+            assert!(inflar::<u8>(&b.0, sale.len()).unwrap() == espera);
+            assert!(inflar::<u16>(&b.0, sale.len()).unwrap() == espera);
+            // Con datos cambiados puede salir cualquier cosa, pero la misma con las dos celdas y sin pánicos.
+            for _ in 0..3 {
+                let i = z.menor(b.0.len());
+                b.0[i] ^= 1 << z.menor(8);
+                let (x, y) = (inflar::<u8>(&b.0, 1 << 16), inflar::<u16>(&b.0, 1 << 16));
+                assert_eq!(x.is_ok(), y.is_ok());
+                assert!(x.is_err() || x.unwrap() == y.unwrap());
+            }
         }
     }
 }
