@@ -1,0 +1,76 @@
+# Por qué tarda lo que tarda Lince en un Mac: tiempo de sistema, fallos de página, instrucciones y las funciones más
+# caras de cada sesión. Solo a mano: `gh workflow run perfil-mac.yml -f sesiones="fractal infinito:999999"`.
+name: Perfil en un Mac
+run-name: Perfil en un Mac (${{ inputs.sesiones }})
+
+on:
+  workflow_dispatch:
+    inputs:
+      sesiones:
+        description: Sesiones, «pdf» o «pdf:página», separadas por espacios
+        default: "fractal infinito:999999 firmamento cebolla"
+      maquina:
+        type: choice
+        options: [macos-15, macos-26]
+      semilla:
+        default: "55190823"
+
+permissions:
+  contents: read
+
+env:
+  ARENA_COMMIT: eb1f3897257b177cb22c16675efd3f26d9a48bfa
+  SEMILLA: ${{ inputs.semilla }}
+  SESIONES: ${{ inputs.sesiones }}
+
+jobs:
+  perfil:
+    runs-on: ${{ inputs.maquina }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: motor-pdf
+      - uses: actions/checkout@v4
+        with:
+          repository: devruso-php-caca/pdf-arena
+          ref: ${{ env.ARENA_COMMIT }}
+          path: pdf-arena
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install numpy
+      - name: Compilar
+        run: |
+          rustup toolchain install stable --profile minimal && rustup default stable
+          cargo install --path motor-pdf/arena --locked --root lince --bin lince-arena
+          rev=$(sed -n "s/^TESEO_COMMIT = '\([0-9a-f]*\)'.*/\1/p" pdf-arena/medir/arena.py)
+          cargo install --git https://github.com/aintoniodev/teseo.git --rev "$rev" --locked --root teseo --bin teseo teseo
+      - name: Generar los PDFs
+        run: |
+          cd pdf-arena
+          for p in $(tr ' ' '\n' <<< "$SESIONES" | cut -d: -f1 | sort -u); do python generar.py "$p" --semilla "$SEMILLA"; done
+      - name: Medir
+        run: |
+          for s in $SESIONES; do
+            pdf=${s%%:*}; pag=${s#*:}; [ "$pag" = "$s" ] && pag=1
+            f=pdf-arena/out/singularidad_$pdf.pdf
+            cat "$f" > /dev/null
+            for m in "lince 0 lince/bin/lince-arena" "lince 1 lince/bin/lince-arena" "teseo 0 teseo/bin/teseo"; do
+              set -- $m
+              echo "=== $s · $1 · hilos $2"
+              for k in 1 2; do
+                if [ "$2" = 0 ]; then /usr/bin/time -l "$3" "$f" 1000 salida $pag 2> tiempo.txt | grep -v motor
+                else LINCE_HILOS=$2 /usr/bin/time -l "$3" "$f" 1000 salida $pag 2> tiempo.txt | grep -v motor; fi
+              done
+              grep -E "real|maximum resident|page reclaims|page faults|context switches|instructions|cycles" tiempo.txt
+            done
+            echo "=== $s · muestras de lince"
+            for k in 1 2 3; do
+              lince/bin/lince-arena "$f" 1000 salida $pag > /dev/null & p=$!
+              sample $p 5 1 -mayDie -file muestra.txt > /dev/null 2>&1 || true
+              wait $p
+              sed -n '/Sort by top of stack/,/Binary Images/p' muestra.txt | head -30
+            done
+          done
