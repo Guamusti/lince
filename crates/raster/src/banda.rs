@@ -718,9 +718,6 @@ impl<'a> Banda<'a> {
             g.y1 as f64 - self.y0 as f64,
         );
         let Some((x0, y0, x1, y1)) = self.dentro(&caja) else { return };
-        for y in y0..y1 {
-            self.volcar_en(y, x0, x1);
-        }
         // Los que se pintan más finos, por partes: así su memoria cabe en la caché.
         let paso = if g.fino > 1 { FILAS_FINAS } else { y1 - y0 };
         for y in (y0..y1).step_by(paso) {
@@ -732,6 +729,31 @@ impl<'a> Banda<'a> {
         let (w, h, n) = (x1 - x0, y1 - y0, g.fino);
         let (fw, fh) = (w * n, h * n);
         let (ox, oy) = ((self.x0 + x0) * n, (self.y0 + y0) * n);
+        let base = (g.y0 * n) & !(FILAS - 1);
+        let ind = g.indice.get_or_init(|| {
+            (g.lista.ops.len() >= 16).then(|| Indice::new(&g.lista, base, g.y1 * n - base))
+        });
+        let mezcla_ops;
+        let (pinta_ind, cuerdas_ind) = if let Some(ind) = ind {
+            let b0 = (oy - base) / FILAS;
+            let b1 = (oy + fh - 1 - base) / FILAS;
+            let p = if b0 == b1 {
+                ind.de(b0)
+            } else {
+                mezcla_ops = unir_bandas(ind, b0..=b1);
+                &mezcla_ops
+            };
+            if p.is_empty() && g.capa.is_none() {
+                return;
+            }
+            let c = (b0 == b1 && oy == base + b0 * FILAS && fh <= FILAS).then(|| ind.cuerdas_de(b0)).flatten();
+            (Some((ind, p)), c)
+        } else {
+            (None, None)
+        };
+        for y in y0..y1 {
+            self.volcar_en(y, x0, x1);
+        }
         let mut px = t.suelto();
         px.resize(fw * fh, [0.0; 4]);
         if let Some(c) = &g.capa {
@@ -750,7 +772,10 @@ impl<'a> Banda<'a> {
             forma.extend(px.iter().map(|p| [0.0, 0.0, 0.0, if g.capa.is_some() && p[3] > 0.0 { 1.0 } else { 0.0 }]));
             let mut b = Banda::new(ox, oy, fw, fh, &mut forma);
             b.modo = Modo::Forma;
-            b.ejecutar(t, &g.lista, None, None);
+            match pinta_ind {
+                Some((ind, p)) => b.ejecutar_con_indice(t, &g.lista, ind, p, cuerdas_ind, None, true),
+                None => b.ejecutar(t, &g.lista, None, None),
+            }
             b.terminar(t);
             reducir(&mut forma, fw, n);
         }
@@ -785,7 +810,10 @@ impl<'a> Banda<'a> {
             }
             b.fondo = Some(f);
         }
-        b.ejecutar(t, &g.lista, None, None);
+        match pinta_ind {
+            Some((ind, p)) => b.ejecutar_con_indice(t, &g.lista, ind, p, cuerdas_ind, None, true),
+            None => b.ejecutar(t, &g.lista, None, None),
+        }
         b.terminar(t);
         if let Some(f) = b.fondo.take() {
             t.soltar(f);
@@ -1004,28 +1032,114 @@ impl<'a> Banda<'a> {
 
     /// Ejecuta en orden las operaciones que tocan la banda `k` del lienzo.
     fn ejecutar_banda(&mut self, t: &mut Taller, listas: Listas, k: usize, m: Option<&Matriz>) {
+        let unica = listas.len() == 1;
         for (lista, indice) in listas.iter().map(|l| &**l) {
             self.modo = if lista.golpe { Modo::Golpe } else { Modo::Normal };
-            let pinta = indice.de(k);
-            let mut j = 0;
             let cuerdas = if m.is_none() { indice.cuerdas_de(k) } else { None };
-            for (s, e) in indice.estado.iter().enumerate() {
-                let i = j;
-                while j < pinta.len() && pinta[j] < *e {
-                    j += 1;
-                }
-                if i < j {
-                    self.ejecutar(t, lista, Some(&pinta[i..j]), m);
-                }
-                if let Some((a, b)) = cuerdas
-                    && self.cabe(a[s], b[s])
-                {
+            self.ejecutar_con_indice(t, lista, indice, indice.de(k), cuerdas, m, unica);
+        }
+    }
+
+    /// Ejecuta en orden `pinta` intercalando las operaciones de estado de `indice`, saltándose ámbitos sin pintura
+    /// y recortes rectangulares que no tocan nada de lo que se pinta dentro.
+    #[allow(clippy::too_many_arguments)]
+    fn ejecutar_con_indice(
+        &mut self,
+        t: &mut Taller,
+        lista: &Lista,
+        indice: &Indice,
+        pinta: &[u32],
+        cuerdas: Option<(&Cuerdas, &Cuerdas)>,
+        m: Option<&Matriz>,
+        unica: bool,
+    ) {
+        let mut j = 0;
+        let mut s = 0;
+        while s < indice.estado.len() {
+            let e = indice.estado[s];
+            let i = j;
+            while j < pinta.len() && pinta[j] < e {
+                j += 1;
+            }
+            if i < j {
+                self.ejecutar(t, lista, Some(&pinta[i..j]), m);
+            }
+            let op = &lista.ops[e as usize];
+            let fin = indice.salto[s] as usize;
+            if matches!(op, Op::Guardar) && fin != 0 {
+                let op_fin = indice.estado[fin];
+                if j >= pinta.len() || pinta[j] > op_fin {
+                    s = fin + 1;
                     continue;
                 }
-                self.ejecutar(t, lista, Some(std::slice::from_ref(e)), m);
             }
+            if let Some((a, b)) = cuerdas
+                && self.cabe(a[s], b[s])
+            {
+                s += 1;
+                continue;
+            }
+            if let Op::Recortar(g) = op
+                && let Some(r) = self.rect(lista, g, m)
+            {
+                let v = self.ventana();
+                if r.contiene(&Caja::new(v.0 as f64, v.1 as f64, v.2 as f64, v.3 as f64)) {
+                    s += 1;
+                    continue;
+                }
+                let op_fin = if fin != 0 {
+                    Some(indice.estado[fin])
+                } else if unica && self.prof == 0 {
+                    Some(u32::MAX)
+                } else {
+                    None
+                };
+                if let Some(op_fin) = op_fin
+                    && self.rect_cubre_pintas(lista, &r, &pinta[j..], op_fin, m)
+                {
+                    s += 1;
+                    continue;
+                }
+            }
+            self.ejecutar(t, lista, Some(std::slice::from_ref(&e)), m);
+            s += 1;
+        }
+        if j < pinta.len() {
             self.ejecutar(t, lista, Some(&pinta[j..]), m);
         }
+    }
+
+    /// Si un recorte rectangular `r` contiene los píxeles de todas las pinturas de `pinta` anteriores a `op_fin`.
+    fn rect_cubre_pintas(&self, lista: &Lista, r: &Caja, pinta: &[u32], op_fin: u32, m: Option<&Matriz>) -> bool {
+        let (mut ux0, mut uy0, mut ux1, mut uy1) = (usize::MAX, usize::MAX, 0usize, 0usize);
+        let mut vistas = 0usize;
+        for &p in pinta {
+            if p >= op_fin {
+                break;
+            }
+            vistas += 1;
+            if vistas > 64 {
+                return false;
+            }
+            let c = match &lista.ops[p as usize] {
+                Op::Pintar(pg, _) => self.caja_de(pg, m),
+                Op::Patron(pp) => self.caja_de(&pp.geo, m),
+                Op::Grupo(pg) if m.is_none() => Caja::new(
+                    pg.x0 as f64 - self.x0 as f64,
+                    pg.y0 as f64 - self.y0 as f64,
+                    pg.x1 as f64 - self.x0 as f64,
+                    pg.y1 as f64 - self.y0 as f64,
+                ),
+                _ => return false,
+            };
+            if let Some((a, b, d, e)) = self.dentro(&c) {
+                ux0 = ux0.min(a);
+                uy0 = uy0.min(b);
+                ux1 = ux1.max(d);
+                uy1 = uy1.max(e);
+            }
+        }
+        ux0 >= ux1 || (r.x0 <= ux0 as f64 && r.x1 >= ux1 as f64 && r.y0 <= uy0 as f64 && r.y1 >= uy1 as f64)
     }
 
     /// Si un recorte convexo contiene todo lo que se ve de la banda, de [`FILAS`] filas. `a` y `b`: los extremos de
@@ -1339,6 +1453,9 @@ type Cuerdas = [[f32; 2]];
 pub struct Indice {
     /// Las de estado (`Guardar`, `Restaurar`, `Recortar`), que van en todas.
     estado: Vec<u32>,
+    /// Para cada `Guardar`, el índice en `estado` de su `Restaurar`; para cada `Recortar`, el del `Restaurar`
+    /// que cierra su ámbito. `0` si no tiene cierre en esta lista.
+    salto: Vec<u32>,
     /// Dónde empieza en `ops` cada banda.
     ini: Vec<u32>,
     ops: Vec<u32>,
@@ -1346,6 +1463,17 @@ pub struct Indice {
     /// el recorte la corta. Infinitos si no es un recorte convexo o no llega. Así, una banda sabe cuáles no le
     /// quitan nada sin ir a buscar sus puntos.
     cuerdas: Vec<[f32; 2]>,
+}
+
+/// Junta, ordenadas y sin repetir, las operaciones de varias bandas contiguas de un índice.
+fn unir_bandas(ind: &Indice, bandas: std::ops::RangeInclusive<usize>) -> Vec<u32> {
+    let mut v = Vec::new();
+    for k in bandas {
+        v.extend_from_slice(ind.de(k));
+    }
+    v.sort_unstable();
+    v.dedup();
+    v
 }
 
 impl Indice {
@@ -1380,8 +1508,32 @@ impl Indice {
             }
         }
         ini.truncate(n + 1);
+        let mut salto = vec![0u32; estado.len()];
+        let mut pila = Vec::new();
+        for (s, &i) in estado.iter().enumerate() {
+            match &lista.ops[i as usize] {
+                Op::Guardar => pila.push(s),
+                Op::Restaurar => {
+                    if let Some(a) = pila.pop() {
+                        salto[a] = s as u32;
+                    }
+                }
+                _ => {}
+            }
+        }
+        pila.clear();
+        for (s, &i) in estado.iter().enumerate() {
+            match &lista.ops[i as usize] {
+                Op::Guardar => pila.push(salto[s] as usize),
+                Op::Restaurar => {
+                    pila.pop();
+                }
+                Op::Recortar(_) => salto[s] = pila.last().copied().unwrap_or(0) as u32,
+                _ => {}
+            }
+        }
         let cuerdas = cuerdas(lista, &estado, y0, n);
-        Indice { estado, ini, ops, cuerdas }
+        Indice { estado, salto, ini, ops, cuerdas }
     }
 
     /// Las cuerdas en la primera y la última línea de una banda, si las hay.
@@ -1405,7 +1557,7 @@ impl Indice {
     }
 
     pub fn peso(&self) -> usize {
-        (self.estado.len() + self.ops.len() + self.ini.len() + 2 * self.cuerdas.len()) * 4
+        (self.estado.len() + self.salto.len() + self.ops.len() + self.ini.len() + 2 * self.cuerdas.len()) * 4
     }
 }
 

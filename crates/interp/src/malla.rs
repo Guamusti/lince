@@ -17,8 +17,13 @@ use crate::color::{Espacio, entero, numeros};
 const SS: usize = 4;
 /// Unidades de las coordenadas enteras por muestra.
 const UNIDAD: f64 = 256.0;
-/// Desvío en x de las muestras de cada subfila.
+/// Desvío en x de las muestras de cada subfila (con 4 muestras por lado).
 const DESVIO: [i32; SS] = [-96, 32, -32, 96];
+
+#[inline(always)]
+fn desvio<const S: usize>(j: i32) -> i32 {
+    if S == SS { DESVIO[(j & 3) as usize] } else { 0 }
+}
 const TOPE_DATOS: usize = 2 << 30;
 const TOPE_VERTICES: usize = 1 << 28;
 const FILAS: usize = 16;
@@ -136,11 +141,17 @@ impl Datos {
         marco: (usize, usize, usize, usize),
         esp: &Espacio,
         f: Option<&Funcion>,
+        fino: usize,
         reparto: Reparto,
     ) -> Option<Capa> {
+        let pintar = |v: &Malla| match fino {
+            0 | 1 => v.pintar_con::<4>(m, marco, esp, f, reparto),
+            2 => v.pintar_con::<2>(m, marco, esp, f, reparto),
+            _ => v.pintar_con::<1>(m, marco, esp, f, reparto),
+        };
         match self {
-            Datos::Malla(v) => v.pintar(m, marco, esp, f, reparto),
-            Datos::Parches(p, nc) => teselar(p, *nc, m).pintar(m, marco, esp, f, reparto),
+            Datos::Malla(v) => pintar(v),
+            Datos::Parches(p, nc) => pintar(&teselar(p, *nc, m, fino.max(1))),
         }
     }
 }
@@ -316,9 +327,10 @@ fn bernstein(t: f64) -> [f64; 4] {
 }
 
 /// Convierte los parches en triángulos, más cuanto más grandes se ven.
-fn teselar(v: &[Parche], nc: usize, m: &Matriz) -> Malla {
+fn teselar(v: &[Parche], nc: usize, m: &Matriz, fino: usize) -> Malla {
     let mut s = Malla { pos: vec![], col: vec![], nc, tris: Tris::Reticula(2) };
     let mut tris = Vec::new();
+    let inv_fino = 1.0 / fino as f64;
     for p in v {
         let q = p.p.map(|f| f.map(|p| m.aplicar(p)));
         let largo = |a: Punto, b: Punto| (a.x - b.x).hypot(a.y - b.y);
@@ -328,7 +340,7 @@ fn teselar(v: &[Parche], nc: usize, m: &Matriz) -> Malla {
             l = l.max((0..3).map(|j| largo(q[j][i], q[j + 1][i])).sum());
         }
         // La flecha de cada trozo de una cúbica baja con el cuadrado del número de trozos.
-        let n = (l.min(1e6).sqrt() * 2.0).ceil().clamp(2.0, 96.0) as usize;
+        let n = ((l * inv_fino).min(1e6).sqrt() * 2.0).ceil().clamp(2.0, 96.0) as usize;
         if s.pos.len() + (n + 1) * (n + 1) > TOPE_VERTICES {
             break;
         }
@@ -422,8 +434,8 @@ impl Malla {
         }
     }
 
-    /// Dibuja la malla en un marco de píxeles (x0, y0, ancho, alto).
-    fn pintar(
+    /// Dibuja la malla en un marco de píxeles (x0, y0, ancho, alto) con `S × S` muestras por píxel.
+    fn pintar_con<const S: usize>(
         &self,
         m: &Matriz,
         (x0, y0, ancho, alto): (usize, usize, usize, usize),
@@ -460,7 +472,7 @@ impl Malla {
         // Vértices en enteros: con las mismas coordenadas a los dos lados, las aristas casan.
         let mut pos: Vec<[i32; 2]> = ceros(self.pos.len())?;
         {
-            let k = SS as f64 * UNIDAD;
+            let k = S as f64 * UNIDAD;
             let fijo = |v: f64| (v * k).round().clamp(-(1 << 29) as f64, (1 << 29) as f64) as i32;
             let trozos: Vec<_> = pos.chunks_mut(TROZO).map(Mutex::new).collect();
             reparto(trozos.len(), &|i| {
@@ -472,7 +484,7 @@ impl Malla {
             });
         }
         // Qué grupos de triángulos tocan cada banda.
-        let por_fila = SS as i32 * UNIDAD as i32;
+        let por_fila = S as i32 * UNIDAD as i32;
         let mut cajas = vec![Zona::NADA; n.div_ceil(GRUPO)];
         {
             const T: usize = 1024;
@@ -493,14 +505,14 @@ impl Malla {
         reparto(trozos.len(), &|b| {
             let Ok(mut px) = trozos[b].lock() else { return };
             let filas = px.len() / ancho;
-            let w = ancho * SS;
-            let largo = w * filas * SS;
+            let w = ancho * S;
+            let largo = w * filas * S;
             let mut quien = libres.lock().ok().and_then(|mut v| v.pop()).unwrap_or_default();
             quien.clear();
             quien.resize(largo, 0);
             let y0 = (b * FILAS) as i32 * por_fila;
             let y1 = y0 + filas as i32 * por_fila;
-            let mut losas = Losas::new(w, filas * SS);
+            let mut losas = Losas::new(w, filas * S);
             let mut tris = [[0; 3]; GRUPO];
             for (g, c) in cajas.iter().enumerate().rev() {
                 if c.y1 < y0 || c.y0 >= y1 {
@@ -515,14 +527,14 @@ impl Malla {
                 self.recorrer(ini, fin, |k, v| tris[k - ini] = v);
                 for (k, v) in tris[..fin - ini].iter().enumerate().rev() {
                     let t = v.map(|v| [pos[v][0], pos[v][1] - y0]);
-                    marcar(t, w as i32, (filas * SS) as i32, &mut quien, (ini + k) as u32 + 1);
+                    marcar::<S>(t, w as i32, (filas * S) as i32, &mut quien, (ini + k) as u32 + 1);
                 }
                 losas.repasar(&zona, &quien);
                 if losas.quedan == 0 {
                     break;
                 }
             }
-            self.colorear(&pos, y0, &quien, &mut px, ancho, esp, f);
+            self.colorear::<S>(&pos, y0, &quien, &mut px, ancho, esp, f);
             if let Ok(mut v) = libres.lock() {
                 v.push(quien);
             }
@@ -533,7 +545,7 @@ impl Malla {
 
     /// Promedia el color de las muestras de cada píxel.
     #[allow(clippy::too_many_arguments)]
-    fn colorear(
+    fn colorear<const S: usize>(
         &self,
         pos: &[[i32; 2]],
         y0: i32,
@@ -543,7 +555,7 @@ impl Malla {
         esp: &Espacio,
         f: Option<&Funcion>,
     ) {
-        let w = ancho * SS;
+        let w = ancho * S;
         let nc = self.nc;
         let directo = f.is_none() && esp.es_lineal();
         let mut comps: Vec<Vec<f64>> = vec![vec![]; nc];
@@ -558,8 +570,8 @@ impl Malla {
                     // tantas veces como sean.
                     let mut suma = [0.0f32; 4];
                     let mut hay = 0;
-                    let mut m: [[u32; SS]; SS] = std::array::from_fn(|j| {
-                        std::array::from_fn(|i| quien[(y * SS + j) * w + x * SS + i])
+                    let mut m: [[u32; S]; S] = std::array::from_fn(|j| {
+                        std::array::from_fn(|i| quien[(y * S + j) * w + x * S + i])
                     });
                     while let Some(q) = m.as_flattened().iter().copied().find(|&q| q != 0) {
                         let (mut n, mut sx, mut sy) = (0, 0, 0);
@@ -568,7 +580,7 @@ impl Malla {
                                 if *m == q {
                                     *m = 0;
                                     n += 1;
-                                    sx += (i * 256) as i32 + 128 + DESVIO[j];
+                                    sx += (i * 256) as i32 + 128 + desvio::<S>(j as i32);
                                     sy += (j * 256) as i32 + 128;
                                 }
                             }
@@ -576,7 +588,7 @@ impl Malla {
                         hay += n;
                         let n = n as f32;
                         let v = self.tri(q as usize - 1);
-                        let (x0, y1) = ((x * SS * 256) as i32, (y * SS * 256) as i32 + y0);
+                        let (x0, y1) = ((x * S * 256) as i32, (y * S * 256) as i32 + y0);
                         let k = pesos(v.map(|v| {
                             [(pos[v][0] - x0) as f32 - sx as f32 / n, (pos[v][1] - y1) as f32 - sy as f32 / n]
                         }));
@@ -585,22 +597,22 @@ impl Malla {
                         }
                     }
                     if hay > 0 {
-                        let k = 1.0 / (SS * SS) as f32;
+                        let k = 1.0 / (S * S) as f32;
                         let a = hay as f32 * k;
                         let s = suma.map(|v| (v * k).clamp(0.0, a));
                         *p = if nc == 1 { [s[0], s[0], s[0], a] } else { [s[0], s[1], s[2], a] };
                     }
                     continue;
                 }
-                for j in 0..SS {
-                    for i in 0..SS {
-                        let q = quien[(y * SS + j) * w + x * SS + i];
+                for j in 0..S {
+                    for i in 0..S {
+                        let q = quien[(y * S + j) * w + x * S + i];
                         if q == 0 {
                             continue;
                         }
                         let v = self.tri(q as usize - 1);
-                        let sx = ((x * SS + i) as i32 * 256 + 128 + DESVIO[j]) as f32;
-                        let sy = ((y * SS + j) as i32 * 256 + 128) as f32;
+                        let sx = ((x * S + i) as i32 * 256 + 128 + desvio::<S>(j as i32)) as f32;
+                        let sy = ((y * S + j) as i32 * 256 + 128) as f32;
                         let k = pesos(v.map(|v| [pos[v][0] as f32 - sx, (pos[v][1] - y0) as f32 - sy]));
                         let comp = |i: usize| (0..3).map(|e| k[e] * self.col[v[e] * nc + i]).sum::<f32>();
                         for (i, s) in comps.iter_mut().enumerate() {
@@ -625,7 +637,7 @@ impl Malla {
             esp.rgb_lote(c, &mut cols);
             for (&x, c) in duenos.iter().zip(&cols) {
                 for (s, c) in fila[x as usize].iter_mut().zip(c) {
-                    *s += c / (SS * SS) as f32;
+                    *s += c / (S * S) as f32;
                 }
             }
         }
@@ -720,7 +732,7 @@ fn cruz(a: [f32; 2], b: [f32; 2]) -> f32 {
 /// Apunta el triángulo en las muestras que cubre y aún no son de otro, con la regla de arriba-izquierda para que una arista
 /// compartida no deje huecos ni repita.
 #[inline]
-fn marcar(t: [[i32; 2]; 3], ancho: i32, alto: i32, quien: &mut [u32], marca: u32) {
+fn marcar<const S: usize>(t: [[i32; 2]; 3], ancho: i32, alto: i32, quien: &mut [u32], marca: u32) {
     let [a, mut b, mut c] = t;
     let (y0, y1) = (a[1].min(b[1]).min(c[1]), a[1].max(b[1]).max(c[1]));
     // Subfilas cuyo centro (·256 + 128) cae dentro.
@@ -749,7 +761,7 @@ fn marcar(t: [[i32; 2]; 3], ancho: i32, alto: i32, quien: &mut [u32], marca: u32
     // En uno pequeño todo cabe en 32 bits, contando desde una esquina de su caja.
     let chico = x1 - x0 < 1 << 13 && y1 - y0 < 1 << 13;
     for j in j0..=j1 {
-        let d = 128 + DESVIO[(j & 3) as usize];
+        let d = 128 + desvio::<S>(j);
         let (i0, i1) = (((x0 - d + 255) >> 8).max(0), ((x1 - d) >> 8).min(ancho - 1));
         if i0 > i1 {
             continue;

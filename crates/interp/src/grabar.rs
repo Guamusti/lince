@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use raster::{Capa, Geo, Indice, Lista, Obra, Op, Punto, Px, Regla, Reparto, Talleres, Trayecto, pintar_en_bytes, pintar_en_factores, pintar_listas};
+use raster::{Caja, Capa, Geo, Indice, Lista, Obra, Op, Punto, Px, Regla, Reparto, Talleres, Trayecto, pintar_en_bytes, pintar_en_factores, pintar_listas};
 use sintaxis::{Error, Resultado};
 
 /// Bytes de lista a partir de los que se pinta lo grabado.
@@ -193,6 +193,34 @@ impl Destino {
         let vacia = Lista { fija: self.lista.fija, funde: self.lista.funde, golpe: self.lista.golpe, ..Lista::default() };
         self.lista.funde = false;
         Ok((vacia, Some(self.capa_final(reparto)?)))
+    }
+
+    /// Caja que cubren las pinturas grabadas, si aún están todas en `lista`. `None` si ya hay listas previas o una obra.
+    pub fn caja_pintas(&self) -> Option<Option<Caja>> {
+        if self.pintado() || !self.previas.is_empty() {
+            return None;
+        }
+        let mut c = Caja::VACIA;
+        for op in &self.lista.ops {
+            match op {
+                Op::Guardar | Op::Restaurar | Op::Recortar(_) => {}
+                Op::Pintar(g, _) => c = c.unir(&g.caja),
+                Op::Patron(p) => c = c.unir(&p.geo.caja),
+                Op::Grupo(g) => c = c.unir(&Caja::new(g.x0 as f64, g.y0 as f64, g.x1 as f64, g.y1 as f64)),
+                Op::Motas(i, f, _) => {
+                    for m in &self.lista.motas[*i as usize..*f as usize] {
+                        c = c.unir(&Caja::new(m.x as f64, m.y as f64, m.x as f64 + 1.0, m.y as f64 + 1.0));
+                    }
+                }
+                Op::Discos(i, f, r, _) => {
+                    let r = *r as f64;
+                    for p in &self.lista.discos[*i as usize..*f as usize] {
+                        c = c.unir(&Caja::new(p[0] as f64 - r, p[1] as f64 - r, p[0] as f64 + r, p[1] as f64 + r));
+                    }
+                }
+            }
+        }
+        Some((!c.es_vacia()).then_some(c))
     }
 
     /// Termina y da lo que diga `valor` de cada píxel.

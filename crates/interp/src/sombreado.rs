@@ -96,10 +96,11 @@ impl Sombreado {
         m: &Matriz,
         marco: (usize, usize, usize, usize),
         con_fondo: bool,
+        fino: usize,
         reparto: Reparto,
     ) -> Option<Arc<dyn Pintor>> {
         let capa = match &self.clase {
-            Clase::Malla(d) => Some(d.pintar(m, marco, &self.espacio, self.funcion.as_deref(), reparto)?),
+            Clase::Malla(d) => Some(d.pintar(m, marco, &self.espacio, self.funcion.as_deref(), fino, reparto)?),
             _ => None,
         };
         let m = if let Clase::Funcion(_, n) = &self.clase { m.tras(n) } else { *m };

@@ -39,6 +39,7 @@ const TOPE_IMAGENES: usize = 256 << 20;
 const LADO_CELDA: f64 = 240.0;
 
 type Marco = (usize, usize, usize, usize);
+type MallaCache = (usize, Matriz, Marco, usize, Arc<dyn Pintor>);
 
 /// Lo ya cargado de los recursos, por objeto.
 #[derive(Default)]
@@ -47,8 +48,8 @@ pub struct Cache {
     espacios: HashMap<Ref, Option<Arc<Espacio>>>,
     sombreados: HashMap<Ref, Option<Arc<Sombreado>>>,
     patrones: HashMap<Ref, Option<Arc<Patron>>>,
-    /// Última malla dibujada: con qué matriz y en qué marco.
-    mallas: Vec<(usize, Matriz, Marco, Arc<dyn Pintor>)>,
+    /// Últimas mallas dibujadas: con qué matriz, marco y finura.
+    mallas: Vec<MallaCache>,
     imagenes: HashMap<(Ref, bool, u32, usize, usize), Arc<Textura>>,
     peso_imagenes: usize,
     /// Lo que dicen de sí mismos los JPEG.
@@ -103,7 +104,7 @@ pub struct MascaraSuave {
     fondo_rgb: [f32; 3],
     tr: Option<Funcion>,
     ctm: Matriz,
-    hecha: Mutex<Option<Arc<Mascara>>>,
+    hecha: Mutex<Option<(Marco, Arc<Mascara>)>>,
 }
 
 pub fn matriz(doc: &Documento, d: &Dic) -> Matriz {
@@ -202,18 +203,28 @@ impl<'a> Interprete<'a> {
 
     /// El pintor de un sombreado. Las mallas ya dibujadas igual se reaprovechan.
     fn pintor_de(&mut self, s: &Arc<Sombreado>, m: &Matriz, con_fondo: bool) -> Option<Arc<dyn Pintor>> {
-        let marco = self.destino.marco;
+        let marco = enteros(&self.estado.visible, self.destino.marco)?;
         let es_malla = matches!(s.clase, Clase::Malla(_));
         let id = Arc::as_ptr(s) as usize;
-        if es_malla && let Some(p) = self.cache.mallas.iter().find(|p| p.0 == id && p.1 == *m && p.2 == marco) {
-            return Some(p.3.clone());
+        if es_malla
+            && let Some(p) = self.cache.mallas.iter().find(|p| {
+                p.0 == id
+                    && p.1 == *m
+                    && p.3 == self.fino
+                    && p.2.0 <= marco.0
+                    && p.2.1 <= marco.1
+                    && marco.0 + marco.2 <= p.2.0 + p.2.2
+                    && marco.1 + marco.3 <= p.2.1 + p.2.3
+            })
+        {
+            return Some(p.4.clone());
         }
-        let p = s.pintor(m, marco, con_fondo, self.reparto)?;
+        let p = s.pintor(m, marco, con_fondo, self.fino, self.reparto)?;
         if es_malla {
-            if self.cache.mallas.len() >= 4 {
+            if self.cache.mallas.len() >= 16 {
                 self.cache.mallas.remove(0);
             }
-            self.cache.mallas.push((id, *m, marco, p.clone()));
+            self.cache.mallas.push((id, *m, marco, self.fino, p.clone()));
         }
         Some(p)
     }
@@ -417,7 +428,20 @@ impl<'a> Interprete<'a> {
         let l = &mut self.destino.lista;
         l.funde |= mezcla != Mezcla::Normal || (!aislado && lista.funde);
         l.anidado += lista.peso() + capa.as_ref().map_or(0, |c| c.px.len() * 16);
-        let g = Grupo { lista, capa, x0: x, y0: y, x1: x + w, y1: y + h, alfa, mezcla, mascara, aislado, fino };
+        let g = Grupo {
+            lista,
+            capa,
+            x0: x,
+            y0: y,
+            x1: x + w,
+            y1: y + h,
+            alfa,
+            mezcla,
+            mascara,
+            aislado,
+            fino,
+            indice: OnceLock::new(),
+        };
         self.destino.op(Op::Grupo(Box::new(g)), self.reparto)
     }
 
@@ -767,26 +791,38 @@ impl<'a> Interprete<'a> {
     /// La máscara suave vigente, dibujada en lo que se ve.
     pub fn mascara(&mut self) -> Resultado<Option<Arc<Mascara>>> {
         let Some(s) = self.estado.mascara.clone() else { return Ok(None) };
-        let Some(marco) = enteros(&self.estado.visible, self.destino.marco) else { return Ok(None) };
-        let (x, y, w, h) = marco;
+        let Some(pedido) = enteros(&self.estado.visible, self.destino.marco) else { return Ok(None) };
+        let (px, py, pw, ph) = pedido;
         if let Ok(g) = s.hecha.lock()
-            && let Some(m) = &*g
-            && m.x0 <= x
-            && m.y0 <= y
-            && x + w <= m.x0 + m.ancho
-            && y + h <= m.y0 + m.alto
+            && let Some(((cx, cy, cw, ch), m)) = &*g
+            && *cx <= px
+            && *cy <= py
+            && px + pw <= cx + cw
+            && py + ph <= cy + ch
         {
             return Ok(Some(m.clone()));
         }
+        let f = &s.grupo;
+        let ctm = s.ctm.tras(&matriz(self.doc, &f.dic));
+        let bbox = caja(self.doc, &f.dic).unwrap_or(Caja::TODO);
+        let visible = if bbox != Caja::TODO { self.estado.visible.cortar(&bbox.por(&ctm)) } else { self.estado.visible };
+        let mut fuera = if s.luminosidad { s.fondo } else { 0.0 };
+        if let Some(tr) = &s.tr {
+            fuera = tr.en(&[fuera as f64])[0].clamp(0.0, 1.0) as f32;
+        }
+        let Some(marco) = enteros(&visible, self.destino.marco) else {
+            let m = Arc::new(Mascara { x0: 0, y0: 0, ancho: 0, alto: 0, v: Vec::new(), fuera });
+            if let Ok(mut g) = s.hecha.lock() {
+                *g = Some((pedido, m.clone()));
+            }
+            return Ok(Some(m));
+        };
         let repetida = s.clave.is_some_and(|r| self.activos.contains(&r));
         let mut e = Estado::new(s.ctm, caja_de(marco));
         e.alfa_relleno = 1.0;
-        let pintado = if repetida || self.nivel >= TOPE_NIVEL {
+        let mut pintado = if repetida || self.nivel >= TOPE_NIVEL {
             self.destino.otro(marco)
         } else {
-            let f = &s.grupo;
-            let ctm = s.ctm.tras(&matriz(self.doc, &f.dic));
-            let bbox = caja(self.doc, &f.dic).unwrap_or(Caja::TODO);
             self.activos.extend(s.clave);
             let r = self.aparte(marco, e, |i| i.directo(f, ctm, &bbox));
             if s.clave.is_some() {
@@ -796,21 +832,44 @@ impl<'a> Interprete<'a> {
             r?;
             d
         };
+        // Si todas las pinturas caben en una caja menor, solo se rasteriza esa parte; fuera vale `fuera`.
+        let marco = match pintado.caja_pintas() {
+            Some(None) => {
+                let m = Arc::new(Mascara { x0: 0, y0: 0, ancho: 0, alto: 0, v: Vec::new(), fuera });
+                if let Ok(mut g) = s.hecha.lock() {
+                    *g = Some((pedido, m.clone()));
+                }
+                return Ok(Some(m));
+            }
+            Some(Some(c)) => match enteros(&c, marco) {
+                Some(m) => {
+                    pintado.marco = m;
+                    m
+                }
+                None => {
+                    let m = Arc::new(Mascara { x0: 0, y0: 0, ancho: 0, alto: 0, v: Vec::new(), fuera });
+                    if let Ok(mut g) = s.hecha.lock() {
+                        *g = Some((pedido, m.clone()));
+                    }
+                    return Ok(Some(m));
+                }
+            },
+            None => marco,
+        };
+        let (x, y, w, h) = marco;
         let chica = w * h < 1 << 14;
         let (b, luz) = (s.fondo_rgb, s.luminosidad);
         let mut v = pintado.factores(if chica { &uno_a_uno } else { self.reparto }, |p| {
             if luz { lum(std::array::from_fn(|k| p[k] + b[k] * (1.0 - p[3]))) } else { p[3] }
         })?;
-        let mut fuera = if luz { s.fondo } else { 0.0 };
         if let Some(f) = &s.tr {
             let mut sal = Vec::new();
             f.evaluar(v.len(), &[v.iter().map(|&v| v as f64).collect()], &mut sal);
             v.iter_mut().zip(&sal[0]).for_each(|(v, s)| *v = s.clamp(0.0, 1.0) as f32);
-            fuera = f.en(&[fuera as f64])[0].clamp(0.0, 1.0) as f32;
         }
         let m = Arc::new(Mascara { x0: x, y0: y, ancho: w, alto: h, v, fuera });
         if let Ok(mut g) = s.hecha.lock() {
-            *g = Some(m.clone());
+            *g = Some((pedido, m.clone()));
         }
         Ok(Some(m))
     }
@@ -924,6 +983,16 @@ impl<'a> Interprete<'a> {
                     poner_parametro(self.doc, &mut g.dic, b"Indices", Objeto::Bool(true))?;
                 }
                 reducida = Some(g);
+            } else if !f.dic.contiene(b"Mask") && c.niveles > 0 && c.ancho * c.alto >= 1 << 20 {
+                // JPEG grande: media exacta por bloques de 2×2, 4×4 u 8×8 si la imagen sobra respecto a la pantalla.
+                let sobra = (c.ancho as f64 / pu).min(c.alto as f64 / pv);
+                let r = ((sobra / 1.25).log2().floor() as i32).clamp(0, c.niveles as i32) as u32;
+                if r > 0 {
+                    red = r;
+                    let mut g = f.clone();
+                    poner_parametro(self.doc, &mut g.dic, b"Reduccion", Objeto::Entero(red as i64))?;
+                    reducida = Some(g);
+                }
             }
         }
         let f = reducida.as_ref().unwrap_or(f);
@@ -1000,7 +1069,10 @@ impl<'a> Interprete<'a> {
                 t
             }
         };
-        Ok(Colocada::new(t, m).map(|c| Arc::new(c) as Arc<dyn Pintor>))
+        Ok(Colocada::new(t, m).map(|mut c| {
+            c.suave = self.fino > 1;
+            Arc::new(c) as Arc<dyn Pintor>
+        }))
     }
 
     // --- Mosaicos ---

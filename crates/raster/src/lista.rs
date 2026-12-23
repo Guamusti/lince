@@ -102,6 +102,8 @@ pub struct Grupo {
     pub aislado: bool,
     /// Cuántas veces más finos que los de la página son, en cada eje, los píxeles de `lista` y `capa`.
     pub fino: usize,
+    /// Índice por bandas de `lista`, calculado la primera vez que se dibuja el grupo.
+    pub indice: OnceLock<Option<crate::banda::Indice>>,
 }
 
 /// Tablas de una celda, por la parte lineal de la matriz. Cada una se calcula una vez, aunque la pidan varios

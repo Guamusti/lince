@@ -575,3 +575,49 @@ fn lo_pendiente_igual_que_escribirlo_al_momento() {
         talleres.aligerar();
     }
 }
+
+#[test]
+fn saltos_y_recortes_rectangulares_no_cambian_el_dibujo() {
+    let (w, h) = (80, 64);
+    let mut r = Azar(0x9e37_79b9_7f4a_7c15);
+    let mut con_recortes = Lista::default();
+    let mut referencia = Lista::default();
+    for _ in 0..40 {
+        let (x, y) = (r.f(4.0, 50.0), r.f(4.0, 44.0));
+        let (dx, dy) = (r.f(2.0, 20.0), r.f(2.0, 16.0));
+        // Ámbito vacío con recorte (sin pintura dentro): debe saltarse entero.
+        con_recortes.ops.push(Op::Guardar);
+        let mut vacio = Trayecto::new();
+        vacio.rectangulo(&Caja::new(x, y, x + dx, y + dy));
+        if let Some(g) = con_recortes.geo(&vacio, Regla::NoNulo) {
+            con_recortes.ops.push(Op::Recortar(g));
+        }
+        con_recortes.ops.push(Op::Restaurar);
+
+        // Ámbito con recorte rectangular que contiene por completo lo que se pinta dentro.
+        let mut fig = Trayecto::new();
+        fig.rectangulo(&Caja::new(x + 2.0, y + 2.0, x + dx - 1.0, y + dy - 1.0));
+        let color = [r.f(0.0, 1.0) as f32, r.f(0.0, 1.0) as f32, r.f(0.0, 1.0) as f32];
+        let tinta = Tinta::lisa(color, 0.7);
+
+        con_recortes.ops.push(Op::Guardar);
+        let mut marco = Trayecto::new();
+        marco.rectangulo(&Caja::new(0.25, 0.25, w as f64 - 0.25, h as f64 - 0.25));
+        if let Some(g) = con_recortes.geo(&marco, Regla::ParImpar) {
+            con_recortes.ops.push(Op::Recortar(g));
+        }
+        if let Some(g) = con_recortes.geo(&fig, Regla::NoNulo) {
+            con_recortes.ops.push(Op::Pintar(g, tinta.clone()));
+        }
+        con_recortes.ops.push(Op::Restaurar);
+
+        if let Some(g) = referencia.geo(&fig, Regla::NoNulo) {
+            referencia.ops.push(Op::Pintar(g, tinta));
+        }
+    }
+    let i1 = Indice::new(&con_recortes, 0, h);
+    let i2 = Indice::new(&referencia, 0, h);
+    let a = pintar_en_bytes::<3>((0, 0, w, h), &[std::sync::Arc::new((con_recortes, i1))], &Talleres::default(), &|n, f| (0..n).for_each(f), false).expect("bytes");
+    let b = pintar_en_bytes::<3>((0, 0, w, h), &[std::sync::Arc::new((referencia, i2))], &Talleres::default(), &|n, f| (0..n).for_each(f), false).expect("bytes");
+    assert_eq!(a, b);
+}
