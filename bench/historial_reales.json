@@ -290,5 +290,49 @@
     }
    }
   }
+ },
+ {
+  "iteracion": "F19 · caché de glifos, Predictor/Flate, tiles repetidos, JPX 1,25× y JBIG2 MQ",
+  "commit": "9a0e3c7",
+  "fecha": "2026-12-26",
+  "pdfs": 1000,
+  "comparados": 996,
+  "motores": {
+   "lince": {
+    "mediana": 8.0,
+    "p95": 41.6,
+    "suma": 13.8,
+    "fallos": 4,
+    "dif_mediana": 3.56,
+    "dif_p95": 8.3
+   },
+   "lince1": {
+    "mediana": 10.8,
+    "p95": 77.5,
+    "suma": 23.3,
+    "fallos": 4,
+    "dif_mediana": 3.56,
+    "dif_p95": 8.3
+   },
+   "pdfium": {
+    "mediana": 9.6,
+    "p95": 59.1,
+    "suma": 20.2,
+    "fallos": 4
+   },
+   "mupdf": {
+    "mediana": 12.3,
+    "p95": 78.5,
+    "suma": 23.1,
+    "fallos": 2,
+    "dif_mediana": 2.53,
+    "dif_p95": 7.0
+   }
+  },
+  "mas_rapido": {
+   "lince": 609,
+   "pdfium": 286,
+   "mupdf": 101
+  }
  }
 ]
