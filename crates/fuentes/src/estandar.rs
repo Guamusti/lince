@@ -18,6 +18,19 @@ pub struct Estilo {
     pub cursiva: bool,
 }
 
+/// Sustituta japonesa de Google Fonts (OFL 1.1). Se comparte entre documentos.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn japonesa() -> Option<Arc<Programa>> {
+    static FUENTE: OnceLock<Option<Arc<Programa>>> = OnceLock::new();
+    FUENTE.get_or_init(|| Programa::abrir(include_bytes!("../datos/BIZUDGothic-Regular.ttf").to_vec()).map(Arc::new)).clone()
+}
+
+/// El lector web puede recurrir a pdf.js sin descargar 4,7 MB de fuente en cada instalación.
+#[cfg(target_arch = "wasm32")]
+pub fn japonesa() -> Option<Arc<Programa>> {
+    None
+}
+
 /// Una de las 14, o la que más se parezca. Devuelve también la codificación propia de Symbol y ZapfDingbats.
 pub fn estandar(nombre: &str, e: Estilo) -> Option<(Arc<Programa>, Option<Codificacion>)> {
     // Sin el prefijo de subconjunto, los blancos ni la coma.
@@ -122,6 +135,19 @@ mod pruebas {
                     assert!(c.iter().all(|v| v.abs() < 3.0), "fuente {i}, glifo {g}: {c:?}");
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod pruebas_japones {
+    #[test]
+    fn sustituta_con_kana_y_kanji() {
+        let p = super::japonesa().expect("BIZ UDGothic");
+        for letra in ['あ', 'ツ', '学', '習'] {
+            let g = p.por_unicode(letra as u32).expect("glifo japonés");
+            assert!(p.contorno(g).caja().is_some());
+            assert_eq!(p.avance(g), Some(1.0));
         }
     }
 }

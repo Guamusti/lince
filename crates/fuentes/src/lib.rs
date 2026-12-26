@@ -1,7 +1,7 @@
 //! Fuentes (ISO 32000-1, 9): programas TrueType, CFF y Type1, codificaciones, CMaps y las 14 estándar.
 //!
 //! Aquí no se sabe nada de objetos PDF: entran bytes y salen contornos, en unidades de texto (1 = el
-//! tamaño de la fuente). Sin hinting: los glifos se rasterizan por área exacta.
+//! tamaño de la fuente). Sin ajuste a la rejilla de pantalla. Algunos compuestos TrueType usan instrucciones para formar sus trazos.
 
 mod carta;
 mod cff;
@@ -14,7 +14,7 @@ mod type1;
 mod type2;
 
 pub use cmap::CMap;
-pub use estandar::{Estilo, estandar, unicode_de_glifo};
+pub use estandar::{Estilo, estandar, japonesa, unicode_de_glifo};
 pub use nombres::{Codificacion, unicode_de};
 
 /// Un tramo de contorno.

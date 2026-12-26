@@ -432,7 +432,7 @@ impl Fuente {
 }
 
 impl Compuesta {
-    /// `/W` va por CID. De los códigos Unicode solo se sabe el CID del ASCII; los demás son de anchura completa.
+    /// `/W` va por CID. Sin tabla de conversión solo se sabe el CID del ASCII; los demás son de anchura completa.
     fn ancho(&self, codigo: u32, cid: u32) -> f64 {
         let cid = match self.ascii {
             None => Some(cid),
@@ -451,9 +451,13 @@ impl Compuesta {
     }
 
     fn glifo(&self, p: &Programa, codigo: u32, cid: u32) -> Option<u32> {
-        if self.sustituida || self.unicode {
+        if self.sustituida || (self.unicode && !self.cmap.tiene_tabla_cid()) {
             let u = match self.textos.as_ref().and_then(|t| t.texto(codigo)) {
                 Some(t) => t.chars().next()? as u32,
+                None if self.unicode && codigo > 0xffff => {
+                    let par = [(codigo >> 16) as u16, codigo as u16];
+                    char::decode_utf16(par).next()?.ok()? as u32
+                }
                 None if self.unicode || self.orden == Orden::Unicode => codigo,
                 None => match (self.orden, cid) {
                     (Orden::Cjk, 1..=95) => cid + 31,
@@ -541,18 +545,24 @@ fn compuesta(doc: &Documento, d: &Dic) -> Option<(Compuesta, Option<Arc<Programa
         None
     };
     let nombre = nombre_de(h.get(b"BaseFont"), doc).unwrap_or_default();
-    let p = propio.or_else(|| estandar(&nombre, estilo(doc, fd)).map(|e| e.0));
     let info = h.get(b"CIDSystemInfo").and_then(|o| doc.resolver(o).ok());
     let orden = info.as_ref().and_then(|v| v.como_dic()).and_then(|d| doc.resolver(d.get(b"Ordering")?).ok());
     let cjk = matches!(orden.as_deref(), Some(Objeto::Cadena(s)) if [&b"Japan1"[..], b"GB1", b"CNS1", b"Korea1", b"KR"].contains(&s.as_slice()));
+    let japon = matches!(orden.as_deref(), Some(Objeto::Cadena(s)) if s == b"Japan1");
+    let p = propio.or_else(|| {
+        if japon && (unicode || textos.is_some()) && let Some(p) = fuentes::japonesa() {
+            return Some(p);
+        }
+        estandar(&nombre, estilo(doc, fd)).map(|e| e.0)
+    });
     let directo = nombre_de(d.get(b"ToUnicode"), doc).is_some_and(|n| n.starts_with("Identity"));
     let dw2 = numeros(doc, h.get(b"DW2"));
     // Los CMap «HW» de Japan1 llevan el ASCII a las letras de media anchura.
     let media = nombre_de(d.get(b"Encoding"), doc).is_some_and(|n| n.contains("-HW-"));
     let c = Compuesta {
+        ascii: (unicode && cjk && !cmap.tiene_tabla_cid()).then_some(if media { 231 } else { 1 }),
         cmap,
         unicode,
-        ascii: (unicode && cjk).then_some(if media { 231 } else { 1 }),
         a_gid: h.get(b"CIDToGIDMap").and_then(|o| bytes_de(doc, o, 1 << 17)),
         sustituida,
         textos,

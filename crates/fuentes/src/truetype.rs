@@ -1,5 +1,7 @@
 //! Fuentes sfnt con contornos `glyf` (y el envoltorio de las OpenType con CFF).
 
+mod instrucciones;
+
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
@@ -20,6 +22,7 @@ pub struct TrueType {
     em: f64,
     loca_larga: bool,
     metricas: usize,
+    funciones: OnceLock<Option<instrucciones::Funciones>>,
     nombres: OnceLock<HashMap<String, u32>>,
 }
 
@@ -31,7 +34,9 @@ impl TrueType {
         for i in 0..n {
             let e = base + 12 + 16 * i;
             let Some(t) = d.get(e..e + 4) else { break };
-            let (Some(a), Some(l)) = (u32_en(&d, e + 8), u32_en(&d, e + 12)) else { break };
+            let (Some(a), Some(l)) = (u32_en(&d, e + 8), u32_en(&d, e + 12)) else {
+                break;
+            };
             let a = a as usize;
             // Una tabla cortada se usa hasta donde llegue.
             if a < d.len() {
@@ -46,6 +51,7 @@ impl TrueType {
             em: 1000.0,
             loca_larga: false,
             metricas: 0,
+            funciones: OnceLock::new(),
             nombres: OnceLock::new(),
         };
         if let Some(h) = f.tabla(b"head") {
@@ -57,7 +63,9 @@ impl TrueType {
             }
             (f.em, f.loca_larga) = (em, larga);
         }
-        let por_loca = f.tabla(b"loca").map_or(0, |t| (t.len() / if f.loca_larga { 4 } else { 2 }).saturating_sub(1));
+        let por_loca = f
+            .tabla(b"loca")
+            .map_or(0, |t| (t.len() / if f.loca_larga { 4 } else { 2 }).saturating_sub(1));
         f.n = f.tabla(b"maxp").and_then(|t| u16_en(t, 4)).map_or(por_loca, |n| n as usize);
         // Hay fuentes que mienten sobre el formato de `loca`: manda su largo si solo cuadra con el otro.
         let largo = f.tabla(b"loca").map_or(0, <[u8]>::len);
@@ -88,7 +96,10 @@ impl TrueType {
 
     fn carta(&self, p: u16, c: u16, x: u32) -> Option<u32> {
         let t = self.tabla(b"cmap")?;
-        self.cartas.iter().filter(|k| k.plataforma == p && k.codificacion == c).find_map(|k| k.glifo(t, x))
+        self.cartas
+            .iter()
+            .filter(|k| k.plataforma == p && k.codificacion == c)
+            .find_map(|k| k.glifo(t, x))
     }
 
     pub fn por_unicode(&self, u: u32) -> Option<u32> {
@@ -125,7 +136,10 @@ impl TrueType {
     }
 
     pub fn por_nombre(&self, n: &str) -> Option<u32> {
-        self.nombres.get_or_init(|| self.leer_post().unwrap_or_default()).get(n).copied()
+        self.nombres
+            .get_or_init(|| self.leer_post().unwrap_or_default())
+            .get(n)
+            .copied()
     }
 
     fn leer_post(&self) -> Option<HashMap<String, u32>> {
@@ -161,7 +175,9 @@ impl TrueType {
     pub fn contorno(&self, g: u32) -> Contorno {
         let mut c = Contorno::default();
         let e = 1.0 / self.em;
-        let _ = self.glifo(g, &[e, 0.0, 0.0, e, 0.0, 0.0], 0, &mut 0, &mut c);
+        let mut forma = Forma::default();
+        let _ = self.glifo(g, &[1.0, 0.0, 0.0, 1.0, 0.0, 0.0], 0, &mut 0, &mut forma);
+        trazar(&forma, e, &mut c);
         c
     }
 
@@ -178,13 +194,14 @@ impl TrueType {
         t.get(a..if b < a { t.len() } else { b.min(t.len()) })
     }
 
-    fn glifo(&self, g: u32, m: &[f64; 6], nivel: usize, usados: &mut usize, sal: &mut Contorno) -> Option<()> {
+    fn glifo(&self, g: u32, m: &[f64; 6], nivel: usize, usados: &mut usize, sal: &mut Forma) -> Option<()> {
         let d = self.datos(g)?;
         let n = i16_en(d, 0)?;
         if n >= 0 {
             return simple(d, n as usize, m, sal);
         }
         let mut i = 10;
+        let mut completo = true;
         loop {
             *usados += 1;
             if nivel >= TOPE_NIVEL || *usados > TOPE_COMPONENTES {
@@ -229,21 +246,39 @@ impl TrueType {
                 m[0] * dx + m[2] * dy + m[4],
                 m[1] * dx + m[3] * dy + m[5],
             ];
-            let _ = self.glifo(hijo as u32, &h, nivel + 1, usados, sal);
+            completo &= self.glifo(hijo as u32, &h, nivel + 1, usados, sal).is_some() && hay(2);
             if !hay(0x20) {
-                return Some(());
+                if nivel == 0 && completo && hay(0x100) {
+                    let largo = u16_en(d, i)? as usize;
+                    if let Some(codigo) = d.get(i + 2..i + 2 + largo).filter(|c| !c.is_empty()) {
+                        instrucciones::ajustar(self, codigo, sal);
+                    }
+                }
+                return completo.then_some(());
             }
         }
     }
 }
 
+/// Los programas de los compuestos numeran los puntos originales de todos sus componentes.
+#[derive(Default)]
+struct Forma {
+    puntos: Vec<[f64; 2]>,
+    banderas: Vec<u8>,
+    fines: Vec<usize>,
+}
+
 /// Un glifo simple: contornos de cuadráticas con puntos implícitos.
-fn simple(d: &[u8], n: usize, m: &[f64; 6], sal: &mut Contorno) -> Option<()> {
+fn simple(d: &[u8], n: usize, m: &[f64; 6], sal: &mut Forma) -> Option<()> {
     let mut fines = Vec::with_capacity(n);
     for i in 0..n {
         fines.push(u16_en(d, 10 + 2 * i)? as usize);
     }
     let total = fines.last().map_or(0, |f| f + 1);
+    let base = sal.puntos.len();
+    if base + total > 65536 || sal.fines.len() + n > 65536 || fines.windows(2).any(|par| par[0] >= par[1]) {
+        return None;
+    }
     let mut i = 12 + 2 * n + u16_en(d, 10 + 2 * n)? as usize;
     let mut banderas = Vec::with_capacity(total);
     while banderas.len() < total {
@@ -274,9 +309,19 @@ fn simple(d: &[u8], n: usize, m: &[f64; 6], sal: &mut Contorno) -> Option<()> {
     };
     let (x, y) = (eje(2, 16)?, eje(4, 32)?);
     let p = |i: usize| [m[0] * x[i] + m[2] * y[i] + m[4], m[1] * x[i] + m[3] * y[i] + m[5]];
+    sal.puntos.extend((0..total).map(p));
+    sal.banderas.extend(banderas);
+    sal.fines.extend(fines.into_iter().map(|f| f + base));
+    Some(())
+}
+
+fn trazar(forma: &Forma, e: f64, sal: &mut Contorno) {
+    let banderas = &forma.banderas;
+    let total = forma.puntos.len();
+    let p = |i: usize| forma.puntos[i].map(|v| v * e);
     let medio = |a: [f64; 2], b: [f64; 2]| [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0];
     let mut ini = 0;
-    for f in fines {
+    for &f in &forma.fines {
         if f < ini || f >= total {
             continue;
         }
@@ -313,7 +358,6 @@ fn simple(d: &[u8], n: usize, m: &[f64; 6], sal: &mut Contorno) -> Option<()> {
         }
         ini = f + 1;
     }
-    Some(())
 }
 
 /// Una Bézier cuadrática escrita como cúbica.

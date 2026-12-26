@@ -3,7 +3,13 @@
 Motor de PDF propio en Rust, sin dependencias. Compite en [pdf-arena](https://pdf-arena.com) y, compilado a
 WebAssembly, dibuja las páginas en Paper Reader. El contexto completo está en [`AGENTS.md`](AGENTS.md).
 
-Licencia MIT.
+Código bajo licencia MIT. Los recursos de terceros conservan sus propias licencias en
+[`crates/fuentes/datos`](crates/fuentes/datos). Las fuentes Foxit proceden de PDFium (BSD),
+Liberation Sans y BIZ UDGothic se distribuyen bajo la OFL 1.1 y el mapa UniJIS-UTF16-H incluye
+el aviso de Adobe. La sustituta japonesa se incluye solo en nativo para limitar la descarga web.
+El intérprete de instrucciones TrueType admite un subconjunto para colocar los trazos de glifos
+compuestos. Si el programa excede el presupuesto o usa instrucciones incompatibles, conserva
+el contorno original.
 
 ## Estructura
 

@@ -22,6 +22,8 @@ pub struct CMap {
     textos: Vec<(u32, u32, Vec<u16>)>,
     /// Dos bytes por código y el CID es el código.
     identidad: bool,
+    /// Tabla compartida de la colección Adobe-Japan1, con claves UTF-16BE.
+    japon: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -120,12 +122,15 @@ impl CMap {
         CMap { vertical, identidad: true, ..Default::default() }
     }
 
-    /// Uno predefinido por su nombre, si es de los que no necesitan tabla. El segundo valor dice si sus
+    /// Uno predefinido por su nombre, si se admite. El segundo valor dice si sus
     /// códigos son Unicode (UCS-2 o UTF-16) en vez de CIDs.
     pub fn predefinido(n: &str) -> Option<(CMap, bool)> {
         let vertical = n.ends_with("-V");
         if matches!(n, "Identity-H" | "Identity-V") {
             return Some((CMap::identidad(vertical), false));
+        }
+        if n == "UniJIS-UTF16-H" {
+            return Some((CMap { japon: true, ..Default::default() }, true));
         }
         (n.contains("UCS2") || n.contains("UTF16")).then(|| (CMap::identidad(vertical), true))
     }
@@ -212,6 +217,9 @@ impl CMap {
 
     /// El siguiente código de una cadena: (código, bytes que ocupa).
     pub fn siguiente(&self, s: &[u8]) -> (u32, usize) {
+        if self.japon && self.espacios.is_empty() {
+            return Self::unijis().siguiente(s);
+        }
         if self.espacios.is_empty() {
             let n = s.len().min(2);
             return (valor(&s[..n]), n);
@@ -233,6 +241,16 @@ impl CMap {
         (valor(&s[..n]), n)
     }
 
+    fn unijis() -> &'static Self {
+        static TABLA: std::sync::OnceLock<CMap> = std::sync::OnceLock::new();
+        TABLA.get_or_init(|| Self::leer(include_bytes!("../datos/UniJIS-UTF16-H"), None))
+    }
+
+    /// En estos mapas los CID sirven también para buscar métricas y glifos incrustados.
+    pub fn tiene_tabla_cid(&self) -> bool {
+        self.japon || !self.cids.is_empty()
+    }
+
     pub fn cid(&self, codigo: u32, bytes: usize) -> u32 {
         if self.identidad {
             return codigo;
@@ -240,6 +258,7 @@ impl CMap {
         let i = self.cids.partition_point(|r| (r.bytes as usize, r.a) <= (bytes, codigo));
         match i.checked_sub(1).map(|i| self.cids[i]) {
             Some(r) if r.bytes as usize == bytes && codigo <= r.b => r.cid.wrapping_add(codigo - r.a),
+            _ if self.japon => Self::unijis().cid(codigo, bytes),
             // Hay quien escribe los CIDs con `bfchar`.
             None if self.cids.is_empty() => {
                 let i = self.textos.partition_point(|r| r.0 <= codigo);
@@ -285,6 +304,17 @@ mod pruebas {
         assert_eq!((m.cid(0x41, 1), m.cid(0x8142, 2), m.cid(0x8141, 2)), (34, 700, 0));
         assert_eq!(m.texto(0x41).as_deref(), Some("A"));
         assert_eq!(m.texto(0x8141).as_deref(), Some("😀"));
+    }
+
+    #[test]
+    fn unijis_distingue_cid_y_unicode() {
+        let (m, unicode) = CMap::predefinido("UniJIS-UTF16-H").expect("CMap japonés");
+        assert!(unicode && m.tiene_tabla_cid());
+        assert_eq!(m.cid(0x5c, 2), 97);
+        assert_eq!(m.cid(0x3042, 2), 843);
+        assert_eq!(m.siguiente(&[0xd8, 0x2c, 0xdd, 0x32, 0, 65]), (0xd82cdd32, 4));
+        assert_eq!(m.cid(0xd82cdd32, 4), 12269);
+        assert_eq!(m.siguiente(&[0xd8, 0x2c, 0, 65]).1, 2);
     }
 
     #[test]
