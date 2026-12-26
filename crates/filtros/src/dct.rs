@@ -640,6 +640,15 @@ fn muestras_4(b: &[i16], q: &[u16; 64], sal: &mut [u8], paso: usize) {
     const B3: f32 = -0.384_088_88;
     const B5: f32 = 0.256_64;
     const B7: f32 = -0.037_328_92;
+    if b[1..] == [0; 63] {
+        // Mantener los dos redondeos de la transformada, incluso en los empates.
+        let dc = C0 * (b[0] as f32 * q[0] as f32);
+        let v = (C0 * dc + 128.5).clamp(0.0, 255.0) as u8;
+        for y in 0..4 {
+            sal[y * paso..][..4].fill(v);
+        }
+        return;
+    }
     let mut t = [[0.0f32; 8]; 4];
     for f in [0, 1, 2, 3, 5, 6, 7] {
         let off = 8 * f;
@@ -687,6 +696,15 @@ fn muestras_2(b: &[i16], q: &[u16; 64], sal: &mut [u8], paso: usize) {
     const K3: f32 = -0.112_497_03;
     const K5: f32 = 0.075_168_11;
     const K7: f32 = -0.063_724_45;
+    if b[1..] == [0; 63] {
+        // Mantener los dos redondeos de la transformada, incluso en los empates.
+        let dc = C0 * (b[0] as f32 * q[0] as f32);
+        let v = (C0 * dc + 128.5).clamp(0.0, 255.0) as u8;
+        for y in 0..2 {
+            sal[y * paso..][..2].fill(v);
+        }
+        return;
+    }
     let mut t = [[0.0f32; 8]; 2];
     for f in [0, 1, 3, 5, 7] {
         let off = 8 * f;
@@ -1114,10 +1132,7 @@ fn pintar_fila_mcu(
                     ycc_a_rgb(fy[x], fb[x], fr[x], p);
                 }
             } else if mitad_c {
-                for (x, p) in dst.as_chunks_mut::<3>().0.iter_mut().enumerate() {
-                    let cx = x >> 1;
-                    ycc_a_rgb(fy[x], fb[cx], fr[cx], p);
-                }
+                fila_croma_mitad(fy, fb, fr, dst);
             } else {
                 for (x, p) in dst.as_chunks_mut::<3>().0.iter_mut().enumerate() {
                     ycc_a_rgb(fy[x * c0.h / hm], fb[x * c1.h / hm], fr[x * c2.h / hm], p);
@@ -1153,6 +1168,27 @@ fn pintar_fila_mcu(
                 [p[0], p[1], p[2]] = if n == 4 { [255 - rgb[0], 255 - rgb[1], 255 - rgb[2]] } else { rgb };
             }
         }
+    }
+}
+
+/// En 4:2:2 y 4:2:0 cada pareja horizontal comparte la crominancia.
+/// Expandir por tandas permite vectorizar la misma conversión que en 4:4:4.
+fn fila_croma_mitad(fy: &[u8], fb: &[u8], fr: &[u8], dst: &mut [u8]) {
+    let (tandas, resto) = dst.as_chunks_mut::<96>();
+    let inicio = tandas.len() * 32;
+    for (i, tanda) in tandas.iter_mut().enumerate() {
+        let y = &fy[i * 32..][..32];
+        let cb = &fb[i * 16..][..16];
+        let cr = &fr[i * 16..][..16];
+        let azul: [u8; 32] = std::array::from_fn(|x| cb[x / 2]);
+        let rojo: [u8; 32] = std::array::from_fn(|x| cr[x / 2]);
+        for (x, p) in tanda.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+            ycc_a_rgb(y[x], azul[x], rojo[x], p);
+        }
+    }
+    for (i, p) in resto.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+        let x = inicio + i;
+        ycc_a_rgb(fy[x], fb[x / 2], fr[x / 2], p);
     }
 }
 
@@ -1223,6 +1259,40 @@ impl<O: Origen> Origen for Dct<O> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn croma_mitad_igual_que_conversion_pixel_a_pixel() {
+        let y: [u8; 129] = std::array::from_fn(|i| (i * 73) as u8);
+        let cb: [u8; 65] = std::array::from_fn(|i| (i * 53) as u8);
+        let cr: [u8; 65] = std::array::from_fn(|i| 255 - (i * 31) as u8);
+        for ancho in 1..=y.len() {
+            let mut salida = vec![0; ancho * 3];
+            let c = ancho.div_ceil(2);
+            fila_croma_mitad(&y[..ancho], &cb[..c], &cr[..c], &mut salida);
+            for (x, p) in salida.as_chunks::<3>().0.iter().enumerate() {
+                let mut esperado = [0; 3];
+                ycc_a_rgb(y[x], cb[x / 2], cr[x / 2], &mut esperado);
+                assert_eq!(*p, esperado, "ancho {ancho}, columna {x}");
+            }
+        }
+    }
+
+    #[test]
+    fn idct_constante_igual_que_dos_pasadas() {
+        for red in [1, 2] {
+            for dc in -1100..=1100 {
+                let mut b = [0; 64];
+                b[0] = dc;
+                let mut rapido = [42; 32];
+                let mut normal = rapido;
+                muestras(&b, &[1; 64], &mut rapido, 8, red);
+                // La frecuencia horizontal 4 se anula en ambas reducciones y fuerza la ruta general.
+                b[4] = 1;
+                muestras(&b, &[1; 64], &mut normal, 8, red);
+                assert_eq!(rapido, normal, "reducción {red}, DC {dc}");
+            }
+        }
+    }
 
     #[test]
     fn idct_reducida_igual_que_media_por_bloques() {
