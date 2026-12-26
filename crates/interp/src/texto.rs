@@ -16,6 +16,10 @@ const GLIFO_VACIO: u32 = u32::MAX - 1;
 const GLIFO_GRANDE: u32 = u32::MAX - 2;
 /// Lado máximo (en píxeles) de un glifo para entrar en la caché rasterizada.
 const TOPE_LADO_GLIFO: i64 = 64;
+/// Puntos acumulados en un operador de texto opaco antes de volcarlo por trozos.
+const TOPE_PUNTOS_TEXTO: usize = 65_536;
+/// Cota del solape en todo el operador, incluso si vuelve a un píxel ya visitado.
+const TOPE_SOLAPE_MOTA: f64 = 0.25 / 255.0;
 
 /// Aviso de texto que no se ve porque falta su fuente.
 pub const SIN_LETRA: &str = "letras de una fuente que no está en el fichero";
@@ -168,6 +172,7 @@ struct Escrito {
     primeros: Option<Caja>,
     /// Dos letras se montan: sus áreas no se suman, y hay que repetir el operador sin motas.
     montadas: bool,
+    solape: f64,
     /// Rango en `Lista::estampas` y caja acumulada de los glifos estampados en este operador.
     est_ini: u32,
     est_fin: u32,
@@ -196,17 +201,38 @@ impl Escrito {
         self.primeros = None;
         self.pos = (0.0, 0.0);
         (self.motear, self.caja, self.montadas) = (motear, None, false);
+        self.solape = 0.0;
     }
 
-    /// Apunta la caja de otro glifo. `false` si se monta con lo anterior.
+    /// Apunta la caja de otro glifo. `false` si se monta con lo anterior más allá del error admisible.
     fn suelta(&mut self, c: &Caja) -> bool {
         let Some(a) = &mut self.caja else {
             self.caja = Some(*c);
             return true;
         };
         let libre = c.x0 >= a.x1 || c.x1 <= a.x0 || c.y0 >= a.y1 || c.y1 <= a.y0;
+        if libre {
+            *a = a.unir(c);
+            return true;
+        }
+        let ov = a.cortar(c);
+        let area_ov = if ov.es_vacia() { 0.0 } else { ov.ancho() * ov.alto() };
         *a = a.unir(c);
-        libre
+        self.solape += area_ov;
+        self.solape <= TOPE_SOLAPE_MOTA
+    }
+
+    /// Añade una mota en un solo píxel, fusionando las consecutivas que caen en el mismo píxel.
+    fn agregar_mota(&mut self, caja: Caja, area: f64) {
+        if let Some((prev_c, prev_a)) = self.motas.last_mut()
+            && prev_c.x0.floor() == caja.x0.floor()
+            && prev_c.y0.floor() == caja.y0.floor()
+        {
+            *prev_c = prev_c.unir(&caja);
+            *prev_a = (*prev_a + area).min(1.0);
+        } else {
+            self.motas.push((caja, area.min(1.0)));
+        }
     }
 
     /// Añade un glifo al path. Si es simple y su caja (en el espacio de `pos`) no pisa la de ningún otro, lo marca: pintarlo así cuesta
@@ -555,11 +581,15 @@ impl Interprete<'_> {
         }
         t.terminar();
         let modo = self.estado.texto.modo;
-        if matches!(modo, 0 | 2 | 4 | 6) {
-            self.rellenar_path(t, Regla::NoNulo)?;
-        }
-        if matches!(modo, 1 | 2 | 5 | 6) {
-            self.trazar_path(t)?;
+        if matches!(modo, 2 | 6) && self.necesita_golpe() {
+            self.rellenar_y_trazar(t, Regla::NoNulo)?;
+        } else {
+            if matches!(modo, 0 | 2 | 4 | 6) {
+                self.rellenar_path(t, Regla::NoNulo)?;
+            }
+            if matches!(modo, 1 | 2 | 5 | 6) {
+                self.trazar_path(t)?;
+            }
         }
         if modo >= 4 {
             let r = self.fuentes.t.recorte.get_or_insert_with(Trayecto::new);
@@ -609,17 +639,15 @@ impl Interprete<'_> {
         let sube_f = base_lin.d * sube;
         let visible = self.estado.visible;
         let tam_px = base_f.a.hypot(base_f.b).max(base_f.c.hypot(base_f.d));
-        let estampable = ver
-            && modo == 0
-            && !t.motear
-            && tam_px >= 4.0
-            && tam_px <= TOPE_LADO_GLIFO as f64
+        let volcable = modo == 0
             && !self.destino.celda
+            && !self.destino.lista.golpe
             && self.estado.alfa_relleno >= 1.0
             && self.estado.relleno.patron.is_none()
             && self.estado.mezcla == Mezcla::Normal
             && self.estado.mascara.is_none()
             && !self.estado.relleno.espacio.es_nada();
+        let estampable = ver && !t.motear && volcable && tam_px >= 4.0 && tam_px <= TOPE_LADO_GLIFO as f64;
         if estampable {
             self.fuentes.sincronizar_lista(self.destino.lista.sello);
         }
@@ -736,7 +764,7 @@ impl Interprete<'_> {
                                     return;
                                 }
                                 if t.motear && en_un_pixel(&caja) && visible.contiene(&caja) {
-                                    t.motas.push((caja, g.area() * (m.a * m.d - m.b * m.c).abs()));
+                                    t.agregar_mota(caja, g.area() * (m.a * m.d - m.b * m.c).abs());
                                 } else {
                                     // Ahí las letras van derechas aunque la línea esté girada.
                                     let (ox, oy) = l.origen;
@@ -748,6 +776,18 @@ impl Interprete<'_> {
                         });
                         if montadas {
                             return Ok(());
+                        }
+                        if volcable && t.t.puntos.len() >= TOPE_PUNTOS_TEXTO {
+                            // La primera pasada aún puede repetirse si dos letras se pisan.
+                            // No dejar en la página tinta que no se pueda deshacer.
+                            if t.motear {
+                                t.montadas = true;
+                                return Ok(());
+                            }
+                            self.pintar_texto(&mut t.t)?;
+                            t.t.vaciar();
+                            t.ultimos.clear();
+                            t.primeros = None;
                         }
                     }
                 }

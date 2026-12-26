@@ -675,3 +675,35 @@ fn emitir(acc: &mut [f64], cob: &mut [f32], r: (usize, usize), w: usize, mut sal
         salida(r.1, Trecho::Liso(w - r.1, (s.abs() as f32).min(1.0)));
     }
 }
+
+#[cfg(test)]
+mod pruebas {
+    use super::*;
+
+    #[test]
+    fn triangulos_cruzados_conservan_el_area_al_repetir_el_contorno() {
+        let a = Punto::new(0.0, 0.0);
+        let b = Punto::new(1.0, 0.0);
+        let c = Punto::new(1.0, 1.0);
+        let d = Punto::new(0.0, 1.0);
+        // Ambos triángulos tienen área 1/2 y comparten el cuarto junto al lado derecho.
+        // Un número impar de copias conserva también la paridad en la fila densa.
+        for copias in [1, TOPE_FILA / 16 + 1] {
+            let mut esc = Escaner::default();
+            for _ in 0..copias {
+                esc.poligono([a, b, c].into_iter(), 1.0);
+                esc.poligono([d, b, c].into_iter(), 1.0);
+            }
+            for (regla, area) in [(Regla::NoNulo, 0.75), (Regla::ParImpar, 0.5)] {
+                let mut cobertura = 0.0;
+                esc.rellenar(1, 1, regla, false, |_, _, tramo| {
+                    cobertura = match tramo {
+                        Trecho::Varios(v) => v[0],
+                        Trecho::Liso(_, valor) => valor,
+                    };
+                });
+                assert_eq!(cobertura, area, "{copias} copias, {regla:?}");
+            }
+        }
+    }
+}

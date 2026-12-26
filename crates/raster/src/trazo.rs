@@ -169,8 +169,9 @@ impl Trazador<'_> {
 
     fn remate(&mut self, p: Punto, dir: Punto) {
         if self.pluma.remate == Remate::Redondo {
-            let n = Punto::new(dir.y * self.r, -dir.x * self.r);
-            self.arco(p, n, std::f64::consts::PI);
+            // Mismo sentido que `cortar_tira` (+1 en el interior) para que la unión no se anule al solaparse.
+            let n = Punto::new(-dir.y * self.r, dir.x * self.r);
+            self.arco(p, n, -std::f64::consts::PI);
             self.emitir();
         }
     }
@@ -189,7 +190,9 @@ impl Trazador<'_> {
         self.pieza.push(p);
         let redonda = suave || self.pluma.union == Union::Redonda;
         if redonda {
-            self.arco(p, n1, cruz.atan2(punto));
+            // En media vuelta (cruz == 0, punto < 0) el signo del arco tiene que seguir a `s`.
+            let ang = if s > 0.0 { cruz.abs().atan2(punto) } else { -cruz.abs().atan2(punto) };
+            self.arco(p, n1, ang);
         } else {
             self.pieza.push(mas(p, n1, 1.0));
             // 1/sen(φ/2) con φ el ángulo interior: cos del medio giro.
@@ -200,7 +203,7 @@ impl Trazador<'_> {
             }
             self.pieza.push(mas(p, n2, 1.0));
         }
-        if s < 0.0 {
+        if s > 0.0 {
             self.pieza.reverse();
         }
         self.emitir();
@@ -212,7 +215,7 @@ impl Trazador<'_> {
         if n == 1 {
             // Degenerado: solo se ve con remate redondo, y es un círculo (ISO 32000-1, 8.5.3.2).
             if self.pluma.remate == Remate::Redondo {
-                self.arco(pts[0], Punto::new(self.r, 0.0), std::f64::consts::TAU);
+                self.arco(pts[0], Punto::new(self.r, 0.0), -std::f64::consts::TAU);
                 self.pieza.pop();
                 self.emitir();
             }
@@ -350,29 +353,83 @@ impl Trazador<'_> {
         }
         let mut k = 0;
         let mut resto = self.pluma.fase.rem_euclid(periodo);
-        while resto >= g[k] {
+        if resto >= periodo {
+            resto = 0.0;
+        }
+        // Con `resto == 0`, un guion inicial de longitud 0 no se salta (con remate redondo dibuja un punto).
+        while resto > 0.0 && resto >= g[k] {
             resto -= g[k];
             k = (k + 1) % g.len();
         }
-        let mut queda = g[k] - resto; // lo que falta de este elemento
-        let mut on = k.is_multiple_of(2);
-        let empieza_on = on;
-        let mut act: Vec<(Punto, bool)> = Vec::new();
-        let mut primero: Option<Vec<(Punto, bool)>> = None;
-        let mut es_primero = true;
-        if on {
-            act.push((pts[0], suaves(0)));
+        struct Avance {
+            k: usize,
+            queda: f64,
+            on: bool,
+            empieza_on: bool,
+            es_primero: bool,
+            cerrado: bool,
+            act: Vec<(Punto, bool)>,
+            primero: Option<Vec<(Punto, bool)>>,
         }
+        let mut av = Avance {
+            k,
+            queda: g[k] - resto,
+            on: k.is_multiple_of(2),
+            empieza_on: k.is_multiple_of(2),
+            es_primero: true,
+            cerrado,
+            act: Vec::new(),
+            primero: None,
+        };
+        if av.on {
+            av.act.push((pts[0], suaves(0)));
+        }
+        let avanzar_fuera = |tz: &mut Self, av: &mut Avance, d: Punto, dist: f64, desde: Punto, hasta: Punto, suave_fin: bool| {
+            if dist < av.queda {
+                av.queda -= dist;
+                return;
+            }
+            if av.on && !av.act.is_empty() {
+                av.act.push((mas(desde, d, av.queda), false));
+                if av.es_primero && av.cerrado && av.empieza_on {
+                    av.primero = Some(std::mem::take(&mut av.act));
+                } else {
+                    tz.guion(&mut av.act);
+                }
+            }
+            av.es_primero = false;
+            // Una coordenada muy lejana puede tener menos precisión que el guion.
+            // Reducir primero evita redondear la fase al restársela a la distancia.
+            let mut r = (dist.rem_euclid(periodo) - av.queda).rem_euclid(periodo);
+            if r >= periodo {
+                r = 0.0;
+            }
+            av.on = !av.on;
+            av.k = (av.k + 1) % g.len();
+            while r > 0.0 && r >= g[av.k] {
+                r -= g[av.k];
+                av.on = !av.on;
+                av.k = (av.k + 1) % g.len();
+            }
+            av.queda = g[av.k] - r;
+            av.act.clear();
+            if av.on {
+                av.act.push((hasta, suave_fin));
+            }
+        };
         let margen = self.r * self.pluma.limite_inglete.clamp(1.5, 16.0);
         let tramos = if cerrado { n } else { n - 1 };
         for i in 0..tramos {
             let (a, b) = (pts[i], pts[if i + 1 == n { 0 } else { i + 1 }]);
             let (dx, dy) = (b.x - a.x, b.y - a.y);
             let l = largo(dx, dy);
+            if !l.is_finite() || l == 0.0 {
+                continue;
+            }
             let inv = 1.0 / l;
             let d = Punto::new(dx * inv, dy * inv);
-            let mut s = 0.0;
-            // Parte del tramo cerca de lo visible: lo demás se salta avanzando la fase.
+            // Parte del tramo cerca de lo visible: lo de fuera se salta en O(1) avanzando la fase,
+            // y lo visible se recorre con parámetro local para no perder precisión si `a` está lejísimos.
             let (mut va, mut vb) = (0.0, l);
             if !self.se_ve(a, b, margen) {
                 (va, vb) = (l, l);
@@ -383,70 +440,88 @@ impl Trazador<'_> {
                         let (t0, t1) = ((lo - o) / dd, (hi - o) / dd);
                         va = f64::max(va, t0.min(t1));
                         vb = f64::min(vb, t0.max(t1));
+                    } else if o < lo || o > hi {
+                        (va, vb) = (l, l);
                     }
                 }
                 if va >= vb {
                     (va, vb) = (l, l);
                 }
             }
-            let saltar = |hasta: f64, s: &mut f64, act: &mut Vec<(Punto, bool)>, on: bool| {
-                // Periodos enteros: ni la fase ni el elemento en curso cambian.
-                let m = ((hasta - *s) / periodo).floor() - 1.0;
-                if m >= 1.0 {
-                    *s += m * periodo;
-                    if on {
-                        act.clear();
-                        act.push((mas(a, d, *s), false));
+            let suave_fin = suaves((i + 1) % n);
+            if va >= vb {
+                if l < av.queda {
+                    av.queda -= l;
+                    if av.on {
+                        av.act.push((b, suave_fin));
                     }
-                }
-            };
-            if va > 0.0 {
-                let largo = va >= l;
-                saltar(if largo { l } else { va }, &mut s, &mut act, on);
-            }
-            while s + queda <= l {
-                s += queda;
-                let p = mas(a, d, s);
-                if on {
-                    act.push((p, false));
-                    if es_primero && cerrado && empieza_on {
-                        primero = Some(std::mem::take(&mut act));
-                    } else {
-                        self.guion(&mut act);
-                    }
-                    es_primero = false;
                 } else {
-                    act.clear();
-                    act.push((p, false));
-                    es_primero = false;
+                    avanzar_fuera(self, &mut av, d, l, a, b, suave_fin);
                 }
-                on = !on;
-                k = (k + 1) % g.len();
-                queda = g[k];
-                if s > vb {
-                    saltar(l, &mut s, &mut act, on);
-                    vb = f64::INFINITY;
-                }
+                continue;
             }
-            queda -= l - s;
-            if on {
-                act.push((b, suaves((i + 1) % n)));
+            let p_ini = if va > 0.0 {
+                let p_va = mas(a, d, va);
+                avanzar_fuera(self, &mut av, d, va, a, p_va, false);
+                p_va
+            } else {
+                a
+            };
+            let l_vis = vb - va;
+            let mut t = 0.0;
+            while t + av.queda <= l_vis {
+                let sig = t + av.queda;
+                if av.queda > 0.0 && sig == t {
+                    break;
+                }
+                t = sig;
+                let p = mas(p_ini, d, t);
+                if av.on {
+                    av.act.push((p, false));
+                    if av.es_primero && av.cerrado && av.empieza_on {
+                        av.primero = Some(std::mem::take(&mut av.act));
+                    } else {
+                        self.guion(&mut av.act);
+                    }
+                    av.es_primero = false;
+                } else {
+                    av.act.clear();
+                    av.act.push((p, false));
+                    av.es_primero = false;
+                }
+                av.on = !av.on;
+                av.k = (av.k + 1) % g.len();
+                av.queda = g[av.k];
+            }
+            av.queda -= l_vis - t;
+            let resto_seg = l - vb;
+            if resto_seg > 0.0 {
+                if resto_seg < av.queda {
+                    av.queda -= resto_seg;
+                    if av.on {
+                        av.act.push((b, suave_fin));
+                    }
+                } else {
+                    avanzar_fuera(self, &mut av, d, resto_seg, mas(p_ini, d, l_vis), b, suave_fin);
+                }
+            } else if av.on {
+                av.act.push((b, suave_fin));
             }
         }
         // En un subpath cerrado, el último guion sigue en el primero.
-        if let Some(p) = primero {
-            if on {
-                act.extend(p.into_iter().skip(1));
-                self.guion(&mut act);
+        if let Some(p) = av.primero {
+            if av.on {
+                av.act.extend(p.into_iter().skip(1));
+                self.guion(&mut av.act);
             } else {
                 let mut p = p;
                 self.guion(&mut p);
             }
-        } else if on {
-            if es_primero && cerrado {
+        } else if av.on {
+            if av.es_primero && cerrado {
                 return self.sub(pts, suaves, true); // un solo guion da toda la vuelta
             }
-            self.guion(&mut act);
+            self.guion(&mut av.act);
         }
     }
 

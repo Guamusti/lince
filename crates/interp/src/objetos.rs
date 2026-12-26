@@ -396,6 +396,29 @@ impl<'a> Interprete<'a> {
         })
     }
 
+    /// Rellena y traza un path como un solo objeto en un grupo knockout no aislado (ISO 32000-1, 11.7.4.4).
+    pub fn rellenar_y_trazar(&mut self, t: &Trayecto, regla: Regla) -> Resultado<()> {
+        if self.atado() {
+            return Ok(());
+        }
+        let e = &self.estado;
+        let margen = e.pluma.grosor.abs() * e.ctm.escala_max() * e.pluma.limite_inglete.max(1.5) + 1.0;
+        let zona = t.caja().crecer(margen).cortar(&e.visible);
+        let Some(marco) = enteros(&zona, self.destino.marco) else { return Ok(()) };
+        let mascara = self.mascara_en(&zona)?;
+        let mut e_grupo = self.estado.clone();
+        e_grupo.mascara = None;
+        e_grupo.visible = caja_de(marco);
+        e_grupo.recto = true;
+        let (d, r) = self.aparte(marco, e_grupo, |s| {
+            s.destino.lista.golpe = true;
+            s.rellenar_path(t, regla)?;
+            s.trazar_path(t)
+        })?;
+        r?;
+        self.poner_grupo(d, marco, 1.0, Mezcla::Normal, mascara, false, 1)
+    }
+
     /// Dibuja algo en un grupo con la fusión y la máscara vigentes.
     fn en_grupo(&mut self, c: &Caja, alfa: f32, f: impl FnOnce(&mut Self) -> Resultado<()>) -> Resultado<()> {
         if self.atado() {
@@ -544,7 +567,8 @@ impl<'a> Interprete<'a> {
                 let golpe = booleano(doc, g, b"K");
                 let suelto = !golpe && !self.destino.lista.golpe;
                 if normal && suelto && (sin_fondo || !aislado) {
-                    self.directo(f, ctm, &bbox)
+                    // Dentro de un grupo de transparencia, CA/ca/BM/SMask empiezan reiniciados (ISO 32000-1, 11.6.6).
+                    self.directo_con_estado(f, ctm, &bbox, true)
                 } else {
                     self.agrupado(f, clave, ctm, &bbox, &visible, (aislado, golpe))
                 }
@@ -573,7 +597,14 @@ impl<'a> Interprete<'a> {
     }
 
     pub fn directo(&mut self, f: &Flujo, ctm: Matriz, bbox: &Caja) -> Resultado<()> {
+        self.directo_con_estado(f, ctm, bbox, false)
+    }
+
+    fn directo_con_estado(&mut self, f: &Flujo, ctm: Matriz, bbox: &Caja, grupo: bool) -> Resultado<()> {
         self.guardar();
+        if grupo {
+            self.estado = Estado::limpio(&self.estado);
+        }
         self.estado.ctm = ctm;
         if *bbox != Caja::TODO {
             self.recortar(&cuadro(bbox, &ctm), Regla::NoNulo)?;

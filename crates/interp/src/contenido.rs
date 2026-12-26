@@ -581,6 +581,17 @@ impl<'a> Interprete<'a> {
         Ok(true)
     }
 
+    /// Si rellenar y trazar a la vez (`B`, `B*`, `b`, `b*`) necesita un grupo knockout (ISO 32000-1, 11.7.4.4).
+    pub fn necesita_golpe(&self) -> bool {
+        let e = &self.estado;
+        e.alfa_trazo < 1.0
+            || e.trazo.patron.is_some()
+            || e.mezcla != Mezcla::Normal
+            || e.mascara.is_some()
+            || self.destino.lista.golpe
+            || !e.pluma.guiones.is_empty()
+    }
+
     /// Termina el path en curso: lo rellena, lo traza y aplica el recorte pendiente.
     pub fn pintar(&mut self, relleno: Option<Regla>, trazo: bool) -> Resultado<()> {
         if let Cabecera::Espera = self.cabecera {
@@ -604,9 +615,15 @@ impl<'a> Interprete<'a> {
         self.trayecto.terminar();
         let mut t = std::mem::take(&mut self.trayecto);
         if let Some(r) = relleno {
-            self.rellenar_path(&t, r)?;
-        }
-        if trazo {
+            if trazo && self.necesita_golpe() {
+                self.rellenar_y_trazar(&t, r)?;
+            } else {
+                self.rellenar_path(&t, r)?;
+                if trazo {
+                    self.trazar_path(&t)?;
+                }
+            }
+        } else if trazo {
             self.trazar_path(&t)?;
         }
         if let Some(r) = self.recorte.take()

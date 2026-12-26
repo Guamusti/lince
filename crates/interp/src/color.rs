@@ -6,10 +6,21 @@ use funciones::{Clase, Funcion, Muestras, Programa, TOPE_DIM};
 use raster::Px;
 use sintaxis::{Dic, Documento, Objeto};
 
-/// Bytes de datos de una función o de una paleta.
-const TOPE_DATOS: usize = 256 << 20;
+/// Muestras totales (`f32`) acumuladas al cargar un árbol de funciones (evita explosiones en tipo 3 repetido).
+const TOPE_MUESTRAS_FUNCION: usize = 24 << 20;
+/// Bytes decodificados totales al cargar un árbol de funciones.
+const TOPE_DATOS_FUNCION: usize = 64 << 20;
+/// Nodos máximos en un árbol de funciones.
+const TOPE_NODOS_FUNCION: usize = 4096;
 /// Funciones o espacios unos dentro de otros.
 const TOPE_NIVEL: usize = 8;
+
+#[derive(Default)]
+struct PresupuestoFuncion {
+    muestras: usize,
+    datos: usize,
+    nodos: usize,
+}
 
 /// Los números de un array, o vacío.
 pub fn numeros(doc: &Documento, o: Option<&Objeto>) -> Vec<f64> {
@@ -31,15 +42,24 @@ pub fn booleano(doc: &Documento, d: &Dic, k: &[u8]) -> bool {
 
 /// Carga una función, o un array de ellas con las mismas entradas.
 pub fn cargar_funcion(doc: &Documento, o: &Objeto, nivel: usize) -> Option<Funcion> {
-    if nivel > TOPE_NIVEL {
+    let mut presupuesto = PresupuestoFuncion::default();
+    cargar_funcion_en(doc, o, nivel, &mut presupuesto)
+}
+
+fn cargar_funcion_en(doc: &Documento, o: &Objeto, nivel: usize, presupuesto: &mut PresupuestoFuncion) -> Option<Funcion> {
+    if nivel > TOPE_NIVEL || presupuesto.nodos >= TOPE_NODOS_FUNCION {
         return None;
     }
+    presupuesto.nodos += 1;
     let v = doc.resolver(o).ok()?;
     if let Some(a) = v.como_array() {
         if a.len() > TOPE_DIM {
             return None;
         }
-        let mut fs: Vec<Funcion> = a.iter().map(|x| cargar_funcion(doc, x, nivel + 1)).collect::<Option<_>>()?;
+        let mut fs: Vec<Funcion> = a
+            .iter()
+            .map(|x| cargar_funcion_en(doc, x, nivel + 1, presupuesto))
+            .collect::<Option<_>>()?;
         if fs.len() == 1 {
             return fs.pop();
         }
@@ -55,14 +75,24 @@ pub fn cargar_funcion(doc: &Documento, o: &Objeto, nivel: usize) -> Option<Funci
     if dominio.is_empty() || dominio.len() > TOPE_DIM || rango.len() > TOPE_DIM {
         return None;
     }
-    let datos = || match &*v {
-        Objeto::Flujo(f) => doc.decodificar_entero(f, TOPE_DATOS).ok(),
+    let datos = |presupuesto: &mut PresupuestoFuncion| match &*v {
+        Objeto::Flujo(f) => {
+            let tope = TOPE_DATOS_FUNCION.saturating_sub(presupuesto.datos);
+            let bytes = doc.decodificar_entero(f, tope).ok()?;
+            presupuesto.datos = presupuesto.datos.checked_add(bytes.len())?;
+            Some(bytes)
+        }
         _ => None,
     };
     let clase = match entero(doc, d, b"FunctionType")? {
         0 => {
             let tam: Vec<usize> = numeros(doc, d.get(b"Size")).iter().map(|&v| v.max(0.0) as usize).collect();
-            if tam.len() != dominio.len() || rango.is_empty() {
+            if tam.len() != dominio.len() || rango.is_empty() || tam.len() > 8 || tam.contains(&0) {
+                return None;
+            }
+            let n = tam.iter().try_fold(rango.len(), |a, &t| a.checked_mul(t))?;
+            presupuesto.muestras = presupuesto.muestras.checked_add(n)?;
+            if presupuesto.muestras > TOPE_MUESTRAS_FUNCION {
                 return None;
             }
             let mut cod = parejas(&numeros(doc, d.get(b"Encode")));
@@ -75,7 +105,7 @@ pub fn cargar_funcion(doc: &Documento, o: &Objeto, nivel: usize) -> Option<Funci
             }
             dec.truncate(rango.len());
             let bits = entero(doc, d, b"BitsPerSample")? as usize;
-            Clase::Muestras(Muestras::new(tam, bits, cod, &dec, &datos()?)?)
+            Clase::Muestras(Muestras::new(tam, bits, cod, &dec, &datos(presupuesto)?)?)
         }
         2 => {
             let o = |v: Vec<f64>, def| if v.is_empty() { vec![def] } else { v };
@@ -89,8 +119,11 @@ pub fn cargar_funcion(doc: &Documento, o: &Objeto, nivel: usize) -> Option<Funci
         }
         3 => {
             let fs = doc.resolver(d.get(b"Functions")?).ok()?;
-            let funciones: Vec<Funcion> =
-                fs.como_array()?.iter().map(|x| cargar_funcion(doc, x, nivel + 1)).collect::<Option<_>>()?;
+            let funciones: Vec<Funcion> = fs
+                .como_array()?
+                .iter()
+                .map(|x| cargar_funcion_en(doc, x, nivel + 1, presupuesto))
+                .collect::<Option<_>>()?;
             let limites = numeros(doc, d.get(b"Bounds"));
             let salidas = funciones.first()?.salidas();
             if limites.len() + 1 < funciones.len() || funciones.iter().any(|f| f.salidas() != salidas) {
@@ -102,7 +135,7 @@ pub fn cargar_funcion(doc: &Documento, o: &Objeto, nivel: usize) -> Option<Funci
             if rango.is_empty() {
                 return None;
             }
-            Clase::PostScript(Programa::new(&datos()?, &dominio, rango.len())?)
+            Clase::PostScript(Programa::new(&datos(presupuesto)?, &dominio, rango.len())?)
         }
         _ => return None,
     };

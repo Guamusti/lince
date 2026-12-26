@@ -14,7 +14,7 @@ fn pagina(grupo: &str, contenido: &str) -> Vec<u8> {
     let mut p = Pdf::new();
     let (cat, pags) = (p.reservar(), p.reservar());
     let marco = " /Type /XObject /Subtype /Form /BBox [0 0 100 100]";
-    let estados = "/ExtGState << /M << /ca 0.5 >> /X << /ca 0.5 /BM /Multiply >> /U << /ca 1 /BM /Normal >> >>";
+    let estados = "/ExtGState << /M << /ca 0.5 >> /X << /ca 0.5 /BM /Multiply >> /U << /ca 1 /BM /Normal >> /S << /CA 0.5 >> >>";
     let mosaico = p.flujo(
         " /Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 5 5] /XStep 5 /YStep 5 /Resources << >>",
         b"0 0.6 0 rg 0 0 5 5 re f 1 1 0 rg 1 1 2 2 re f",
@@ -44,6 +44,30 @@ fn iguales(que: &str, a: &[u8], b: &[u8]) {
 
 const FUERA: &str = "0 0 100 100 re 40 40 40 40 re W* n";
 const PRIMERO: &str = "0 0.5 0 rg 20 20 40 40 re f";
+
+#[test]
+fn el_trazo_translucido_sustituye_al_relleno() {
+    let estilo = "/S gs 1 0 0 rg 0 0 1 RG 10 w";
+    let separado = pagina("", &format!("{estilo} 25 25 50 50 re f 20 20 60 60 re S"));
+    for op in ["B", "B*", "b", "b*"] {
+        let junto = pagina("", &format!("{estilo} 20 20 60 60 re {op}"));
+        iguales(op, &junto, &separado);
+    }
+}
+
+#[test]
+fn los_remates_redondos_no_borran_un_trazo_superpuesto() {
+    let a = pagina("", "0 g 0 G 1 J 10 w 20 30 m 50 30 l 40 30 m 80 30 l S");
+    let b = pagina("", "0 G 1 J 10 w 20 30 m 80 30 l S");
+    iguales("remates", &a, &b);
+}
+
+#[test]
+fn los_guiones_lejanos_conservan_la_fase() {
+    let a = pagina("", "2 w [3 5] 0 d -10000000000000000 50 m 10000000000000000 50 l S");
+    let b = pagina("", "2 w [3 5] 0 d -16 50 m 112 50 l S");
+    iguales("fase", &a, &b);
+}
 
 /// `segundo` se pinta encima de `PRIMERO` y cubre el cuadrado de 40 a 80.
 fn borra(que: &str, segundo: &str) {
