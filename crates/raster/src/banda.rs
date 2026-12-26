@@ -2285,9 +2285,10 @@ pub struct RasterGlifo {
 }
 
 impl RasterGlifo {
-    /// Rasteriza `t` en `ancho × alto` píxeles (regla no nula). `None` si queda vacío.
-    pub fn rasterizar(&mut self, t: &crate::Trayecto, ancho: usize, alto: usize) -> Option<Box<[u8]>> {
+    /// Rasteriza `t` en `ancho × alto` píxeles (regla no nula). Si `vueltas != 0`, usa el camino simple `sumar()`.
+    pub fn rasterizar(&mut self, t: &crate::Trayecto, ancho: usize, alto: usize, vueltas: i8) -> Option<Box<[u8]>> {
         self.esc.limpiar();
+        self.esc.vueltas = vueltas as i32;
         let mut hay = false;
         let h = alto as f64;
         for (s, _) in t.subtrayectos() {

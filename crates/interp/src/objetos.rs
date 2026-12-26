@@ -1,6 +1,6 @@
 //! Lo que se pinta con recursos: formularios, grupos, máscaras suaves, imágenes, sombreados y patrones.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use filtros::{Origen, Propio};
@@ -51,6 +51,7 @@ pub struct Cache {
     /// Últimas mallas dibujadas: con qué matriz, marco y finura.
     mallas: Vec<MallaCache>,
     imagenes: HashMap<(Ref, bool, u32, usize, usize), Arc<Textura>>,
+    vistas_img: HashSet<Ref>,
     peso_imagenes: usize,
     /// Lo que dicen de sí mismos los JPEG.
     jpeg: HashMap<Ref, Option<Cabecera>>,
@@ -1057,7 +1058,10 @@ impl<'a> Interprete<'a> {
             });
             Textura { niveles: n.collect() }
         };
-        let reducir_directo = (recto || girado) && w * h > IMAGEN_CHICA && w as f64 >= pu && h as f64 >= pv;
+        let repetida_img = clave.is_some_and(|r| !self.cache.vistas_img.insert(r));
+        let reducir_directo = (recto || girado)
+            && ((w * h > IMAGEN_CHICA && w as f64 >= pu && h as f64 >= pv)
+                || (!repetida_img && w * h >= 1 << 20 && w as f64 >= pu * 1.5 && h as f64 >= pv * 1.5));
         if reducir_directo {
             // Derecha a la rejilla de la página (y transpuesta si viene girada, para copiar 1:1).
             let c = Caja::new(0.0, 0.0, 1.0, 1.0).por(&m_limpia);

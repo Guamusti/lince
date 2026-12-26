@@ -662,9 +662,9 @@ impl Interprete<'_> {
                             (m.c * 64.0).round() as i32,
                             (m.d * 64.0).round() as i32,
                         ];
-                        let (qx, qy) = ((m.e * 4.0).round() as i64, (m.f * 4.0).round() as i64);
+                        let (qx, qy) = ((m.e * 4.0).round() as i64, (m.f * 2.0).round() as i64);
                         let (px_x, fx) = (qx.div_euclid(4) as i32, qx.rem_euclid(4) as u8);
-                        let (px_y, fy) = (qy.div_euclid(4) as i32, qy.rem_euclid(4) as u8);
+                        let (px_y, fy) = (qy.div_euclid(2) as i32, qy.rem_euclid(2) as u8);
                         let clave_dir = (fid, lin, fy);
                         let en_directo = g < 256;
                         if en_directo && self.fuentes.clave_dir != clave_dir {
@@ -791,7 +791,7 @@ impl Interprete<'_> {
                 lin[2] as f64 / 64.0,
                 lin[3] as f64 / 64.0,
                 fx as f64 * 0.25,
-                fy as f64 * 0.25,
+                fy as f64 * 0.5,
             );
             let caja = Caja::new(x0, y0, x1, y1).por(&m_rel);
             let ox = caja.x0.floor() as i64;
@@ -808,7 +808,9 @@ impl Interprete<'_> {
             let m_ras = Matriz::new(m_rel.a, m_rel.b, m_rel.c, m_rel.d, m_rel.e - ox as f64, m_rel.f - oy as f64);
             contornear(&mut ras_t, gl, &m_ras);
             ras_t.terminar();
-            let Some(cob) = ras_g.rasterizar(&ras_t, w as usize, h as usize) else {
+            let v = gl.vueltas();
+            let vueltas = if v != 0 && m_rel.a * m_rel.d - m_rel.b * m_rel.c < 0.0 { -v } else { v };
+            let Some(cob) = ras_g.rasterizar(&ras_t, w as usize, h as usize, vueltas) else {
                 return ResGlifo::Vacio;
             };
             ResGlifo::Mascara(Arc::new(GlifoRaster { ox: ox as i16, oy: oy as i16, ancho: w as u16, alto: h as u16, cob }))
