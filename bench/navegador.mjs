@@ -16,6 +16,7 @@ const opcion = (n, d) => { const i = args.indexOf(n); return i < 0 ? d : args.sp
 const lado = Number(opcion("--lado", 1200));
 const capturas = opcion("--capturas", "");
 const carpeta = opcion("--carpeta", "");
+const wasm = opcion("--wasm", "");
 const movil = args.includes("--movil") && args.splice(args.indexOf("--movil"), 1).length > 0;
 const salida = args.shift();
 const lista = carpeta ? readdirSync(carpeta).filter((f) => f.endsWith(".pdf")).map((f) => join(carpeta, f)) : args;
@@ -35,6 +36,7 @@ async function nueva() {
     if (url.host === "banco.test") {
       if (url.pathname === "/") return ruta.fulfill({ contentType: "text/html", body: "<!doctype html>" });
       if (url.pathname.startsWith("/pdf/")) return dar(trabajos[Number(url.pathname.slice(5))].ruta);
+      if (wasm && url.pathname === "/lince.wasm") return dar(wasm);
       return dar(join(LECTOR, url.pathname));
     }
     if (url.host.startsWith("cdnjs")) return dar(join(NM, "pdfjs-dist/build", basename(url.pathname)));

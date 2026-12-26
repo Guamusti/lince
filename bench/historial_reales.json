@@ -333,6 +333,24 @@
    "lince": 609,
    "pdfium": 286,
    "mupdf": 101
+  },
+  "chrome": {
+   "pdfs": 334,
+   "comparados": 329,
+   "respaldo": 1,
+   "gana_lince": 305,
+   "motores": {
+    "lince": {
+     "mediana": 14.3,
+     "p95": 94.9,
+     "suma": 9.6
+    },
+    "pdfjs": {
+     "mediana": 34.5,
+     "p95": 179.1,
+     "suma": 21.9
+    }
+   }
   }
  }
 ]
