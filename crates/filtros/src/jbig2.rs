@@ -140,41 +140,83 @@ enum Linea {
     Oob,
 }
 
-/// (primer valor, bits del código, bits del desplazamiento, tipo) y el código que le toca.
-struct Tabla(Vec<(i32, u32, u32, Linea, u32)>);
+#[derive(Clone, Copy)]
+struct Entrada {
+    bajo: i32,
+    extra: u8,
+    tipo: Linea,
+}
+
+/// Tabla de Huffman canónica (anexo B): las entradas se agrupan por longitud de código
+/// para decodificar cada bit en O(1) sin recorrer toda la tabla.
+struct Tabla {
+    entradas: Vec<Entrada>,
+    /// Índice inicial en `entradas` de los códigos de longitud `l` (1..=32).
+    inicio: [usize; 33],
+    /// Número de códigos de longitud `l`.
+    cantidad: [usize; 33],
+    /// Primer código canónico de longitud `l` (en `u64` para evitar desbordamientos en largo 32).
+    primer_codigo: [u64; 33],
+    /// Longitud máxima presente en la tabla (0 si está vacía).
+    largo_max: u32,
+}
 
 impl Tabla {
     fn new(v: Vec<(i32, u32, u32, Linea)>) -> Tabla {
-        let mut v: Vec<_> = v.into_iter().map(|(a, b, c, d)| (a, b, c, d, 0)).collect();
-        let mut codigo = 0u32;
-        for largo in 1..=32 {
-            codigo = codigo.wrapping_shl(1);
-            for l in v.iter_mut().filter(|l| l.1 == largo) {
-                l.4 = codigo;
-                codigo = codigo.wrapping_add(1);
+        let mut cantidad = [0usize; 33];
+        for &(_, largo, _, _) in &v {
+            if (1..=32).contains(&largo) {
+                cantidad[largo as usize] += 1;
             }
         }
-        Tabla(v)
+        let mut inicio = [0usize; 33];
+        let mut primer_codigo = [0u64; 33];
+        let mut pos = 0usize;
+        let mut codigo = 0u64;
+        let mut largo_max = 0u32;
+        for l in 1..=32 {
+            codigo = codigo.saturating_mul(2);
+            inicio[l] = pos;
+            primer_codigo[l] = codigo;
+            let n = cantidad[l];
+            if n > 0 {
+                largo_max = l as u32;
+            }
+            pos += n;
+            codigo = codigo.saturating_add(n as u64);
+        }
+        let mut entradas = vec![Entrada { bajo: 0, extra: 0, tipo: Linea::Normal }; pos];
+        let mut cursor = inicio;
+        for (bajo, largo, extra, tipo) in v {
+            if (1..=32).contains(&largo) {
+                let idx = cursor[largo as usize];
+                entradas[idx] = Entrada { bajo, extra: extra.min(32) as u8, tipo };
+                cursor[largo as usize] = idx + 1;
+            }
+        }
+        Tabla { entradas, inicio, cantidad, primer_codigo, largo_max }
     }
 
     /// `None` si sale fuera de banda.
     fn leer(&self, l: &mut Lee) -> R<Option<i32>> {
-        let (mut c, mut n) = (0, 0);
-        loop {
-            c = c << 1 | l.bits(1)?;
-            n += 1;
-            if let Some(&(bajo, _, extra, tipo, _)) = self.0.iter().find(|t| t.1 == n && t.4 == c) {
-                let e = l.bits(extra)? as i32;
-                return Ok(match tipo {
-                    Linea::Normal => Some(bajo.wrapping_add(e)),
-                    Linea::Baja => Some(bajo.wrapping_sub(e)),
-                    Linea::Oob => None,
-                });
-            }
-            if n >= 32 {
-                return error("código de Huffman desconocido");
+        let mut c = 0u64;
+        for n in 1..=self.largo_max as usize {
+            c = c << 1 | l.bits(1)? as u64;
+            let cant = self.cantidad[n];
+            if cant > 0 {
+                let base = self.primer_codigo[n];
+                if c >= base && c - base < cant as u64 {
+                    let e = self.entradas[self.inicio[n] + (c - base) as usize];
+                    let extra = l.bits(e.extra as u32)? as i32;
+                    return Ok(match e.tipo {
+                        Linea::Normal => Some(e.bajo.wrapping_add(extra)),
+                        Linea::Baja => Some(e.bajo.wrapping_sub(extra)),
+                        Linea::Oob => None,
+                    });
+                }
             }
         }
+        error("código de Huffman desconocido")
     }
 
     /// Una tabla de un segmento de tablas (B.2).
@@ -1322,9 +1364,87 @@ mod tests {
     #[test]
     fn las_tablas_estandar_son_completas() {
         for n in 1..=15 {
-            let s: u64 = Tabla::estandar(n).0.iter().filter(|l| l.1 > 0).map(|l| 1u64 << (32 - l.1)).sum();
+            let t = Tabla::estandar(n);
+            let s: u64 = (1..=32).map(|l| (t.cantidad[l] as u64) << (32 - l)).sum();
             assert_eq!(s, 1 << 32, "B.{n}");
         }
+    }
+
+    #[test]
+    fn huffman_tabla_grande_es_canonica_y_rapida() {
+        // 2^18 símbolos con códigos de 18 bits: con búsqueda lineal serían miles de millones de iteraciones.
+        const N: usize = 1 << 18;
+        const BITS: u32 = 18;
+        const MUESTRAS: usize = 4096;
+        let tabla = Tabla::new((0..N as i32).map(|i| (i, BITS, 0, Linea::Normal)).collect());
+        let mut esperados = Vec::with_capacity(MUESTRAS);
+        let mut bytes = Vec::with_capacity((MUESTRAS * BITS as usize).div_ceil(8));
+        let (mut acum, mut usados) = (0u64, 0u32);
+        let mut x = 0x1234_5678u32;
+        for k in 0..MUESTRAS {
+            let id = match k {
+                0 => 0,
+                1 => (N - 1) as i32,
+                _ => {
+                    x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+                    (x & (N as u32 - 1)) as i32
+                }
+            };
+            esperados.push(id);
+            acum = (acum << BITS) | (id as u64);
+            usados += BITS;
+            while usados >= 8 {
+                usados -= 8;
+                bytes.push((acum >> usados) as u8);
+            }
+        }
+        if usados > 0 {
+            bytes.push((acum << (8 - usados)) as u8);
+        }
+        let mut l = Lee::new(&bytes);
+        for esperado in esperados {
+            assert_eq!(tabla.leer(&mut l).ok().flatten(), Some(esperado));
+        }
+    }
+
+    #[test]
+    fn huffman_canonico_rangos_y_limites() {
+        // Mezcla de longitudes (con un hueco de longitud 0 que debe ignorarse), rango bajo, OOB y código de 32 bits.
+        let t = Tabla::new(vec![
+            (10, 1, 2, Linea::Normal),    // código 0 + 2 bits -> 10..=13
+            (99, 0, 0, Linea::Normal),    // sin código (PREFLEN = 0)
+            (-1, 2, 3, Linea::Baja),      // código 10 + 3 bits -> -1 - e
+            (0, 3, 0, Linea::Oob),        // código 110 -> None
+            (1000, 32, 0, Linea::Normal), // código 1110...0 (0xe000_0000) -> 1000
+        ]);
+        // Secuencia de bits: 0_11 (13) | 10_101 (-6) | 110 (Oob) | 0xe000_0000 (1000).
+        let bits_todos: &[(u64, u32)] = &[(0b011, 3), (0b10101, 5), (0b110, 3), (0xe000_0000, 32)];
+        let mut bytes = Vec::new();
+        let (mut acum, mut usados) = (0u64, 0u32);
+        for &(val, n) in bits_todos {
+            for i in (0..n).rev() {
+                acum = (acum << 1) | ((val >> i) & 1);
+                usados += 1;
+                if usados == 8 {
+                    bytes.push(acum as u8);
+                    acum = 0;
+                    usados = 0;
+                }
+            }
+        }
+        if usados > 0 {
+            bytes.push((acum << (8 - usados)) as u8);
+        }
+        let mut l = Lee::new(&bytes);
+        assert_eq!(t.leer(&mut l).ok(), Some(Some(13)));
+        assert_eq!(t.leer(&mut l).ok(), Some(Some(-6)));
+        assert_eq!(t.leer(&mut l).ok(), Some(None));
+        assert_eq!(t.leer(&mut l).ok(), Some(Some(1000)));
+
+        // Tabla vacía devuelve error limpio.
+        let vacia = Tabla::new(vec![]);
+        let mut l_vacia = Lee::new(&[0u8; 8]);
+        assert!(vacia.leer(&mut l_vacia).is_err());
     }
 
     #[test]

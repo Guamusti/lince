@@ -48,7 +48,7 @@ pub struct Documento {
     reparada: OnceLock<Option<Xref>>,
     cifrado: Option<Cifrado>,
     cache: Mutex<HashMap<u32, Arc<Objeto>>>,
-    objstms: Mutex<HashMap<u32, Arc<ObjStm>>>,
+    objstms: Mutex<HashMap<u32, Option<Arc<ObjStm>>>>,
     paginas: OnceLock<Result<Vec<Pagina>, crate::Error>>,
     /// Fichas del árbol de páginas sacadas en paralelo (solo en documentos grandes): primero las de los object
     /// streams y, si no bastan, las de todos los objetos.
@@ -65,6 +65,56 @@ pub struct Documento {
 const TOPE_GLOBALES: usize = 1 << 26;
 /// Ficheros más grandes que esto no se recorren enteros para reparar su xref.
 const TOPE_REPARAR: u64 = 1 << 30;
+/// Límite de object streams anidados al resolver referencias de sus cabeceras.
+const TOPE_ANIDADO_OBJSTM: usize = 16;
+
+thread_local! {
+    /// Object streams cuya decodificación está en curso en este hilo, para cortar ciclos
+    /// (por ejemplo un `/N` o `/Length` guardado dentro del propio object stream).
+    static OBJSTM_EN_CURSO: std::cell::RefCell<Vec<(usize, u32)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+struct GuardiaObjStm {
+    clave: (usize, u32),
+}
+
+impl GuardiaObjStm {
+    fn entrar(doc: &Documento, stm: u32) -> Resultado<Self> {
+        let clave = (doc as *const Documento as usize, stm);
+        OBJSTM_EN_CURSO.with(|pila| {
+            let mut p = pila.borrow_mut();
+            if p.contains(&clave) {
+                return Err(error!("object stream {stm} cíclico"));
+            }
+            if p.len() >= TOPE_ANIDADO_OBJSTM {
+                return Err(error!("más de {TOPE_ANIDADO_OBJSTM} object streams anidados"));
+            }
+            p.push(clave);
+            Ok(Self { clave })
+        })
+    }
+}
+
+impl Drop for GuardiaObjStm {
+    fn drop(&mut self) {
+        OBJSTM_EN_CURSO.with(|pila| {
+            let mut p = pila.borrow_mut();
+            if let Some(i) = p.iter().rposition(|&c| c == self.clave) {
+                p.remove(i);
+            }
+        });
+    }
+}
+
+fn objstm_en_curso(doc: &Documento, stm: u32) -> bool {
+    let clave = (doc as *const Documento as usize, stm);
+    OBJSTM_EN_CURSO.with(|pila| pila.borrow().contains(&clave))
+}
+
+fn hay_objstm_en_curso(doc: &Documento) -> bool {
+    let ptr = doc as *const Documento as usize;
+    OBJSTM_EN_CURSO.with(|pila| pila.borrow().iter().any(|&(d, _)| d == ptr))
+}
 
 /// En el escaneo, bytes que se leen tras el último objeto de un tramo.
 const MARGEN_TRAMO: u64 = 64 << 10;
@@ -292,34 +342,34 @@ impl Documento {
         };
         if let Some(e) = doc.xref.trailer.get(b"Encrypt") {
             // Sus cadenas no van cifradas: se leen antes de tener la clave.
-            let e = doc.a_fondo(e, 0);
-            if let Some(d) = e.como_dic() {
-                let id = match doc.xref.trailer.get(b"ID").map(|o| doc.a_fondo(o, 0)) {
-                    Some(Objeto::Array(a)) => match a.first() {
-                        Some(Objeto::Cadena(s)) => s.clone(),
-                        _ => vec![],
-                    },
-                    _ => vec![],
-                };
-                doc.cifrado = Some(Cifrado::new(d, &id, clave)?);
+            let cifrado = if let Ok(v) = doc.resolver(e)
+                && let Some(d) = v.como_dic()
+            {
+                let id = doc
+                    .xref
+                    .trailer
+                    .get(b"ID")
+                    .and_then(|o| doc.resolver(o).ok())
+                    .and_then(|v| {
+                        let primero = v.como_array()?.first()?;
+                        match &*doc.resolver(primero).ok()? {
+                            Objeto::Cadena(s) => Some(s.clone()),
+                            _ => None,
+                        }
+                    })
+                    .unwrap_or_default();
+                Some(Cifrado::new(&doc, d, &id, clave)?)
+            } else {
+                None
+            };
+            if let Some(c) = cifrado {
+                doc.cifrado = Some(c);
                 // Lo ya leído sin descifrar no vale.
                 doc.cache = Mutex::default();
+                doc.objstms = Mutex::default();
             }
         }
         Ok(doc)
-    }
-
-    /// Un objeto con todas las referencias de dentro resueltas, hasta unos pocos niveles.
-    fn a_fondo(&self, o: &Objeto, nivel: usize) -> Objeto {
-        let Ok(v) = self.resolver(o) else { return Objeto::Nulo };
-        if nivel > 4 {
-            return Objeto::Nulo;
-        }
-        match &*v {
-            Objeto::Array(a) => Objeto::Array(a.iter().map(|x| self.a_fondo(x, nivel + 1)).collect()),
-            Objeto::Dic(d) => Objeto::Dic(Dic(d.0.iter().map(|(k, x)| (k.clone(), self.a_fondo(x, nivel + 1))).collect())),
-            o => o.clone(),
-        }
     }
 
     /// Un objeto que no está donde dice la xref: se busca por el fichero.
@@ -402,15 +452,19 @@ impl Documento {
         if let Some(o) = self.cache.lock().map_err(|_| error!("caché envenenada"))?.get(&r.num) {
             return Ok(o.clone());
         }
-        let o = match self.xref.get(r.num) {
-            None | Some(Entrada::Libre) => Objeto::Nulo,
-            Some(Entrada::EnUso { off }) => {
-                self.leer_objeto_en(off, r.num).or_else(|_| self.leer_reparado(r.num)).unwrap_or(Objeto::Nulo)
-            }
-            Some(Entrada::Comprimido { stm, idx }) => self.leer_comprimido(stm, idx, r.num).unwrap_or(Objeto::Nulo),
+        let (o, cacheable) = match self.xref.get(r.num) {
+            None | Some(Entrada::Libre) => (Objeto::Nulo, true),
+            Some(Entrada::EnUso { off }) => (
+                self.leer_objeto_en(off, r.num).or_else(|_| self.leer_reparado(r.num)).unwrap_or(Objeto::Nulo),
+                true,
+            ),
+            Some(Entrada::Comprimido { stm, idx }) => match self.leer_comprimido(stm, idx, r.num) {
+                Ok(o) => (o, true),
+                Err(_) => (Objeto::Nulo, !objstm_en_curso(self, stm)),
+            },
         };
         let o = Arc::new(o);
-        if cache == Cache::Si {
+        if cache == Cache::Si && cacheable {
             self.cache.lock().map_err(|_| error!("caché envenenada"))?.insert(r.num, o.clone());
         }
         Ok(o)
@@ -442,14 +496,25 @@ impl Documento {
 
     fn objstm(&self, stm: u32) -> Resultado<Arc<ObjStm>> {
         if let Some(s) = self.objstms.lock().map_err(|_| error!("caché envenenada"))?.get(&stm) {
-            return Ok(s.clone());
+            return s.clone().ok_or_else(|| error!("object stream {stm} no válido"));
         }
-        let s = Arc::new(self.decodificar_objstm(stm)?);
-        self.objstms.lock().map_err(|_| error!("caché envenenada"))?.insert(stm, s.clone());
-        Ok(s)
+        match self.decodificar_objstm(stm) {
+            Ok(s) => {
+                let s = Arc::new(s);
+                self.objstms.lock().map_err(|_| error!("caché envenenada"))?.insert(stm, Some(s.clone()));
+                Ok(s)
+            }
+            Err(e) => {
+                if !hay_objstm_en_curso(self) {
+                    self.objstms.lock().map_err(|_| error!("caché envenenada"))?.insert(stm, None);
+                }
+                Err(e)
+            }
+        }
     }
 
     fn decodificar_objstm(&self, stm: u32) -> Resultado<ObjStm> {
+        let _guardia = GuardiaObjStm::entrar(self, stm)?;
         // El object stream tiene que estar sin comprimir en el fichero (7.5.7).
         let Some(Entrada::EnUso { off }) = self.xref.get(stm) else {
             return Err(error!("el object stream {stm} no está en el fichero"));
@@ -557,7 +622,8 @@ impl Documento {
                     // Si ya estaba decodificado se aprovecha; si no, se decodifica sin guardarlo.
                     let ya = self.objstms.lock().ok().and_then(|c| c.get(stm).cloned());
                     let s = match ya {
-                        Some(s) => s,
+                        Some(Some(s)) => s,
+                        Some(None) => return,
                         None => match self.decodificar_objstm(*stm) {
                             Ok(s) => Arc::new(s),
                             Err(_) => return,
@@ -770,28 +836,33 @@ impl Documento {
         let filtro = resolver_todo(dic.get(b"Filter").or_else(|| dic.get(b"F")))?;
         let mut parms = resolver_todo(dic.get(b"DecodeParms").or_else(|| dic.get(b"DP")))?;
         // Los segmentos comunes de JBIG2 están en otro stream: el filtro los recibe ya leídos.
-        let dics = match &mut parms {
-            Some(Objeto::Array(a)) => a.as_mut_slice(),
-            Some(o) => std::slice::from_mut(o),
-            None => &mut [],
-        };
-        for d in dics {
-            let Objeto::Dic(d) = d else { continue };
-            let Some(g) = d.get(b"JBIG2Globals") else { continue };
-            let datos = match &*self.resolver(g)? {
-                Objeto::Flujo(f) => {
-                    // Unos globales que a su vez fueran JBIG2 podrían dar vueltas.
-                    let filtro = resolver_todo(f.dic.get(b"Filter"))?;
-                    let otra_vez = |o: &Objeto| o.es_nombre(b"JBIG2Decode");
-                    if filtro.is_some_and(|v| otra_vez(&v) || v.como_array().is_some_and(|a| a.iter().any(otra_vez))) {
-                        vec![]
-                    } else {
-                        self.decodificar_entero(f, TOPE_GLOBALES)?
-                    }
-                }
-                _ => vec![],
+        let tiene_jbig2 = filtro.as_ref().is_some_and(|v| {
+            v.es_nombre(b"JBIG2Decode") || v.como_array().is_some_and(|a| a.iter().any(|o| o.es_nombre(b"JBIG2Decode")))
+        });
+        if tiene_jbig2 {
+            let dics = match &mut parms {
+                Some(Objeto::Array(a)) => a.as_mut_slice(),
+                Some(o) => std::slice::from_mut(o),
+                None => &mut [],
             };
-            d.poner(crate::Nombre::new(b"JBIG2Globals"), Objeto::Cadena(datos));
+            for d in dics {
+                let Objeto::Dic(d) = d else { continue };
+                let Some(g) = d.get(b"JBIG2Globals") else { continue };
+                let datos = match &*self.resolver(g)? {
+                    Objeto::Flujo(f) => {
+                        // Unos globales que a su vez fueran JBIG2 podrían dar vueltas.
+                        let filtro = resolver_todo(f.dic.get(b"Filter"))?;
+                        let otra_vez = |o: &Objeto| o.es_nombre(b"JBIG2Decode");
+                        if filtro.is_some_and(|v| otra_vez(&v) || v.como_array().is_some_and(|a| a.iter().any(otra_vez))) {
+                            vec![]
+                        } else {
+                            self.decodificar_entero(f, TOPE_GLOBALES)?
+                        }
+                    }
+                    _ => vec![],
+                };
+                d.poner(crate::Nombre::new(b"JBIG2Globals"), Objeto::Cadena(datos));
+            }
         }
         let repartir = (self.ejecutor.hilos() >= 2).then(|| {
             let ej = self.ejecutor.clone();
@@ -866,5 +937,261 @@ impl Documento {
             Ok(v) => Ok(v),
             Err(e) => Err(e.clone()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::FuenteMemoria;
+
+    fn ensamblar(objetos: &[(u32, &[u8])], extra_trailer: &[u8]) -> Vec<u8> {
+        let mut out = b"%PDF-1.5\n".to_vec();
+        let max = objetos.iter().map(|&(n, _)| n).max().unwrap_or(0) as usize;
+        let mut offs = vec![None; max + 1];
+        for &(num, cuerpo) in objetos {
+            offs[num as usize] = Some(out.len());
+            out.extend_from_slice(format!("{num} 0 obj\n").as_bytes());
+            out.extend_from_slice(cuerpo);
+            out.extend_from_slice(b"\nendobj\n");
+        }
+        let xref = out.len();
+        out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", max + 1).as_bytes());
+        for off in &offs[1..] {
+            match off {
+                Some(o) => out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes()),
+                None => out.extend_from_slice(b"0000000000 65535 f \n"),
+            }
+        }
+        out.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R ", max + 1).as_bytes());
+        out.extend_from_slice(extra_trailer);
+        out.extend_from_slice(format!(">>\nstartxref\n{xref}\n%%EOF\n").as_bytes());
+        out
+    }
+
+    fn flujo_bruto(datos: &[u8], extra: &[u8]) -> Vec<u8> {
+        let mut v = Vec::new();
+        v.extend_from_slice(b"<< ");
+        v.extend_from_slice(extra);
+        v.extend_from_slice(format!("/Length {} >>\nstream\n", datos.len()).as_bytes());
+        v.extend_from_slice(datos);
+        v.extend_from_slice(b"\nendstream");
+        v
+    }
+
+    fn pdf_objstm(dentro: &[(u32, &[u8])], extra_dic: &[u8], sueltos: &[(u32, &[u8])]) -> Vec<u8> {
+        let mut out = b"%PDF-1.5\n".to_vec();
+        let mut cab = Vec::new();
+        let mut cuerpo = Vec::new();
+        for &(num, obj) in dentro {
+            cab.extend_from_slice(format!("{num} {} ", cuerpo.len()).as_bytes());
+            cuerpo.extend_from_slice(obj);
+            cuerpo.push(b' ');
+        }
+        let mut datos = cab.clone();
+        datos.extend_from_slice(&cuerpo);
+        let mut extra = format!("/Type /ObjStm /First {} ", cab.len()).into_bytes();
+        extra.extend_from_slice(extra_dic);
+        let pos_stm = out.len();
+        out.extend_from_slice(b"4 0 obj\n");
+        out.extend_from_slice(&flujo_bruto(&datos, &extra));
+        out.extend_from_slice(b"\nendobj\n");
+        let mut pos_sueltos = HashMap::new();
+        for &(num, obj) in sueltos {
+            pos_sueltos.insert(num, out.len());
+            out.extend_from_slice(format!("{num} 0 obj\n").as_bytes());
+            out.extend_from_slice(obj);
+            out.extend_from_slice(b"\nendobj\n");
+        }
+        let max_num = dentro
+            .iter()
+            .map(|&(n, _)| n)
+            .chain(sueltos.iter().map(|&(n, _)| n))
+            .chain([4u32])
+            .max()
+            .unwrap_or(4);
+        let xref_num = max_num + 1;
+        let pos_xref = out.len();
+        let mut filas = Vec::new();
+        let meter = |filas: &mut Vec<u8>, t: u8, a: u32, b: u8| {
+            filas.push(t);
+            filas.extend_from_slice(&a.to_be_bytes());
+            filas.push(b);
+        };
+        meter(&mut filas, 0, 0, 255);
+        for num in 1..=xref_num {
+            if num == 4 {
+                meter(&mut filas, 1, pos_stm as u32, 0);
+            } else if num == xref_num {
+                meter(&mut filas, 1, pos_xref as u32, 0);
+            } else if let Some(&p) = pos_sueltos.get(&num) {
+                meter(&mut filas, 1, p as u32, 0);
+            } else if let Some(idx) = dentro.iter().position(|&(n, _)| n == num) {
+                meter(&mut filas, 2, 4, idx as u8);
+            } else {
+                meter(&mut filas, 0, 0, 0);
+            }
+        }
+        out.extend_from_slice(format!("{xref_num} 0 obj\n").as_bytes());
+        out.extend_from_slice(&flujo_bruto(
+            &filas,
+            format!("/Type /XRef /Size {} /Root 1 0 R /W [1 4 1] ", xref_num + 1).as_bytes(),
+        ));
+        out.extend_from_slice(b"\nendobj\n");
+        out.extend_from_slice(format!("startxref\n{pos_xref}\n%%EOF\n").as_bytes());
+        out
+    }
+
+    #[test]
+    fn cifrado_abanico_no_explota() {
+        let abanico = |k: u32| -> Vec<u8> {
+            (0..1500).map(|i| format!("/K{i} {k} 0 R ")).collect::<String>().into_bytes()
+        };
+        let mut o5 = format!(
+            "<< /Filter /Standard /V 2 /R 3 /Length 128 /P -4 /O <{}> /U <{}> ",
+            "00".repeat(32),
+            "00".repeat(32)
+        )
+        .into_bytes();
+        o5.extend_from_slice(&abanico(6));
+        o5.extend_from_slice(b">>");
+        let o6 = [b"<< ".as_slice(), &abanico(7), b">>"].concat();
+        let o7 = [b"<< ".as_slice(), &abanico(8), b">>"].concat();
+        let pdf = ensamblar(
+            &[
+                (1, b"<< /Type /Catalog /Pages 2 0 R >>"),
+                (2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+                (3, b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>"),
+                (5, &o5),
+                (6, &o6),
+                (7, &o7),
+                (8, b"<< /A 1 >>"),
+            ],
+            b"/Encrypt 5 0 R /ID [<00><00>] ",
+        );
+        let r = Documento::abrir(Arc::new(FuenteMemoria(pdf)));
+        // Contraseña no válida con ceros: debe terminar al instante con error limpio.
+        assert!(r.is_err());
+    }
+
+    #[test]
+    fn objstm_propio_corta_recursion() {
+        let pdf = pdf_objstm(
+            &[
+                (1, b"<< /Type /Catalog /Pages 2 0 R >>"),
+                (2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+                (3, b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>"),
+                (6, b"4"),
+            ],
+            b"/N 6 0 R ",
+            &[],
+        );
+        let doc = Documento::abrir(Arc::new(FuenteMemoria(pdf))).expect("abre con xref válida");
+        assert!(doc.catalogo().is_err());
+        assert!(doc.paginas().is_err());
+    }
+
+    #[test]
+    fn objstm_valido_con_n_indirecto_fuera() {
+        let pdf = pdf_objstm(
+            &[
+                (1, b"<< /Type /Catalog /Pages 2 0 R >>"),
+                (2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+                (3, b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>"),
+            ],
+            b"/N 6 0 R ",
+            &[(6, b"3")],
+        );
+        let doc = Documento::abrir(Arc::new(FuenteMemoria(pdf))).expect("abre");
+        assert_eq!(doc.num_paginas().expect("paginas"), 1);
+    }
+
+    #[test]
+    fn objstm_ciclo_mutuo_corta_recursion() {
+        // Dos object streams (4 y 5) cuyos /N están uno dentro del otro (6 en 5, 7 en 4).
+        let mut out = b"%PDF-1.5\n".to_vec();
+        let s4 = b"1 0 7 35 << /Type /Catalog /Pages 2 0 R >> 2 ";
+        let pos4 = out.len();
+        out.extend_from_slice(b"4 0 obj\n");
+        out.extend_from_slice(&flujo_bruto(s4, b"/Type /ObjStm /First 9 /N 6 0 R "));
+        out.extend_from_slice(b"\nendobj\n");
+        let s5 = b"6 0 2 ";
+        let pos5 = out.len();
+        out.extend_from_slice(b"5 0 obj\n");
+        out.extend_from_slice(&flujo_bruto(s5, b"/Type /ObjStm /First 4 /N 7 0 R "));
+        out.extend_from_slice(b"\nendobj\n");
+        let pos8 = out.len();
+        let mut filas = Vec::new();
+        let meter = |filas: &mut Vec<u8>, t: u8, a: u32, b: u8| {
+            filas.push(t);
+            filas.extend_from_slice(&a.to_be_bytes());
+            filas.push(b);
+        };
+        meter(&mut filas, 0, 0, 255); // 0
+        meter(&mut filas, 2, 4, 0); // 1 en stm 4
+        meter(&mut filas, 0, 0, 0); // 2
+        meter(&mut filas, 0, 0, 0); // 3
+        meter(&mut filas, 1, pos4 as u32, 0); // 4
+        meter(&mut filas, 1, pos5 as u32, 0); // 5
+        meter(&mut filas, 2, 5, 0); // 6 en stm 5
+        meter(&mut filas, 2, 4, 1); // 7 en stm 4
+        meter(&mut filas, 1, pos8 as u32, 0); // 8
+        out.extend_from_slice(b"8 0 obj\n");
+        out.extend_from_slice(&flujo_bruto(&filas, b"/Type /XRef /Size 9 /Root 1 0 R /W [1 4 1] "));
+        out.extend_from_slice(b"\nendobj\n");
+        out.extend_from_slice(format!("startxref\n{pos8}\n%%EOF\n").as_bytes());
+        let doc = Documento::abrir(Arc::new(FuenteMemoria(out))).expect("abre");
+        assert!(doc.catalogo().is_err());
+    }
+
+    #[test]
+    fn objstm_length_propio_no_envenena_cache() {
+        // Object stream cuyo /Length es una referencia a un objeto dentro de sí mismo:
+        // debe caer a `buscar_endstream` y luego poder leer ese objeto sin devolver null.
+        let mut out = b"%PDF-1.5\n".to_vec();
+        let mut cuerpo = Vec::new();
+        let objs: [&[u8]; 4] = [
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>",
+            b"42",
+        ];
+        let mut cab_real = Vec::new();
+        for (num, obj) in [1u32, 2, 3, 6].into_iter().zip(objs) {
+            cab_real.extend_from_slice(format!("{num} {} ", cuerpo.len()).as_bytes());
+            cuerpo.extend_from_slice(obj);
+            cuerpo.push(b' ');
+        }
+        let mut datos = cab_real.clone();
+        datos.extend_from_slice(&cuerpo);
+        let pos4 = out.len();
+        out.extend_from_slice(b"4 0 obj\n<< /Type /ObjStm /N 4 /First ");
+        out.extend_from_slice(cab_real.len().to_string().as_bytes());
+        out.extend_from_slice(b" /Length 6 0 R >>\nstream\n");
+        out.extend_from_slice(&datos);
+        out.extend_from_slice(b"\nendstream\nendobj\n");
+        let pos7 = out.len();
+        let mut filas = Vec::new();
+        let meter = |filas: &mut Vec<u8>, t: u8, a: u32, b: u8| {
+            filas.push(t);
+            filas.extend_from_slice(&a.to_be_bytes());
+            filas.push(b);
+        };
+        meter(&mut filas, 0, 0, 255); // 0
+        meter(&mut filas, 2, 4, 0); // 1
+        meter(&mut filas, 2, 4, 1); // 2
+        meter(&mut filas, 2, 4, 2); // 3
+        meter(&mut filas, 1, pos4 as u32, 0); // 4
+        meter(&mut filas, 0, 0, 0); // 5
+        meter(&mut filas, 2, 4, 3); // 6
+        meter(&mut filas, 1, pos7 as u32, 0); // 7
+        out.extend_from_slice(b"7 0 obj\n");
+        out.extend_from_slice(&flujo_bruto(&filas, b"/Type /XRef /Size 8 /Root 1 0 R /W [1 4 1] "));
+        out.extend_from_slice(b"\nendobj\n");
+        out.extend_from_slice(format!("startxref\n{pos7}\n%%EOF\n").as_bytes());
+        let doc = Documento::abrir(Arc::new(FuenteMemoria(out))).expect("abre");
+        assert_eq!(doc.num_paginas().expect("paginas"), 1);
+        let v = doc.resolver(&Objeto::Ref(Ref { num: 6, generacion: 0 })).expect("resolver 6");
+        assert_eq!(v.como_entero(), Some(42));
     }
 }

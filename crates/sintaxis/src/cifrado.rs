@@ -3,7 +3,7 @@
 use filtros::{ErrorFiltro, Origen};
 
 use crate::resumen::{Aes, Rc4, md5, sha256, sha384, sha512};
-use crate::{Dic, Objeto, Ref, Resultado, error};
+use crate::{Dic, Documento, Objeto, Ref, Resultado, Valor, error};
 
 const RELLENO: [u8; 32] = [
     0x28, 0xbf, 0x4e, 0x5e, 0x4e, 0x75, 0x8a, 0x41, 0x64, 0x00, 0x4e, 0x56, 0xff, 0xfa, 0x01, 0x08, 0x2e, 0x2e, 0x00, 0xb6,
@@ -53,26 +53,46 @@ fn resumen(clave: &[u8], sal: &[u8], u: &[u8], r: i64) -> Vec<u8> {
     }
 }
 
+fn campo<'a>(doc: &'a Documento, dic: &'a Dic, k: &[u8]) -> Option<Valor<'a>> {
+    dic.get(k).and_then(|o| doc.resolver(o).ok())
+}
+
+fn bytes_cadena<'a>(v: &'a Valor<'_>) -> &'a [u8] {
+    match &**v {
+        Objeto::Cadena(s) => s.as_slice(),
+        _ => &[],
+    }
+}
+
 impl Cifrado {
-    /// `d`: el diccionario `/Encrypt`, con sus valores ya resueltos. `id`: la primera cadena de `/ID`.
-    pub fn new(d: &Dic, id: &[u8], contrasena: &[u8]) -> Resultado<Cifrado> {
-        let ent = |k: &[u8]| d.get(k).and_then(Objeto::como_entero);
-        if !d.get(b"Filter").is_none_or(|f| f.es_nombre(b"Standard")) {
+    /// `d`: el diccionario `/Encrypt` (sus claves se resuelven bajo demanda con `doc`).
+    /// `id`: la primera cadena de `/ID`.
+    pub fn new(doc: &Documento, d: &Dic, id: &[u8], contrasena: &[u8]) -> Resultado<Cifrado> {
+        let ent = |k: &[u8]| campo(doc, d, k).and_then(|v| v.como_entero());
+        if let Some(o) = d.get(b"Filter")
+            && !doc.resolver(o).is_ok_and(|f| f.es_nombre(b"Standard"))
+        {
             return Err(error!("cifrado que no es de contraseña"));
         }
         let (v, r) = (ent(b"V").unwrap_or(0), ent(b"R").unwrap_or(2));
-        let cadena = |k: &[u8]| match d.get(k) {
-            Some(Objeto::Cadena(s)) => Ok(s.as_slice()),
-            _ => Err(error!("/Encrypt sin /{}", String::from_utf8_lossy(k))),
+        let cadena = |k: &[u8]| -> Resultado<Valor<'_>> {
+            match campo(doc, d, k) {
+                Some(v) if matches!(&*v, Objeto::Cadena(_)) => Ok(v),
+                _ => Err(error!("/Encrypt sin /{}", String::from_utf8_lossy(k))),
+            }
         };
-        let cf = d.get(b"CF").and_then(Objeto::como_dic);
+        let cf = campo(doc, d, b"CF");
+        let cf_dic = cf.as_deref().and_then(Objeto::como_dic);
         let metodo = |k: &[u8]| -> Metodo {
             if v < 4 {
                 return Metodo::Rc4;
             }
-            let Some(n) = d.get(k).and_then(Objeto::como_nombre) else { return Metodo::Nada };
-            let f = cf.and_then(|c| c.get(n.bytes())).and_then(Objeto::como_dic);
-            match f.and_then(|f| f.get(b"CFM")).and_then(Objeto::como_nombre).map(|n| n.bytes()) {
+            let Some(n) = campo(doc, d, k) else { return Metodo::Nada };
+            let Some(n) = n.como_nombre() else { return Metodo::Nada };
+            let Some(f) = cf_dic.and_then(|c| campo(doc, c, n.bytes())) else { return Metodo::Nada };
+            let Some(f) = f.como_dic() else { return Metodo::Nada };
+            let Some(cfm) = campo(doc, f, b"CFM") else { return Metodo::Nada };
+            match cfm.como_nombre().map(|n| n.bytes()) {
                 Some(b"V2") => Metodo::Rc4,
                 Some(b"AESV2") => Metodo::Aes128,
                 Some(b"AESV3") => Metodo::Aes256,
@@ -81,12 +101,22 @@ impl Cifrado {
         };
         let (cadenas, streams) = (metodo(b"StrF"), metodo(b"StmF"));
         let clave = if r >= 5 {
-            clave_256(cadena(b"U")?, cadena(b"UE")?, cadena(b"O")?, cadena(b"OE")?, contrasena, r)
+            let (u, ue, o, oe) = (cadena(b"U")?, cadena(b"UE")?, cadena(b"O")?, cadena(b"OE")?);
+            clave_256(bytes_cadena(&u), bytes_cadena(&ue), bytes_cadena(&o), bytes_cadena(&oe), contrasena, r)
         } else {
             let bits = if v == 4 { 128 } else { ent(b"Length").unwrap_or(40) };
             let n = if v == 1 || r == 2 { 5 } else { (bits / 8).clamp(5, 16) as usize };
-            let metadatos = !matches!(d.get(b"EncryptMetadata"), Some(Objeto::Bool(false)));
-            let datos = Clasico { o: cadena(b"O")?, u: cadena(b"U")?, p: ent(b"P").unwrap_or(0) as u32, id, r, n, metadatos };
+            let metadatos = !matches!(campo(doc, d, b"EncryptMetadata").as_deref(), Some(Objeto::Bool(false)));
+            let (o, u) = (cadena(b"O")?, cadena(b"U")?);
+            let datos = Clasico {
+                o: bytes_cadena(&o),
+                u: bytes_cadena(&u),
+                p: ent(b"P").unwrap_or(0) as u32,
+                id,
+                r,
+                n,
+                metadatos,
+            };
             datos.clave(contrasena)
         };
         let clave = clave.ok_or_else(|| error!("el documento pide contraseña"))?;
