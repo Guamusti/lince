@@ -645,7 +645,13 @@ impl<'a> Banda<'a> {
             // Modo fino (`FINO × FINO`): cada píxel del glifo cubre un bloque `esc × esc`.
             let esc = m.a.round().max(1.0) as i32;
             let caja_esc = caja.por(m);
-            let Some(v) = self.dentro(&caja_esc) else { return };
+            let c_local = Caja::new(
+                caja_esc.x0 - self.x0 as f64,
+                caja_esc.y0 - self.y0 as f64,
+                caja_esc.x1 - self.x0 as f64,
+                caja_esc.y1 - self.y0 as f64,
+            );
+            let Some(v) = self.dentro(&c_local) else { return };
             let (vx0, vy0, vx1, vy1) = (v.0 as i32, v.1 as i32, v.2 as i32, v.3 as i32);
             let (ox_b, oy_b) = (self.x0 as i32, self.y0 as i32);
             for est in estampas {
@@ -691,7 +697,13 @@ impl<'a> Banda<'a> {
             }
             return;
         }
-        let Some(v) = self.dentro(caja) else { return };
+        let c_local = Caja::new(
+            caja.x0 - self.x0 as f64,
+            caja.y0 - self.y0 as f64,
+            caja.x1 - self.x0 as f64,
+            caja.y1 - self.y0 as f64,
+        );
+        let Some(v) = self.dentro(&c_local) else { return };
         let (vx0, vy0, vx1, vy1) = (v.0 as i32, v.1 as i32, v.2 as i32, v.3 as i32);
         let (ox_b, oy_b) = (self.x0 as i32, self.y0 as i32);
         for est in estampas {
@@ -2264,6 +2276,49 @@ pub fn pintar_en_factores(
     });
     drop(trozos);
     Some(sal)
+}
+
+/// Rasterizador reutilizable de glifos a máscara `0..=255` sin crear `Lista` ni `Escaner` por glifo.
+#[derive(Default)]
+pub struct RasterGlifo {
+    esc: Escaner,
+}
+
+impl RasterGlifo {
+    /// Rasteriza `t` en `ancho × alto` píxeles (regla no nula). `None` si queda vacío.
+    pub fn rasterizar(&mut self, t: &crate::Trayecto, ancho: usize, alto: usize) -> Option<Box<[u8]>> {
+        self.esc.limpiar();
+        let mut hay = false;
+        let h = alto as f64;
+        for (s, _) in t.subtrayectos() {
+            if s.len() >= 3 {
+                self.esc.poligono(s.iter().copied(), h);
+                hay = true;
+            }
+        }
+        if !hay {
+            return None;
+        }
+        let mut cob = vec![0u8; ancho * alto];
+        let mut algun = false;
+        self.esc.rellenar(ancho, alto, Regla::NoNulo, false, |f, x, c| match c {
+            Trecho::Varios(v) => {
+                for (d, &val) in cob[f * ancho + x..][..v.len()].iter_mut().zip(v) {
+                    let b = (val.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                    *d = b;
+                    algun |= b != 0;
+                }
+            }
+            Trecho::Liso(n, val) => {
+                let b = (val.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                if b != 0 {
+                    cob[f * ancho + x..][..n].fill(b);
+                    algun = true;
+                }
+            }
+        });
+        algun.then(|| cob.into_boxed_slice())
+    }
 }
 
 /// Aristas de un path cualquiera, para quien quiera su cobertura sin lista.

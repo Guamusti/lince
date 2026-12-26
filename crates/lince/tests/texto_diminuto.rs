@@ -58,3 +58,64 @@ fn letras_montadas_no_se_pintan_dos_veces() {
     // Girado 30 grados, las cajas se montan aunque las letras no.
     compara(&rejilla(0.2, 0.4, "0.866 0.5 -0.5 0.866", "(ala) Tj"));
 }
+
+#[test]
+fn glifos_cacheados_en_varias_bandas_igual_que_contornos() {
+    // Página de 160×160 (10 bandas de 16 filas): compara glifos estampados (alfa 1) contra contornos (alfa 0.9999).
+    let mut p_rap = Pdf::new();
+    let mut p_ref = Pdf::new();
+    let mut txt = String::from("BT /F 12 Tf\n");
+    for row in 0..8 {
+        let y = 10.0 + row as f64 * 18.0;
+        txt += &format!("1 0 0 1 8.3 {y:.2} Tm (Hola mundo 0123456789) Tj\n");
+    }
+    txt += "ET";
+    let hacer = |p: &mut Pdf, extra_gs: &str, prefijo: &str| -> Vec<u8> {
+        let cat = p.reservar();
+        let pags = p.reservar();
+        let f = p.obj("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>");
+        let gs = p.obj(extra_gs);
+        let c = p.flujo("", format!("{prefijo}\n{txt}").as_bytes());
+        let pag = p.obj(format!(
+            "<< /Type /Page /Parent {pags} 0 R /MediaBox [0 0 160 160] /Contents {c} 0 R /Resources << /Font << /F {f} 0 R >> /ExtGState << /G {gs} 0 R >> >> >>"
+        ));
+        p.poner(pags, format!("<< /Type /Pages /Kids [{pag} 0 R] /Count 1 >>"));
+        p.poner(cat, format!("<< /Type /Catalog /Pages {pags} 0 R >>"));
+        let d = Documento::abrir(Arc::new(FuenteMemoria(p.terminar(cat)))).expect("abrir");
+        d.dibujar(1, 160).expect("dibujar").rgb
+    };
+    let rap = hacer(&mut p_rap, "<< /ca 1.0 >>", "/G gs");
+    let ref_img = hacer(&mut p_ref, "<< /ca 0.999 >>", "/G gs");
+    // Comprobar que hay texto en la parte baja de la página (bandas > 0).
+    let oscuros_bajo = rap[160 * 80 * 3..].iter().filter(|&&v| v < 200).count();
+    assert!(oscuros_bajo > 200, "faltan glifos en bandas inferiores: {oscuros_bajo}");
+    let media: f64 = rap.iter().zip(&ref_img).map(|(a, b)| a.abs_diff(*b) as f64).sum::<f64>() / rap.len() as f64;
+    assert!(media < 3.0, "diferencia media demasiado alta: {media:.3}");
+    // En posiciones exactas de cuarto de píxel, la cobertura cuantizada a 8 bits coincide casi al píxel.
+    let mut p_ex1 = Pdf::new();
+    let mut p_ex2 = Pdf::new();
+    let mut exacto = String::from("BT /F 16 Tf\n");
+    for row in 0..8 {
+        let y = 10.25 + row as f64 * 18.5;
+        exacto += &format!("1 0 0 1 8.50 {y:.2} Tm (H) Tj\n");
+    }
+    exacto += "ET";
+    let hacer_ex = |p: &mut Pdf, extra_gs: &str| -> Vec<u8> {
+        let cat = p.reservar();
+        let pags = p.reservar();
+        let f = p.obj("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>");
+        let gs = p.obj(extra_gs);
+        let c = p.flujo("", format!("/G gs\n{exacto}").as_bytes());
+        let pag = p.obj(format!(
+            "<< /Type /Page /Parent {pags} 0 R /MediaBox [0 0 160 160] /Contents {c} 0 R /Resources << /Font << /F {f} 0 R >> /ExtGState << /G {gs} 0 R >> >> >>"
+        ));
+        p.poner(pags, format!("<< /Type /Pages /Kids [{pag} 0 R] /Count 1 >>"));
+        p.poner(cat, format!("<< /Type /Catalog /Pages {pags} 0 R >>"));
+        let d = Documento::abrir(Arc::new(FuenteMemoria(p.terminar(cat)))).expect("abrir");
+        d.dibujar(1, 160).expect("dibujar").rgb
+    };
+    let ex_rap = hacer_ex(&mut p_ex1, "<< /ca 1.0 >>");
+    let ex_ref = hacer_ex(&mut p_ex2, "<< /ca 0.999 >>");
+    let media_ex: f64 = ex_rap.iter().zip(&ex_ref).map(|(a, b)| a.abs_diff(*b) as f64).sum::<f64>() / ex_rap.len() as f64;
+    assert!(media_ex < 0.15, "diferencia en rejilla 1/4 px demasiado alta: {media_ex:.4}");
+}

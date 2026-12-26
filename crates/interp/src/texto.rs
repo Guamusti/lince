@@ -4,7 +4,7 @@ use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 use std::sync::Arc;
 
-use raster::{Caja, Estampa, GlifoRaster, Matriz, Menudo, Mezcla, Op, Regla, Tinta, Trayecto, cobertura_de};
+use raster::{Caja, Estampa, GlifoRaster, Matriz, Menudo, Mezcla, Op, RasterGlifo, Regla, Tinta, Trayecto};
 use sintaxis::{Nombre, Objeto, Resultado};
 
 use crate::contenido::{Interprete, es_regular, numero};
@@ -92,6 +92,7 @@ pub struct Fuentes<'a> {
     directo: Vec<u32>,
     locales: HashMap<ClaveGlifo, u32>,
     ras_t: Trayecto,
+    ras_g: RasterGlifo,
 }
 
 impl<'a> Fuentes<'a> {
@@ -115,6 +116,7 @@ impl<'a> Fuentes<'a> {
             directo: Vec::new(),
             locales: HashMap::new(),
             ras_t: Trayecto::new(),
+            ras_g: RasterGlifo::default(),
         }
     }
 
@@ -777,6 +779,7 @@ impl Interprete<'_> {
             };
         }
         let mut ras_t = std::mem::take(&mut self.fuentes.ras_t);
+        let mut ras_g = std::mem::take(&mut self.fuentes.ras_g);
         let res = f.con_glifo(gid, |gl| {
             if gl.c.segs.is_empty() {
                 return ResGlifo::Vacio;
@@ -805,14 +808,13 @@ impl Interprete<'_> {
             let m_ras = Matriz::new(m_rel.a, m_rel.b, m_rel.c, m_rel.d, m_rel.e - ox as f64, m_rel.f - oy as f64);
             contornear(&mut ras_t, gl, &m_ras);
             ras_t.terminar();
-            let cob_f = cobertura_de(&ras_t, w as usize, h as usize, Regla::NoNulo);
-            let cob: Box<[u8]> = cob_f.into_iter().map(|c| (c.clamp(0.0, 1.0) * 255.0 + 0.5) as u8).collect();
-            if cob.iter().all(|&c| c == 0) {
+            let Some(cob) = ras_g.rasterizar(&ras_t, w as usize, h as usize) else {
                 return ResGlifo::Vacio;
-            }
+            };
             ResGlifo::Mascara(Arc::new(GlifoRaster { ox: ox as i16, oy: oy as i16, ancho: w as u16, alto: h as u16, cob }))
         });
         self.fuentes.ras_t = ras_t;
+        self.fuentes.ras_g = ras_g;
         let res = res.unwrap_or(ResGlifo::Vacio);
         match &res {
             ResGlifo::Mascara(m) => self.fuentes.cache().glifos.guardar(ck, Some(m.clone())),
