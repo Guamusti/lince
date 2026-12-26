@@ -15,7 +15,7 @@ const NO_CACHEADO: u32 = u32::MAX;
 const GLIFO_VACIO: u32 = u32::MAX - 1;
 const GLIFO_GRANDE: u32 = u32::MAX - 2;
 /// Lado máximo (en píxeles) de un glifo para entrar en la caché rasterizada.
-const TOPE_LADO_GLIFO: i64 = 64;
+const TOPE_LADO_GLIFO: i64 = 160;
 /// Puntos acumulados en un operador de texto opaco antes de volcarlo por trozos.
 const TOPE_PUNTOS_TEXTO: usize = 65_536;
 /// Cota del solape en todo el operador, incluso si vuelve a un píxel ya visitado.

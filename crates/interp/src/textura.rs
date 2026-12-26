@@ -116,12 +116,12 @@ pub struct Colocada {
     pub suave: bool,
 }
 
-/// Los texeles que pisa cada píxel de una fila, seguidos.
+/// Los texeles que pisa cada píxel de una fila, seguidos, con pesos ya normalizados por píxel.
 struct Columnas {
     x0: usize,
     t: Vec<(u32, f32)>,
-    /// Dónde acaban en `t` los de cada píxel, y cuánto pesan entre todos.
-    fin: Vec<(u32, f32)>,
+    /// Dónde acaban en `t` los de cada píxel.
+    fin: Vec<u32>,
 }
 
 /// Columnas que se guardan como mucho; una imagen más ancha las calcula en cada fila.
@@ -140,10 +140,32 @@ impl Colocada {
     pub fn directa(t: Arc<Textura>, inv: Matriz) -> Colocada {
         Colocada { t, inv, columnas: OnceLock::new(), suave: false }
     }
+
+    /// Nivel de la pirámide para muestreo recto: conserva al menos 2–4 texeles/px en ambos ejes.
+    #[inline]
+    fn nivel_recto(&self) -> usize {
+        if self.t.niveles.len() <= 1 {
+            return 0;
+        }
+        let m = &self.inv;
+        let lado = m.a.abs().min(m.d.abs());
+        ((lado / 4.0).log2().ceil().max(0.0) as usize).min(self.t.niveles.len() - 1)
+    }
+
+    /// Nivel de la pirámide para muestreo girado 90°/270°.
+    #[inline]
+    fn nivel_girado(&self) -> usize {
+        if self.t.niveles.len() <= 1 {
+            return 0;
+        }
+        let m = &self.inv;
+        let lado = m.b.abs().min(m.c.abs());
+        ((lado / 4.0).log2().ceil().max(0.0) as usize).min(self.t.niveles.len() - 1)
+    }
 }
 
 /// Pasa a color sin premultiplicar.
-#[inline]
+#[inline(always)]
 fn suelto(s: Px, peso: f32) -> Px {
     if s[3] <= 0.0 || peso <= 0.0 {
         return [0.0; 4];
@@ -186,58 +208,82 @@ impl Pintor for Colocada {
         if self.suave {
             return self.bilineal(x0, y, sal);
         }
-        if self.t.niveles.len() == 1 {
-            if m.b == 0.0 && m.c == 0.0 {
-                if m.a == 1.0 && m.d == 1.0 && m.e.fract() == 0.0 && m.f.fract() == 0.0 {
-                    return self.copia_1a1(x0, y, sal);
-                }
-                return self.recta(x0, y, sal);
+        if m.b == 0.0 && m.c == 0.0 {
+            if m.a == 1.0 && m.d == 1.0 && m.e.fract() == 0.0 && m.f.fract() == 0.0 {
+                return self.copia_1a1(x0, y, sal);
             }
-            if m.a == 0.0 && m.d == 0.0 {
-                return self.recta_girada(x0, y, sal);
-            }
+            return self.recta(x0, y, sal);
         }
-        // Un nivel en el que el píxel no pise más de 4 texeles de lado, y 4 × 4 muestras.
-        let lado = m.a.hypot(m.b).max(m.c.hypot(m.d));
-        let k = ((lado / 4.0).log2().ceil().max(0.0) as usize).min(self.t.niveles.len() - 1);
-        let n = &self.t.niveles[k];
-        let e = 1.0 / (1u64 << k) as f64;
-        let (w, h) = (n.ancho as f64, n.alto as f64);
-        let mut pasos = [(0.0, 0.0); 16];
-        for (i, p) in pasos.iter_mut().enumerate() {
-            let q = m.vector(Punto::new((i % 4) as f64 * 0.25 + 0.125, (i / 4) as f64 * 0.25 + 0.125));
-            *p = (q.x * e, q.y * e);
+        if m.a == 0.0 && m.d == 0.0 {
+            return self.recta_girada(x0, y, sal);
         }
-        for (i, s) in sal.iter_mut().enumerate() {
-            let p = m.aplicar(Punto::new((x0 + i) as f64, y as f64));
-            let (px, py) = (p.x * e, p.y * e);
-            let mut c = [0.0f32; 4];
-            let mut hay = 0.0;
-            for (dx, dy) in pasos {
-                let (u, v) = (px + dx, py + dy);
-                if u >= 0.0 && v >= 0.0 && u < w && v < h {
-                    let t = n.en(u as usize, v as usize);
-                    hay += 1.0;
-                    for j in 0..4 {
-                        c[j] += t[j];
-                    }
-                }
-            }
-            *s = suelto(c, hay);
-        }
+        self.fila_4x4(x0, y, sal);
     }
+
     fn bloque(&self, x0: usize, y0: usize, ancho: usize, alto: usize, sal: &mut [Px]) {
         let m = &self.inv;
         if !self.suave
-            && self.t.niveles.len() == 1
             && m.b == 0.0
             && m.c == 0.0
             && !(m.a == 1.0 && m.d == 1.0 && m.e.fract() == 0.0 && m.f.fract() == 0.0)
         {
+            let k = self.nivel_recto();
+            let n = &self.t.niveles[k];
+            let esc = 1.0 / (1u64 << k) as f64;
+            let (md, mf) = (m.d * esc, m.f * esc);
             let mut filas = Vec::new();
             let mut junta = Vec::new();
+            let mut fila_prev: Option<u32> = None;
+            let mut vacia_prev = false;
             for f in 0..alto {
-                self.recta_con(x0, y0 + f, &mut sal[f * ancho..(f + 1) * ancho], &mut filas, &mut junta);
+                let y = y0 + f;
+                filas.clear();
+                pesos(md * y as f64 + mf, md * (y as f64 + 1.0) + mf, n.alto, &mut filas);
+                if filas.is_empty() {
+                    sal[f * ancho..(f + 1) * ancho].fill([0.0; 4]);
+                    fila_prev = None;
+                    vacia_prev = true;
+                    continue;
+                }
+                // Si la fila actual pisa únicamente la misma fila de texeles que la anterior,
+                // los pesos normalizados son idénticos (1.0): basta copiar la fila ya remuestreada.
+                if filas.len() == 1 && fila_prev == Some(filas[0].0) && f > 0 && !vacia_prev {
+                    let (ant, act) = sal.split_at_mut(f * ancho);
+                    act[..ancho].copy_from_slice(&ant[(f - 1) * ancho..]);
+                    continue;
+                }
+                vacia_prev = false;
+                fila_prev = if filas.len() == 1 { Some(filas[0].0) } else { None };
+                self.recta_con_filas(k, x0, &mut sal[f * ancho..(f + 1) * ancho], &filas, &mut junta);
+            }
+            return;
+        }
+        if !self.suave && m.a == 0.0 && m.d == 0.0 {
+            let k = self.nivel_girado();
+            let n = &self.t.niveles[k];
+            let esc = 1.0 / (1u64 << k) as f64;
+            let (mc, me) = (m.c * esc, m.e * esc);
+            let mut cols_u = Vec::new();
+            let mut prev_u: Option<u32> = None;
+            let mut vacia_prev = false;
+            for f in 0..alto {
+                let y = y0 + f;
+                cols_u.clear();
+                pesos(mc * y as f64 + me, mc * (y as f64 + 1.0) + me, n.ancho, &mut cols_u);
+                if cols_u.is_empty() {
+                    sal[f * ancho..(f + 1) * ancho].fill([0.0; 4]);
+                    prev_u = None;
+                    vacia_prev = true;
+                    continue;
+                }
+                if cols_u.len() == 1 && prev_u == Some(cols_u[0].0) && f > 0 && !vacia_prev {
+                    let (ant, act) = sal.split_at_mut(f * ancho);
+                    act[..ancho].copy_from_slice(&ant[(f - 1) * ancho..]);
+                    continue;
+                }
+                vacia_prev = false;
+                prev_u = if cols_u.len() == 1 { Some(cols_u[0].0) } else { None };
+                self.recta_girada_con(k, x0, &mut sal[f * ancho..(f + 1) * ancho], &mut cols_u);
             }
             return;
         }
@@ -248,6 +294,116 @@ impl Pintor for Colocada {
 }
 
 impl Colocada {
+    /// Un nivel en el que el píxel no pise más de 4 texeles de lado, y 4 × 4 muestras.
+    fn fila_4x4(&self, x0: usize, y: usize, sal: &mut [Px]) {
+        let m = &self.inv;
+        let lado = m.a.hypot(m.b).max(m.c.hypot(m.d));
+        let k = ((lado / 4.0).log2().ceil().max(0.0) as usize).min(self.t.niveles.len() - 1);
+        let n = &self.t.niveles[k];
+        match &n.t {
+            Texeles::Bytes(t) => self.muestrear_4x4(k, n.ancho, n.alto, x0, y, sal, |i| de_bytes(t[i])),
+            Texeles::Reales(t) => self.muestrear_4x4(k, n.ancho, n.alto, x0, y, sal, |i| t[i]),
+        }
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn muestrear_4x4(
+        &self,
+        k: usize,
+        ancho: usize,
+        alto: usize,
+        x0: usize,
+        y: usize,
+        sal: &mut [Px],
+        en: impl Fn(usize) -> Px,
+    ) {
+        let m = &self.inv;
+        let e = 1.0 / (1u64 << k) as f64;
+        let (w, h) = (ancho as f64, alto as f64);
+        let mut pasos = [(0.0f64, 0.0f64); 16];
+        let (mut min_dx, mut max_dx) = (f64::INFINITY, f64::NEG_INFINITY);
+        let (mut min_dy, mut max_dy) = (f64::INFINITY, f64::NEG_INFINITY);
+        for (i, p) in pasos.iter_mut().enumerate() {
+            let q = m.vector(Punto::new((i % 4) as f64 * 0.25 + 0.125, (i / 4) as f64 * 0.25 + 0.125));
+            let (dx, dy) = (q.x * e, q.y * e);
+            *p = (dx, dy);
+            min_dx = min_dx.min(dx);
+            max_dx = max_dx.max(dx);
+            min_dy = min_dy.min(dy);
+            max_dy = max_dy.max(dy);
+        }
+        let p0 = m.aplicar(Punto::new(x0 as f64, y as f64));
+        let (px0, py0) = (p0.x * e, p0.y * e);
+        let (dpx, dpy) = (m.a * e, m.b * e);
+
+        // Rango interior donde las 16 muestras caen seguro dentro de [0, w) × [0, h):
+        // sin comprobación de límites ni contador variable (`hay = 16.0` constante).
+        let dentro = if ancho < (1 << 30) && alto < (1 << 30) {
+            let ru = entre(px0 + min_dx, dpx, w - (max_dx - min_dx), sal.len());
+            let rv = entre(py0 + min_dy, dpy, h - (max_dy - min_dy), sal.len());
+            let ini = ru.start.max(rv.start);
+            ini..ru.end.min(rv.end).max(ini)
+        } else {
+            0..0
+        };
+
+        let borde = |i: usize| -> Px {
+            let px = px0 + dpx * i as f64;
+            let py = py0 + dpy * i as f64;
+            let mut c = [0.0f32; 4];
+            let mut hay = 0.0f32;
+            for (dx, dy) in pasos {
+                let (u, v) = (px + dx, py + dy);
+                if u >= 0.0 && v >= 0.0 && u < w && v < h {
+                    let t = en(v as usize * ancho + u as usize);
+                    hay += 1.0;
+                    c[0] += t[0];
+                    c[1] += t[1];
+                    c[2] += t[2];
+                    c[3] += t[3];
+                }
+            }
+            suelto(c, hay)
+        };
+
+        let (antes, resto) = sal.split_at_mut(dentro.start);
+        let (medio, fin) = resto.split_at_mut(dentro.len());
+        for (i, s) in antes.iter_mut().enumerate() {
+            *s = borde(i);
+        }
+        if !medio.is_empty() {
+            let fijo = |v: f64| (v * (1u64 << 32) as f64) as i64;
+            let pasos_fix: [(i64, i64); 16] = pasos.map(|(dx, dy)| (fijo(dx), fijo(dy)));
+            let (idpx, idpy) = (fijo(dpx), fijo(dpy));
+            let ini_f = dentro.start as f64;
+            let (mut px, mut py) = (fijo(px0 + dpx * ini_f), fijo(py0 + dpy * ini_f));
+            for s in medio {
+                let mut c = [0.0f32; 4];
+                for &(dx, dy) in &pasos_fix {
+                    let u = ((px + dx) >> 32) as usize;
+                    let v = ((py + dy) >> 32) as usize;
+                    let t = en(v * ancho + u);
+                    c[0] += t[0];
+                    c[1] += t[1];
+                    c[2] += t[2];
+                    c[3] += t[3];
+                }
+                *s = if c[3] <= 0.0 {
+                    [0.0; 4]
+                } else {
+                    let inv = 1.0 / c[3];
+                    [c[0] * inv, c[1] * inv, c[2] * inv, (c[3] * (1.0 / 16.0)).min(1.0)]
+                };
+                px += idpx;
+                py += idpy;
+            }
+        }
+        for (i, s) in fin.iter_mut().enumerate() {
+            *s = borde(dentro.end + i);
+        }
+    }
+
     /// Copia directa cuando la textura ya está en la rejilla exacta de la página (`m = trasladar`).
     fn copia_1a1(&self, x0: usize, y: usize, sal: &mut [Px]) {
         let n = &self.t.niveles[0];
@@ -360,14 +516,22 @@ impl Colocada {
         for i in 0..n {
             let x = (x0 + i) as f64;
             pesos(escala * x + origen, escala * (x + 1.0) + origen, tope, &mut t);
-            fin.push((t.len() as u32, t[ini..].iter().map(|t| t.1).sum()));
+            let ancho: f32 = t[ini..].iter().map(|t| t.1).sum();
+            if ancho > 0.0 {
+                let inv = 1.0 / ancho;
+                for item in &mut t[ini..] {
+                    item.1 *= inv;
+                }
+            }
+            fin.push(t.len() as u32);
             ini = t.len();
         }
         Columnas { x0, t, fin }
     }
 
-    fn columnas(&self, x0: usize, n: usize) -> Columnas {
-        self.columnas_eje(x0, n, self.inv.a, self.inv.e, self.t.niveles[0].ancho)
+    fn columnas_nivel(&self, k: usize, x0: usize, n: usize) -> Columnas {
+        let esc = 1.0 / (1u64 << k) as f64;
+        self.columnas_eje(x0, n, self.inv.a * esc, self.inv.e * esc, self.t.niveles[k].ancho)
     }
 
     fn todas_eje(&self, escala: f64, origen: f64, tope: usize) -> Option<Columnas> {
@@ -376,81 +540,172 @@ impl Colocada {
         (b > a && b - a <= TOPE_COLUMNAS).then(|| self.columnas_eje(a as usize, (b - a) as usize, escala, origen, tope))
     }
 
-    /// Las de todos los píxeles que toca la imagen.
-    fn todas(&self) -> Option<Columnas> {
-        self.todas_eje(self.inv.a, self.inv.e, self.t.niveles[0].ancho)
+    /// Las de todos los píxeles que toca la imagen en el nivel `k`.
+    fn todas_nivel(&self, k: usize) -> Option<Columnas> {
+        let esc = 1.0 / (1u64 << k) as f64;
+        self.todas_eje(self.inv.a * esc, self.inv.e * esc, self.t.niveles[k].ancho)
     }
 
     /// Girada 90° o 270° (`m.a == 0 && m.d == 0`): área exacta separable, intercambiando ejes `u ↔ v`.
     fn recta_girada(&self, x0: usize, y: usize, sal: &mut [Px]) {
-        let n = &self.t.niveles[0];
+        let k = self.nivel_girado();
+        let n = &self.t.niveles[k];
         let m = &self.inv;
-        sal.fill([0.0; 4]);
+        let esc = 1.0 / (1u64 << k) as f64;
         let mut cols_u = Vec::new();
-        pesos(m.c * y as f64 + m.e, m.c * (y as f64 + 1.0) + m.e, n.ancho, &mut cols_u);
+        pesos(m.c * esc * y as f64 + m.e * esc, m.c * esc * (y as f64 + 1.0) + m.e * esc, n.ancho, &mut cols_u);
         if cols_u.is_empty() {
+            sal.fill([0.0; 4]);
             return;
         }
+        self.recta_girada_con(k, x0, sal, &mut cols_u);
+    }
+
+    fn recta_girada_con(&self, k: usize, x0: usize, sal: &mut [Px], cols_u: &mut [(u32, f32)]) {
+        let n = &self.t.niveles[k];
+        let m = &self.inv;
+        let esc = 1.0 / (1u64 << k) as f64;
         let alto_u: f32 = cols_u.iter().map(|c| c.1).sum();
+        let inv_u = 1.0 / alto_u;
+        for c in cols_u.iter_mut() {
+            c.1 *= inv_u;
+        }
         let suya;
-        let (c, sal) = match self.columnas.get_or_init(|| self.todas_eje(m.b, m.f, n.alto)) {
+        let (c, sal) = match self.columnas.get_or_init(|| self.todas_eje(m.b * esc, m.f * esc, n.alto)) {
             Some(c) => {
                 let desde = c.x0.saturating_sub(x0).min(sal.len());
                 let hasta = (c.x0 + c.fin.len()).saturating_sub(x0).clamp(desde, sal.len());
+                sal[..desde].fill([0.0; 4]);
+                sal[hasta..].fill([0.0; 4]);
                 (c, &mut sal[desde..hasta])
             }
             None => {
-                suya = self.columnas_eje(x0, sal.len(), m.b, m.f, n.alto);
+                suya = self.columnas_eje(x0, sal.len(), m.b * esc, m.f * esc, n.alto);
                 (&suya, sal)
             }
         };
+        if sal.is_empty() {
+            return;
+        }
         let i0 = x0.saturating_sub(c.x0);
         let fin = &c.fin[i0..][..sal.len()];
-        let ini = if i0 > 0 { c.fin[i0 - 1].0 as usize } else { 0 };
-        let tv = &c.t[ini..fin.last().map_or(ini, |f| f.0 as usize)];
+        let ini = if i0 > 0 { c.fin[i0 - 1] as usize } else { 0 };
+        let tv = &c.t[ini..fin.last().map_or(ini, |&f| f as usize)];
         let mut desde = ini;
         match &n.t {
             Texeles::Bytes(tex) => {
                 const K: f32 = 1.0 / 255.0;
-                for (s, &(f, ancho_v)) in sal.iter_mut().zip(fin) {
+                if cols_u.len() == 1 {
+                    let u = cols_u[0].0 as usize;
+                    let paso = n.ancho;
+                    for (s, &f) in sal.iter_mut().zip(fin) {
+                        let f = f as usize;
+                        let cuantos = f - desde;
+                        if cuantos == 1 {
+                            let v = tv[desde - ini].0 as usize;
+                            let p = tex[v * paso + u];
+                            *s = if p[3] == 0 {
+                                [0.0; 4]
+                            } else {
+                                [p[0] as f32 * K, p[1] as f32 * K, p[2] as f32 * K, p[3] as f32 * K]
+                            };
+                        } else if cuantos == 2 {
+                            let (v0, pv0) = tv[desde - ini];
+                            let (v1, pv1) = tv[desde - ini + 1];
+                            let p0 = tex[v0 as usize * paso + u];
+                            let p1 = tex[v1 as usize * paso + u];
+                            if p0[3] == 255 && p1[3] == 255 {
+                                *s = [
+                                    (p0[0] as f32 * pv0 + p1[0] as f32 * pv1) * K,
+                                    (p0[1] as f32 * pv0 + p1[1] as f32 * pv1) * K,
+                                    (p0[2] as f32 * pv0 + p1[2] as f32 * pv1) * K,
+                                    1.0,
+                                ];
+                            } else {
+                                let a0 = p0[3] as f32 * K * pv0;
+                                let a1 = p1[3] as f32 * K * pv1;
+                                let sum = [
+                                    (p0[0] as f32 * a0 + p1[0] as f32 * a1) * K,
+                                    (p0[1] as f32 * a0 + p1[1] as f32 * a1) * K,
+                                    (p0[2] as f32 * a0 + p1[2] as f32 * a1) * K,
+                                    a0 + a1,
+                                ];
+                                *s = suelto(sum, 1.0);
+                            }
+                        } else if cuantos == 0 {
+                            *s = [0.0; 4];
+                        } else {
+                            let mut sum = [0.0f32; 4];
+                            let mut a_and = 255u8;
+                            for &(v, pv) in &tv[desde - ini..f - ini] {
+                                let p = tex[v as usize * paso + u];
+                                a_and &= p[3];
+                                let a = p[3] as f32 * K * pv;
+                                sum[0] += p[0] as f32 * K * a;
+                                sum[1] += p[1] as f32 * K * a;
+                                sum[2] += p[2] as f32 * K * a;
+                                sum[3] += a;
+                            }
+                            *s = if a_and == 255 { [sum[0], sum[1], sum[2], 1.0] } else { suelto(sum, 1.0) };
+                        }
+                        desde = f;
+                    }
+                    return;
+                }
+                for (s, &f) in sal.iter_mut().zip(fin) {
+                    let f = f as usize;
+                    if f == desde {
+                        *s = [0.0; 4];
+                        continue;
+                    }
                     let mut sum = [0.0f32; 4];
-                    for &(v, pv) in &tv[desde - ini..f as usize - ini] {
+                    let mut a_and = 255u8;
+                    for &(v, pv) in &tv[desde - ini..f - ini] {
                         let base = v as usize * n.ancho;
                         let mut fu = [0.0f32; 4];
-                        for &(u, pu) in &cols_u {
+                        for &(u, pu) in cols_u.iter() {
                             let p = tex[base + u as usize];
+                            a_and &= p[3];
                             let a = p[3] as f32 * K * pu;
                             fu[0] += p[0] as f32 * K * a;
                             fu[1] += p[1] as f32 * K * a;
                             fu[2] += p[2] as f32 * K * a;
                             fu[3] += a;
                         }
-                        for k in 0..4 {
-                            sum[k] += fu[k] * pv;
-                        }
+                        sum[0] += fu[0] * pv;
+                        sum[1] += fu[1] * pv;
+                        sum[2] += fu[2] * pv;
+                        sum[3] += fu[3] * pv;
                     }
-                    *s = suelto(sum, ancho_v * alto_u);
-                    desde = f as usize;
+                    *s = if a_and == 255 { [sum[0], sum[1], sum[2], 1.0] } else { suelto(sum, 1.0) };
+                    desde = f;
                 }
             }
             Texeles::Reales(tex) => {
-                for (s, &(f, ancho_v)) in sal.iter_mut().zip(fin) {
+                for (s, &f) in sal.iter_mut().zip(fin) {
+                    let f = f as usize;
+                    if f == desde {
+                        *s = [0.0; 4];
+                        continue;
+                    }
                     let mut sum = [0.0f32; 4];
-                    for &(v, pv) in &tv[desde - ini..f as usize - ini] {
+                    for &(v, pv) in &tv[desde - ini..f - ini] {
                         let base = v as usize * n.ancho;
                         let mut fu = [0.0f32; 4];
-                        for &(u, pu) in &cols_u {
+                        for &(u, pu) in cols_u.iter() {
                             let p = tex[base + u as usize];
-                            for k in 0..4 {
-                                fu[k] += p[k] * pu;
-                            }
+                            fu[0] += p[0] * pu;
+                            fu[1] += p[1] * pu;
+                            fu[2] += p[2] * pu;
+                            fu[3] += p[3] * pu;
                         }
-                        for k in 0..4 {
-                            sum[k] += fu[k] * pv;
-                        }
+                        sum[0] += fu[0] * pv;
+                        sum[1] += fu[1] * pv;
+                        sum[2] += fu[2] * pv;
+                        sum[3] += fu[3] * pv;
                     }
-                    *s = suelto(sum, ancho_v * alto_u);
-                    desde = f as usize;
+                    *s = suelto(sum, 1.0);
+                    desde = f;
                 }
             }
         }
@@ -459,77 +714,187 @@ impl Colocada {
     /// Sin giro: área exacta, por ejes separados. Primero se juntan las filas de texeles que pisa la de
     /// píxeles, y luego las columnas de cada píxel.
     fn recta(&self, x0: usize, y: usize, sal: &mut [Px]) {
+        let k = self.nivel_recto();
+        let n = &self.t.niveles[k];
+        let m = &self.inv;
+        let esc = 1.0 / (1u64 << k) as f64;
         let mut filas = Vec::new();
+        pesos(m.d * esc * y as f64 + m.f * esc, m.d * esc * (y as f64 + 1.0) + m.f * esc, n.alto, &mut filas);
+        if filas.is_empty() {
+            sal.fill([0.0; 4]);
+            return;
+        }
         let mut junta = Vec::new();
-        self.recta_con(x0, y, sal, &mut filas, &mut junta);
+        self.recta_con_filas(k, x0, sal, &filas, &mut junta);
     }
 
-    fn recta_con(
+    fn recta_con_filas(
         &self,
+        k: usize,
         x0: usize,
-        y: usize,
         sal: &mut [Px],
-        filas: &mut Vec<(u32, f32)>,
+        filas: &[(u32, f32)],
         junta: &mut Vec<[f32; 4]>,
     ) {
-        let n = &self.t.niveles[0];
-        let m = &self.inv;
-        sal.fill([0.0; 4]);
-        filas.clear();
-        pesos(m.d * y as f64 + m.f, m.d * (y as f64 + 1.0) + m.f, n.alto, filas);
+        let n = &self.t.niveles[k];
         let suya;
-        let (c, sal) = match self.columnas.get_or_init(|| self.todas()) {
+        let (c, sal) = match self.columnas.get_or_init(|| self.todas_nivel(k)) {
             Some(c) => {
-                // Fuera de la imagen no hay nada que pintar.
+                // Solo se limpian los márgenes fuera de la imagen; el rango activo se sobrescribe entero.
                 let desde = c.x0.saturating_sub(x0).min(sal.len());
                 let hasta = (c.x0 + c.fin.len()).saturating_sub(x0).clamp(desde, sal.len());
+                sal[..desde].fill([0.0; 4]);
+                sal[hasta..].fill([0.0; 4]);
                 (c, &mut sal[desde..hasta])
             }
             None => {
-                suya = self.columnas(x0, sal.len());
+                suya = self.columnas_nivel(k, x0, sal.len());
                 (&suya, sal)
             }
         };
+        if sal.is_empty() {
+            return;
+        }
         let i0 = x0.saturating_sub(c.x0);
         let fin = &c.fin[i0..][..sal.len()];
-        let ini = if i0 > 0 { c.fin[i0 - 1].0 as usize } else { 0 };
-        let t = &c.t[ini..fin.last().map_or(ini, |f| f.0 as usize)];
+        let ini = if i0 > 0 { c.fin[i0 - 1] as usize } else { 0 };
+        let t = &c.t[ini..fin.last().map_or(ini, |&f| f as usize)];
         // La imagen puede ir de derecha a izquierda, y dentro de cada píxel los texeles van al derecho.
         let (u0, u1) = t.iter().fold((u32::MAX, 0), |(a, b), t| (a.min(t.0), b.max(t.0 + 1)));
         if u0 >= u1 {
+            sal.fill([0.0; 4]);
             return;
         }
         let (u0, u1) = (u0 as usize, u1 as usize);
-        junta.clear();
-        junta.resize(u1 - u0, [0.0f32; 4]);
-        for &(v, pv) in filas.iter() {
-            let r = v as usize * n.ancho + u0..v as usize * n.ancho + u1;
-            match &n.t {
-                Texeles::Bytes(t) => {
-                    let pv = pv * (1.0 / 255.0);
-                    for (s, t) in junta.iter_mut().zip(&t[r]) {
-                        let a = t[3] as f32 * (1.0 / 255.0) * pv;
-                        let c = [t[0] as f32 * a, t[1] as f32 * a, t[2] as f32 * a, 255.0 * a];
-                        s.iter_mut().zip(c).for_each(|(s, c)| *s += c);
+        let ancho_u = u1 - u0;
+        let alto: f32 = filas.iter().map(|f| f.1).sum();
+        let inv_alto = 1.0 / alto;
+        let mut opaca = false;
+
+        match &n.t {
+            Texeles::Bytes(tex) => {
+                const K: f32 = 1.0 / 255.0;
+                if filas.len() == 1 {
+                    let v = filas[0].0 as usize;
+                    let r = v * n.ancho + u0..v * n.ancho + u1;
+                    junta.clear();
+                    junta.reserve(ancho_u);
+                    let mut a_and = 255u8;
+                    for p in &tex[r] {
+                        a_and &= p[3];
+                        junta.push([p[0] as f32 * K, p[1] as f32 * K, p[2] as f32 * K, p[3] as f32 * K]);
+                    }
+                    opaca = a_and == 255;
+                    if !opaca {
+                        for s in junta.iter_mut() {
+                            let a = s[3];
+                            s[0] *= a;
+                            s[1] *= a;
+                            s[2] *= a;
+                        }
+                    }
+                } else {
+                    let mut a_and = 255u8;
+                    for &(v, _) in filas {
+                        let r = v as usize * n.ancho + u0..v as usize * n.ancho + u1;
+                        for p in &tex[r] {
+                            a_and &= p[3];
+                        }
+                    }
+                    opaca = a_and == 255;
+                    junta.clear();
+                    junta.resize(ancho_u, [0.0f32; 4]);
+                    if opaca {
+                        for &(v, pv) in filas {
+                            let wv = pv * inv_alto * K;
+                            let r = v as usize * n.ancho + u0..v as usize * n.ancho + u1;
+                            for (s, p) in junta.iter_mut().zip(&tex[r]) {
+                                s[0] += p[0] as f32 * wv;
+                                s[1] += p[1] as f32 * wv;
+                                s[2] += p[2] as f32 * wv;
+                                s[3] = 1.0;
+                            }
+                        }
+                    } else {
+                        for &(v, pv) in filas {
+                            let wv = pv * inv_alto * K;
+                            let r = v as usize * n.ancho + u0..v as usize * n.ancho + u1;
+                            for (s, p) in junta.iter_mut().zip(&tex[r]) {
+                                let a = p[3] as f32 * K * wv;
+                                s[0] += p[0] as f32 * a;
+                                s[1] += p[1] as f32 * a;
+                                s[2] += p[2] as f32 * a;
+                                s[3] += 255.0 * a;
+                            }
+                        }
                     }
                 }
-                Texeles::Reales(t) => {
-                    for (s, t) in junta.iter_mut().zip(&t[r]) {
-                        s.iter_mut().zip(t).for_each(|(s, t)| *s += t * pv);
+            }
+            Texeles::Reales(tex) => {
+                if filas.len() == 1 {
+                    let v = filas[0].0 as usize;
+                    let r = v * n.ancho + u0..v * n.ancho + u1;
+                    junta.clear();
+                    junta.extend_from_slice(&tex[r]);
+                    opaca = junta.iter().all(|p| p[3] >= 1.0);
+                } else {
+                    junta.clear();
+                    junta.resize(ancho_u, [0.0f32; 4]);
+                    for &(v, pv) in filas {
+                        let wv = pv * inv_alto;
+                        let r = v as usize * n.ancho + u0..v as usize * n.ancho + u1;
+                        for (s, p) in junta.iter_mut().zip(&tex[r]) {
+                            s[0] += p[0] * wv;
+                            s[1] += p[1] * wv;
+                            s[2] += p[2] * wv;
+                            s[3] += p[3] * wv;
+                        }
                     }
                 }
             }
         }
-        let alto: f32 = filas.iter().map(|f| f.1).sum();
+
         let mut desde = ini;
-        for (s, &(f, ancho)) in sal.iter_mut().zip(fin) {
-            let mut c = [0.0f32; 4];
-            for &(u, pu) in &t[desde - ini..f as usize - ini] {
-                let j = &junta[u as usize - u0];
-                c.iter_mut().zip(j).for_each(|(c, j)| *c += j * pu);
+        if opaca {
+            for (s, &f) in sal.iter_mut().zip(fin) {
+                let f = f as usize;
+                let cuantos = f - desde;
+                if cuantos == 1 {
+                    let u = t[desde - ini].0 as usize - u0;
+                    let j = junta[u];
+                    *s = [j[0], j[1], j[2], 1.0];
+                } else if cuantos == 0 {
+                    *s = [0.0; 4];
+                } else {
+                    let mut c = [0.0f32; 3];
+                    for &(u, pu) in &t[desde - ini..f - ini] {
+                        let j = &junta[u as usize - u0];
+                        c[0] += j[0] * pu;
+                        c[1] += j[1] * pu;
+                        c[2] += j[2] * pu;
+                    }
+                    *s = [c[0], c[1], c[2], 1.0];
+                }
+                desde = f;
             }
-            *s = suelto(c, ancho * alto);
-            desde = f as usize;
+        } else {
+            for (s, &f) in sal.iter_mut().zip(fin) {
+                let f = f as usize;
+                if f == desde {
+                    *s = [0.0; 4];
+                } else {
+                    let mut c = [0.0f32; 4];
+                    for &(u, pu) in &t[desde - ini..f - ini] {
+                        let j = &junta[u as usize - u0];
+                        c[0] += j[0] * pu;
+                        c[1] += j[1] * pu;
+                        c[2] += j[2] * pu;
+                        c[3] += j[3] * pu;
+                    }
+                    *s = suelto(c, 1.0);
+                }
+                desde = f;
+            }
         }
     }
 }
@@ -550,17 +915,107 @@ impl Pintor for Calada {
             Err(q) => {
                 let mut v = vec![[0.0; 4]; sal.len()];
                 q.fila(x0, y, &mut v);
-                for (p, mut c) in sal.iter_mut().zip(v) {
-                    if let Some(m) = &self.mate
-                        && p[3] > 0.0
-                    {
-                        for (c, m) in c.iter_mut().zip(m) {
-                            *c = (m + (*c - m) / p[3]).clamp(0.0, 1.0);
-                        }
-                    }
-                    *p = [c[0], c[1], c[2], c[3] * p[3]];
+                self.combinar(sal, &v);
+            }
+        }
+    }
+
+    fn bloque(&self, x0: usize, y0: usize, ancho: usize, alto: usize, sal: &mut [Px]) {
+        self.alfa.bloque(x0, y0, ancho, alto, sal);
+        match &self.color {
+            Ok(c) => sal.iter_mut().for_each(|p| p[..3].copy_from_slice(c)),
+            Err(q) => {
+                let mut v = vec![[0.0; 4]; sal.len()];
+                q.bloque(x0, y0, ancho, alto, &mut v);
+                self.combinar(sal, &v);
+            }
+        }
+    }
+}
+
+impl Calada {
+    fn combinar(&self, sal: &mut [Px], color: &[Px]) {
+        if let Some(m) = self.mate {
+            for (p, &c) in sal.iter_mut().zip(color) {
+                let a = p[3];
+                if a > 0.0 {
+                    let inv = 1.0 / a;
+                    *p = [
+                        (m[0] + (c[0] - m[0]) * inv).clamp(0.0, 1.0),
+                        (m[1] + (c[1] - m[1]) * inv).clamp(0.0, 1.0),
+                        (m[2] + (c[2] - m[2]) * inv).clamp(0.0, 1.0),
+                        c[3] * a,
+                    ];
+                } else {
+                    *p = [c[0], c[1], c[2], 0.0];
+                }
+            }
+        } else {
+            for (p, &c) in sal.iter_mut().zip(color) {
+                *p = [c[0], c[1], c[2], c[3] * p[3]];
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod pruebas {
+    use super::*;
+
+    #[test]
+    fn bloque_recto_y_girado_coinciden_con_fila() {
+        let (w, h) = (12, 10);
+        let mut bytes = Vec::with_capacity(w * h);
+        for y in 0..h {
+            for x in 0..w {
+                bytes.push([(x * 20) as u8, (y * 25) as u8, ((x + y) * 10) as u8, 255]);
+            }
+        }
+        let tex = Arc::new(Textura::sola(w, h, Texeles::Bytes(bytes)));
+        // Ampliación recta (activa reutilización de fila y camino opaco).
+        let m_recta = Matriz::new(37.0, 0.0, 0.0, 31.0, 2.3, 1.7);
+        let Some(c) = Colocada::new(tex.clone(), &m_recta) else { panic!("matriz invertible") };
+        let (bw, bh) = (44, 38);
+        let mut blq = vec![[0.0; 4]; bw * bh];
+        c.bloque(0, 0, bw, bh, &mut blq);
+        let mut fila = vec![[0.0; 4]; bw];
+        for y in 0..bh {
+            c.fila(0, y, &mut fila);
+            for x in 0..bw {
+                for k in 0..4 {
+                    assert!((blq[y * bw + x][k] - fila[x][k]).abs() < 1e-5);
                 }
             }
         }
+        // Ampliación girada 90°.
+        let m_gir = Matriz::new(0.0, 35.0, -29.0, 0.0, 32.0, 1.5);
+        let Some(cg) = Colocada::new(tex, &m_gir) else { panic!("matriz invertible") };
+        cg.bloque(0, 0, bw, bh, &mut blq);
+        for y in 0..bh {
+            cg.fila(0, y, &mut fila);
+            for x in 0..bw {
+                for k in 0..4 {
+                    assert!((blq[y * bw + x][k] - fila[x][k]).abs() < 1e-5);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn muestreo_4x4_interior_y_borde() {
+        let (w, h) = (16, 16);
+        let bytes = vec![[120u8, 60, 200, 255]; w * h];
+        let tex = Arc::new(Textura::sola(w, h, Texeles::Bytes(bytes)));
+        // Rotada 30°: cruza bordes y tiene zona interior.
+        let (s, co) = (0.5f64, 0.8660254f64);
+        let m = Matriz::new(20.0 * co, 20.0 * s, -20.0 * s, 20.0 * co, 15.0, 5.0);
+        let Some(c) = Colocada::new(tex, &m) else { panic!("matriz invertible") };
+        let mut fila = vec![[0.0; 4]; 40];
+        c.fila(0, 15, &mut fila);
+        let centro = fila[18];
+        assert!((centro[0] - 120.0 / 255.0).abs() < 1e-4);
+        assert!((centro[1] - 60.0 / 255.0).abs() < 1e-4);
+        assert!((centro[2] - 200.0 / 255.0).abs() < 1e-4);
+        assert!((centro[3] - 1.0).abs() < 1e-4);
     }
 }

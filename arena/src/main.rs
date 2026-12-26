@@ -108,47 +108,50 @@ fn main() -> ExitCode {
         }
     };
 
-    let mut fallos = false;
-    for a in &args[4..] {
-        let n: usize = match a.parse() {
-            Ok(n) if n >= 1 => n,
-            _ => {
-                error("pagina", None, &format!("número de página no válido: {a}"));
-                fallos = true;
-                continue;
-            }
-        };
-        let t = Instant::now();
-        let r = catch_unwind(AssertUnwindSafe(|| -> lince::Resultado<(lince::Imagen, (f64, f64))> {
-            let pt = doc.tamano_pt(n)?;
-            Ok((doc.dibujar(n, lado)?, pt))
-        }));
-        let s = t.elapsed().as_secs_f64();
-        match r {
-            Ok(Ok((img, (wpt, hpt)))) => {
-                linea(&format!(
-                    "{{\"paso\":\"pagina\",\"n\":{n},\"s\":{s:.6},\"pt\":[{wpt:.3},{hpt:.3}],\"px\":[{},{}]}}",
-                    img.ancho, img.alto
-                ));
-                if !img.avisos.is_empty() {
-                    eprintln!("página {n}: sin dibujar todavía: {}", img.avisos.iter().copied().collect::<Vec<_>>().join(", "));
+    let fallos = doc.con_equipo(|| {
+        let mut fallos = false;
+        for a in &args[4..] {
+            let n: usize = match a.parse() {
+                Ok(n) if n >= 1 => n,
+                _ => {
+                    error("pagina", None, &format!("número de página no válido: {a}"));
+                    fallos = true;
+                    continue;
                 }
-                let ppm = format!("{prefijo}_p{n}.ppm");
-                if let Err(e) = escribir_ppm(&ppm, &img) {
-                    eprintln!("no se pudo escribir {ppm}: {e}");
+            };
+            let t = Instant::now();
+            let r = catch_unwind(AssertUnwindSafe(|| -> lince::Resultado<(lince::Imagen, (f64, f64))> {
+                let pt = doc.tamano_pt(n)?;
+                Ok((doc.dibujar(n, lado)?, pt))
+            }));
+            let s = t.elapsed().as_secs_f64();
+            match r {
+                Ok(Ok((img, (wpt, hpt)))) => {
+                    linea(&format!(
+                        "{{\"paso\":\"pagina\",\"n\":{n},\"s\":{s:.6},\"pt\":[{wpt:.3},{hpt:.3}],\"px\":[{},{}]}}",
+                        img.ancho, img.alto
+                    ));
+                    if !img.avisos.is_empty() {
+                        eprintln!("página {n}: sin dibujar todavía: {}", img.avisos.iter().copied().collect::<Vec<_>>().join(", "));
+                    }
+                    let ppm = format!("{prefijo}_p{n}.ppm");
+                    if let Err(e) = escribir_ppm(&ppm, &img) {
+                        eprintln!("no se pudo escribir {ppm}: {e}");
+                        fallos = true;
+                    }
+                    doc.reciclar(img.rgb);
+                }
+                Ok(Err(e)) => {
+                    error("pagina", Some(n), &e.0);
                     fallos = true;
                 }
-                doc.reciclar(img.rgb);
-            }
-            Ok(Err(e)) => {
-                error("pagina", Some(n), &e.0);
-                fallos = true;
-            }
-            Err(p) => {
-                error("pagina", Some(n), &mensaje_panico(p));
-                fallos = true;
+                Err(p) => {
+                    error("pagina", Some(n), &mensaje_panico(p));
+                    fallos = true;
+                }
             }
         }
-    }
+        fallos
+    });
     if fallos { ExitCode::from(1) } else { ExitCode::SUCCESS }
 }

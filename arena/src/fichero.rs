@@ -1,18 +1,54 @@
 //! [`lince::Fuente`] sobre un fichero, con lecturas posicionales (`pread` / `ReadFile` con
 //! desplazamiento): sin cargarlo entero.
 //!
+//! En Unix, `pread` (`FileExt::read_at`) es seguro entre hilos y no usa ningún cerrojo, así que
+//! basta un único descriptor abierto.
+//!
 //! En Windows las lecturas sobre un mismo handle síncrono van en fila aunque lleven
 //! desplazamiento, así que se guarda un pequeño juego de handles: cada lectura toma uno libre
 //! (o abre otro, hasta un tope) y lo devuelve al terminar.
 
 use std::fs::File;
+#[cfg(not(unix))]
 use std::sync::Mutex;
 
 use lince::{Error, Fuente, Resultado};
 
+#[cfg(unix)]
+pub struct FuenteFichero {
+    fichero: File,
+    largo: u64,
+}
+
+#[cfg(unix)]
+impl FuenteFichero {
+    pub fn abrir(ruta: &str) -> Resultado<Self> {
+        let fichero = File::open(ruta).map_err(|e| Error::new(format!("no se puede abrir {ruta}: {e}")))?;
+        let largo = fichero.metadata().map_err(|e| Error::new(format!("no se puede leer {ruta}: {e}")))?.len();
+        Ok(Self { fichero, largo })
+    }
+}
+
+#[cfg(unix)]
+impl Fuente for FuenteFichero {
+    fn longitud(&self) -> u64 {
+        self.largo
+    }
+
+    fn leer_en(&self, off: u64, buf: &mut [u8]) -> Resultado<usize> {
+        if off >= self.largo || buf.is_empty() {
+            return Ok(0);
+        }
+        std::os::unix::fs::FileExt::read_at(&self.fichero, buf, off)
+            .map_err(|e| Error::new(format!("error de lectura: {e}")))
+    }
+}
+
 /// Handles abiertos como mucho.
+#[cfg(not(unix))]
 const TOPE_HANDLES: usize = 64;
 
+#[cfg(not(unix))]
 pub struct FuenteFichero {
     ruta: String,
     libres: Mutex<Vec<File>>,
@@ -20,6 +56,7 @@ pub struct FuenteFichero {
     largo: u64,
 }
 
+#[cfg(not(unix))]
 impl FuenteFichero {
     pub fn abrir(ruta: &str) -> Resultado<Self> {
         let f = File::open(ruta).map_err(|e| Error::new(format!("no se puede abrir {ruta}: {e}")))?;
@@ -50,6 +87,7 @@ impl FuenteFichero {
     }
 }
 
+#[cfg(not(unix))]
 impl Fuente for FuenteFichero {
     fn longitud(&self) -> u64 {
         self.largo
@@ -60,8 +98,6 @@ impl Fuente for FuenteFichero {
             return Ok(0);
         }
         let f = self.tomar()?;
-        #[cfg(unix)]
-        let r = std::os::unix::fs::FileExt::read_at(&f, buf, off);
         #[cfg(windows)]
         let r = std::os::windows::fs::FileExt::seek_read(&f, buf, off);
         if let Ok(mut l) = self.libres.lock() {

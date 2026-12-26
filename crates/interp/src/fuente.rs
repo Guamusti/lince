@@ -1,6 +1,6 @@
 //! Diccionarios de fuente: qué glifo y qué avance tiene cada código (ISO 32000-1, 9.6 y 9.7).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -8,10 +8,13 @@ use fuentes::{CMap, Codificacion, Contorno, Estilo, Programa, Seg, estandar, uni
 use raster::{GlifoRaster, Matriz, Punto, Regla, Talleres, Trayecto, cobertura_de, vueltas_de};
 
 static SIG_FUENTE: AtomicU64 = AtomicU64::new(1);
-use sintaxis::{Dic, Documento, Objeto, Ref};
+use sintaxis::{Cabecera, Dic, Documento, Objeto, Ref};
 
-use crate::color::{entero, numeros};
+use crate::capas::Ocultos;
+use crate::color::{Espacio, entero, numeros};
 use crate::formas::CacheFormas;
+use crate::sombreado::Sombreado;
+use crate::textura::Textura;
 
 /// Bytes de un programa de fuente o de un CMap ya decodificados.
 const TOPE_PROGRAMA: usize = 128 << 20;
@@ -612,15 +615,161 @@ fn tipo3(doc: &Documento, d: &Dic) -> Option<Tipo3> {
     })
 }
 
-/// Lo que se conserva de una página a otra: las fuentes ya cargadas, que casi siempre son las mismas en todas, y
-/// los formularios que se repiten. Y la memoria de trabajo de los hilos: estrenarla en cada página cuesta más que pintar
-/// una sencilla.
+/// Clave de una imagen decodificada: objeto, si es máscara (y si va al revés), reducción DCT/JPX y submuestreo.
+pub(crate) type ClaveImagen = (Ref, Option<bool>, u32, usize, usize);
+
+/// Topes de la caché de recursos inmutables del documento compartida entre páginas.
+const TOPE_ESPACIOS_DOC: usize = 256;
+const TOPE_SOMBREADOS_DOC: usize = 256;
+const TOPE_JPEG_DOC: usize = 1024;
+const TOPE_CONTENIDOS_DOC: usize = 256;
+const TOPE_BYTES_CONTENIDOS_DOC: usize = 8 << 20;
+const TOPE_VISTAS_IMG_DOC: usize = 1024;
+/// Imágenes decodificadas entre páginas: dos generaciones de 32 MiB (máx. 64 MiB en total).
+const TOPE_GEN_IMAGENES_DOC: usize = 32 << 20;
+const TOPE_ENTRADAS_GEN_IMAGENES: usize = 256;
+const TOPE_UNA_IMAGEN_DOC: usize = 16 << 20;
+
+#[derive(Default)]
+struct EstadoContenidos {
+    v: HashMap<Ref, Arc<Vec<u8>>>,
+    bytes: usize,
+}
+
+#[derive(Default)]
+struct EstadoImagenes {
+    actual: HashMap<ClaveImagen, Arc<Textura>>,
+    anterior: HashMap<ClaveImagen, Arc<Textura>>,
+    bytes: usize,
+}
+
+/// Recursos inmutables del documento que se reaprovechan al pasar de página (espacios, sombreados,
+/// cabeceras JPEG/JPX, contenidos cortos de formularios, imágenes repetidas y `/OCProperties`).
+#[derive(Default)]
+pub(crate) struct CacheDoc {
+    ocultos: OnceLock<Arc<Ocultos>>,
+    espacios: Mutex<HashMap<Ref, Option<Arc<Espacio>>>>,
+    sombreados: Mutex<HashMap<Ref, Option<Arc<Sombreado>>>>,
+    jpeg: Mutex<HashMap<Ref, Option<Cabecera>>>,
+    contenidos: Mutex<EstadoContenidos>,
+    vistas_img: Mutex<HashSet<Ref>>,
+    imagenes: Mutex<EstadoImagenes>,
+}
+
+impl CacheDoc {
+    /// Carga `/OCProperties` una sola vez por documento (solo para la vista por defecto, sin apagadas a medida).
+    pub fn ocultos(&self, doc: &Documento) -> Arc<Ocultos> {
+        self.ocultos.get_or_init(|| Arc::new(Ocultos::cargar(doc))).clone()
+    }
+
+    pub fn espacio(&self, r: Ref) -> Option<Option<Arc<Espacio>>> {
+        self.espacios.lock().ok()?.get(&r).cloned()
+    }
+
+    pub fn guardar_espacio(&self, r: Ref, e: Option<Arc<Espacio>>) {
+        let Ok(mut m) = self.espacios.lock() else { return };
+        if m.len() < TOPE_ESPACIOS_DOC {
+            m.insert(r, e);
+        }
+    }
+
+    pub fn sombreado(&self, r: Ref) -> Option<Option<Arc<Sombreado>>> {
+        self.sombreados.lock().ok()?.get(&r).cloned()
+    }
+
+    pub fn guardar_sombreado(&self, r: Ref, s: Option<Arc<Sombreado>>) {
+        let Ok(mut m) = self.sombreados.lock() else { return };
+        if m.len() < TOPE_SOMBREADOS_DOC {
+            m.insert(r, s);
+        }
+    }
+
+    pub fn jpeg(&self, r: Ref) -> Option<Option<Cabecera>> {
+        self.jpeg.lock().ok()?.get(&r).copied()
+    }
+
+    pub fn guardar_jpeg(&self, r: Ref, c: Option<Cabecera>) {
+        let Ok(mut m) = self.jpeg.lock() else { return };
+        if m.len() < TOPE_JPEG_DOC {
+            m.insert(r, c);
+        }
+    }
+
+    pub fn contenido(&self, r: Ref) -> Option<Arc<Vec<u8>>> {
+        self.contenidos.lock().ok()?.v.get(&r).cloned()
+    }
+
+    pub fn guardar_contenido(&self, r: Ref, datos: Arc<Vec<u8>>) {
+        let peso = datos.len() + 64;
+        let Ok(mut c) = self.contenidos.lock() else { return };
+        if c.v.len() < TOPE_CONTENIDOS_DOC && c.bytes + peso <= TOPE_BYTES_CONTENIDOS_DOC && c.v.insert(r, datos).is_none() {
+            c.bytes += peso;
+        }
+    }
+
+    /// Devuelve `true` si la imagen `r` ya se había visto en otra página del documento.
+    pub fn registrar_imagen_vista(&self, r: Ref) -> bool {
+        let Ok(mut v) = self.vistas_img.lock() else { return false };
+        if v.contains(&r) {
+            return true;
+        }
+        if v.len() < TOPE_VISTAS_IMG_DOC {
+            v.insert(r);
+        }
+        false
+    }
+
+    pub fn imagen(&self, k: ClaveImagen) -> Option<Arc<Textura>> {
+        let mut g = self.imagenes.lock().ok()?;
+        if let Some(t) = g.actual.get(&k) {
+            return Some(t.clone());
+        }
+        let t = g.anterior.get(&k)?.clone();
+        // Promover a la generación actual si cabe, para que imágenes repetidas en el documento no caduquen.
+        let peso = t.bytes() + 64;
+        if peso <= TOPE_UNA_IMAGEN_DOC
+            && g.bytes + peso <= TOPE_GEN_IMAGENES_DOC
+            && g.actual.len() < TOPE_ENTRADAS_GEN_IMAGENES
+        {
+            g.actual.insert(k, t.clone());
+            g.bytes += peso;
+        }
+        Some(t)
+    }
+
+    pub fn guardar_imagen(&self, k: ClaveImagen, t: Arc<Textura>) {
+        let peso = t.bytes() + 64;
+        if peso > TOPE_UNA_IMAGEN_DOC {
+            return;
+        }
+        let mut descartadas = None;
+        if let Ok(mut g) = self.imagenes.lock() {
+            if g.actual.contains_key(&k) {
+                return;
+            }
+            if g.bytes + peso > TOPE_GEN_IMAGENES_DOC || g.actual.len() >= TOPE_ENTRADAS_GEN_IMAGENES {
+                let mut viejo = std::mem::take(&mut g.actual);
+                std::mem::swap(&mut g.anterior, &mut viejo);
+                descartadas = Some(viejo);
+                g.bytes = 0;
+            }
+            g.actual.insert(k, t);
+            g.bytes += peso;
+        }
+        drop(descartadas);
+    }
+}
+
+/// Lo que se conserva de una página a otra: las fuentes ya cargadas, que casi siempre son las mismas en todas,
+/// los formularios y los recursos inmutables del documento que se repiten. Y la memoria de trabajo de los hilos:
+/// estrenarla en cada página cuesta más que pintar una sencilla.
 #[derive(Default)]
 pub struct CacheFuentes {
     fuentes: Mutex<HashMap<Ref, Option<Arc<Fuente>>>>,
     pub(crate) formas: CacheFormas,
     pub(crate) talleres: Arc<Talleres>,
     pub(crate) glifos: CacheGlifos,
+    pub(crate) doc: CacheDoc,
 }
 
 /// Fuentes que se guardan de una página a otra.

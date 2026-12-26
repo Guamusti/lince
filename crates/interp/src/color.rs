@@ -207,91 +207,165 @@ fn de_cmyk(t: [f32; 4]) -> [f32; 3] {
     })
 }
 
-/// Convierte una fila de muestras CMYK de 8 bits a RGB de 8 bits (con `inv`: `/Decode [1 0 1 0 1 0 1 0]`),
-/// mediante una tabla 4D de 17⁴ puntos con interpolación simplicial (5 lecturas por píxel, error ≤ 1/255).
-pub fn cmyk8_a_rgb8(fila: &[u8], inv: bool, sal: &mut Vec<u8>) {
-    const N: usize = 17;
-    const SC: usize = N * N * N;
-    const SM: usize = N * N;
-    const SY: usize = N;
-    const SK: usize = 1;
-    static TABLA: std::sync::OnceLock<Vec<[u8; 3]>> = std::sync::OnceLock::new();
-    let tab = TABLA.get_or_init(|| {
-        let mut v = Vec::with_capacity(N * N * N * N);
-        let eje = |i: usize| ((i * 16).min(255) as f32) * (1.0 / 255.0);
-        for c in 0..N {
-            let fc = eje(c);
-            for m in 0..N {
-                let fm = eje(m);
-                for y in 0..N {
-                    let fy = eje(y);
-                    for k in 0..N {
-                        let rgb = de_cmyk([fc, fm, fy, eje(k)]);
-                        v.push(rgb.map(|x| (x.clamp(0.0, 1.0) * 255.0 + 0.5) as u8));
-                    }
-                }
+/// Ganancia de punto precalculada en compilación para las 256 entradas de 8 bits por canal (R, G, B) y tinta (C, M, Y, K).
+/// Ocupa 12 KiB en `.rodata`, cabe en L1 y elimina cualquier inicialización en frío.
+const CURVAS_CMYK: [[[f32; 256]; 4]; 3] = {
+    let mut t = [[[0.0f32; 256]; 4]; 3];
+    let mut i = 0;
+    while i < 3 {
+        let mut j = 0;
+        while j < 4 {
+            let [a, b] = GANANCIA[i][j];
+            let mut v = 0;
+            while v < 256 {
+                let x = (v as f64 / 255.0) as f32;
+                t[i][j][v] = x + x * (1.0 - x) * (a + b * (1.0 - 2.0 * x));
+                v += 1;
             }
+            j += 1;
         }
-        v
-    });
-    // Índice de celda (0..15) y fracción (0..=256) exactos para nodos en 0, 16, ..., 240, 255.
-    const IDX: [(u8, u16); 256] = {
-        let mut a = [(0u8, 0u16); 256];
-        let mut x = 0usize;
-        while x < 256 {
-            a[x] = if x < 240 {
-                ((x >> 4) as u8, ((x & 15) * 16) as u16)
-            } else {
-                (15, (((x - 240) * 256 + 7) / 15) as u16)
-            };
-            x += 1;
+        i += 1;
+    }
+    t
+};
+
+/// Pares `(base, delta)` de [`MEZCLAS`] a lo largo de K para ahorrar restas en la interpolación por lotes.
+const MEZCLAS_K: [[f32; 16]; 3] = {
+    let mut d = [[0.0f32; 16]; 3];
+    let mut i = 0;
+    while i < 3 {
+        let mut j = 0;
+        while j < 8 {
+            d[i][2 * j] = MEZCLAS[i][2 * j];
+            d[i][2 * j + 1] = MEZCLAS[i][2 * j + 1] - MEZCLAS[i][2 * j];
+            j += 1;
         }
-        a
-    };
-    let mut ant_in = [u8::MAX; 4];
-    let mut ant_out = [0u8; 3];
-    let mut hay_ant = false;
+        i += 1;
+    }
+    d
+};
+
+#[inline(always)]
+fn cmyk8_canal(i: usize, pc: f32, pm: f32, py: f32, pk: f32) -> u8 {
+    let m = &MEZCLAS_K[i];
+    let k0 = m[0] + m[1] * pk;
+    let k1 = m[2] + m[3] * pk;
+    let k2 = m[4] + m[5] * pk;
+    let k3 = m[6] + m[7] * pk;
+    let k4 = m[8] + m[9] * pk;
+    let k5 = m[10] + m[11] * pk;
+    let k6 = m[12] + m[13] * pk;
+    let k7 = m[14] + m[15] * pk;
+    let y0 = k0 + (k1 - k0) * py;
+    let y1 = k2 + (k3 - k2) * py;
+    let y2 = k4 + (k5 - k4) * py;
+    let y3 = k6 + (k7 - k6) * py;
+    let m0 = y0 + (y1 - y0) * pm;
+    let m1 = y2 + (y3 - y2) * pm;
+    let v = (m0 + (m1 - m0) * pc).clamp(0.0, 1.0);
+    (v * v * 255.0 + 0.5) as u8
+}
+
+#[inline(always)]
+fn cmyk8_uno(p: [u8; 4]) -> [u8; 3] {
+    let (p0, p1, p2, p3) = (p[0] as usize, p[1] as usize, p[2] as usize, p[3] as usize);
+    [
+        cmyk8_canal(0, CURVAS_CMYK[0][0][p0], CURVAS_CMYK[0][1][p1], CURVAS_CMYK[0][2][p2], CURVAS_CMYK[0][3][p3]),
+        cmyk8_canal(1, CURVAS_CMYK[1][0][p0], CURVAS_CMYK[1][1][p1], CURVAS_CMYK[1][2][p2], CURVAS_CMYK[1][3][p3]),
+        cmyk8_canal(2, CURVAS_CMYK[2][0][p0], CURVAS_CMYK[2][1][p1], CURVAS_CMYK[2][2][p2], CURVAS_CMYK[2][3][p3]),
+    ]
+}
+
+/// Convierte una fila de muestras CMYK de 8 bits a RGB de 8 bits (con `inv`: `/Decode [1 0 1 0 1 0 1 0]`).
+/// Evalúa exactamente [`de_cmyk`] en grupos de 4 píxeles (vectorizable en SSE/NEON/WASM) apoyado en
+/// curvas 1D precalculadas en compilación: coste en frío 0 y resultado exacto.
+pub fn cmyk8_a_rgb8(fila: &[u8], inv: bool, sal: &mut Vec<u8>) {
     let inv_mask = if inv { 0xffu8 } else { 0u8 };
     let (pares, _) = fila.as_chunks::<4>();
     let base_sal = sal.len();
     sal.resize(base_sal + pares.len() * 3, 0);
-    for (px, dst) in pares.iter().zip(sal[base_sal..].as_chunks_mut::<3>().0) {
-        let p = [px[0] ^ inv_mask, px[1] ^ inv_mask, px[2] ^ inv_mask, px[3] ^ inv_mask];
-        if hay_ant && p == ant_in {
-            *dst = ant_out;
+    let dst_todo = sal[base_sal..].as_chunks_mut::<3>().0;
+    let (bloques_ent, resto_ent) = pares.as_chunks::<4>();
+    let (bloques_sal, resto_sal) = dst_todo.as_chunks_mut::<4>();
+    let mut ant_in = [u8::MAX; 4];
+    let mut ant_out = [0u8; 3];
+    let mut hay_ant = false;
+    for (ent, dst) in bloques_ent.iter().zip(bloques_sal.iter_mut()) {
+        let p0 = ent[0];
+        if p0 == ent[1] && p0 == ent[2] && p0 == ent[3] {
+            let q = [p0[0] ^ inv_mask, p0[1] ^ inv_mask, p0[2] ^ inv_mask, p0[3] ^ inv_mask];
+            let rgb = if hay_ant && q == ant_in {
+                ant_out
+            } else {
+                let r = cmyk8_uno(q);
+                ant_in = q;
+                ant_out = r;
+                hay_ant = true;
+                r
+            };
+            *dst = [rgb; 4];
             continue;
         }
-        let (ic, fc) = IDX[p[0] as usize];
-        let (im, fm) = IDX[p[1] as usize];
-        let (iy, fy) = IDX[p[2] as usize];
-        let (ik, fk) = IDX[p[3] as usize];
-        let mut base = ic as usize * SC + im as usize * SM + iy as usize * SY + ik as usize * SK;
-        // Ordenar las 4 fracciones de mayor a menor (red de 5 comparaciones) para elegir el símplice de Kuhn.
-        let mut d = [(fc as u32, SC), (fm as u32, SM), (fy as u32, SY), (fk as u32, SK)];
-        if d[0].0 < d[1].0 { d.swap(0, 1); }
-        if d[2].0 < d[3].0 { d.swap(2, 3); }
-        if d[0].0 < d[2].0 { d.swap(0, 2); }
-        if d[1].0 < d[3].0 { d.swap(1, 3); }
-        if d[1].0 < d[2].0 { d.swap(1, 2); }
-        let w = [256 - d[0].0, d[0].0 - d[1].0, d[1].0 - d[2].0, d[2].0 - d[3].0, d[3].0];
-        let v0 = tab[base];
-        base += d[0].1;
-        let v1 = tab[base];
-        base += d[1].1;
-        let v2 = tab[base];
-        base += d[2].1;
-        let v3 = tab[base];
-        base += d[3].1;
-        let v4 = tab[base];
-        let rgb = [
-            ((v0[0] as u32 * w[0] + v1[0] as u32 * w[1] + v2[0] as u32 * w[2] + v3[0] as u32 * w[3] + v4[0] as u32 * w[4] + 128) >> 8) as u8,
-            ((v0[1] as u32 * w[0] + v1[1] as u32 * w[1] + v2[1] as u32 * w[2] + v3[1] as u32 * w[3] + v4[1] as u32 * w[4] + 128) >> 8) as u8,
-            ((v0[2] as u32 * w[0] + v1[2] as u32 * w[1] + v2[2] as u32 * w[2] + v3[2] as u32 * w[3] + v4[2] as u32 * w[4] + 128) >> 8) as u8,
+        let c_idx = [
+            (ent[0][0] ^ inv_mask) as usize,
+            (ent[1][0] ^ inv_mask) as usize,
+            (ent[2][0] ^ inv_mask) as usize,
+            (ent[3][0] ^ inv_mask) as usize,
         ];
-        ant_in = p;
-        ant_out = rgb;
-        hay_ant = true;
-        *dst = rgb;
+        let m_idx = [
+            (ent[0][1] ^ inv_mask) as usize,
+            (ent[1][1] ^ inv_mask) as usize,
+            (ent[2][1] ^ inv_mask) as usize,
+            (ent[3][1] ^ inv_mask) as usize,
+        ];
+        let y_idx = [
+            (ent[0][2] ^ inv_mask) as usize,
+            (ent[1][2] ^ inv_mask) as usize,
+            (ent[2][2] ^ inv_mask) as usize,
+            (ent[3][2] ^ inv_mask) as usize,
+        ];
+        let k_idx = [
+            (ent[0][3] ^ inv_mask) as usize,
+            (ent[1][3] ^ inv_mask) as usize,
+            (ent[2][3] ^ inv_mask) as usize,
+            (ent[3][3] ^ inv_mask) as usize,
+        ];
+        let mut canales = [[0u8; 4]; 3];
+        for i in 0..3 {
+            let pc = [
+                CURVAS_CMYK[i][0][c_idx[0]],
+                CURVAS_CMYK[i][0][c_idx[1]],
+                CURVAS_CMYK[i][0][c_idx[2]],
+                CURVAS_CMYK[i][0][c_idx[3]],
+            ];
+            let pm = [
+                CURVAS_CMYK[i][1][m_idx[0]],
+                CURVAS_CMYK[i][1][m_idx[1]],
+                CURVAS_CMYK[i][1][m_idx[2]],
+                CURVAS_CMYK[i][1][m_idx[3]],
+            ];
+            let py = [
+                CURVAS_CMYK[i][2][y_idx[0]],
+                CURVAS_CMYK[i][2][y_idx[1]],
+                CURVAS_CMYK[i][2][y_idx[2]],
+                CURVAS_CMYK[i][2][y_idx[3]],
+            ];
+            let pk = [
+                CURVAS_CMYK[i][3][k_idx[0]],
+                CURVAS_CMYK[i][3][k_idx[1]],
+                CURVAS_CMYK[i][3][k_idx[2]],
+                CURVAS_CMYK[i][3][k_idx[3]],
+            ];
+            for k in 0..4 {
+                canales[i][k] = cmyk8_canal(i, pc[k], pm[k], py[k], pk[k]);
+            }
+        }
+        for k in 0..4 {
+            dst[k] = [canales[0][k], canales[1][k], canales[2][k]];
+        }
+    }
+    for (px, dst) in resto_ent.iter().zip(resto_sal.iter_mut()) {
+        *dst = cmyk8_uno([px[0] ^ inv_mask, px[1] ^ inv_mask, px[2] ^ inv_mask, px[3] ^ inv_mask]);
     }
 }
 
@@ -580,7 +654,11 @@ mod tests {
                 }
             }
         }
-        fila.extend_from_slice(&[64, 85, 128, 50, 64, 85, 128, 50]);
+        // Tramo plano de 4+ píxeles iguales y cola de longitud no múltiplo de 4.
+        for _ in 0..8 {
+            fila.extend_from_slice(&[64, 85, 128, 50]);
+        }
+        fila.extend_from_slice(&[12, 34, 56, 78, 200, 100, 50, 25]);
         for inv in [false, true] {
             let mut sal = Vec::new();
             cmyk8_a_rgb8(&fila, inv, &mut sal);

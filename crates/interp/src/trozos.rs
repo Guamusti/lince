@@ -191,6 +191,13 @@ struct Resumen {
     marcas: (usize, usize),
 }
 
+impl Resumen {
+    #[inline]
+    fn es_vacio(&self) -> bool {
+        self.cierra == 0 && self.niveles.len() == 1 && self.niveles[0].0.is_empty() && !self.niveles[0].1
+    }
+}
+
 /// Texto ya leído y lo que falta por leer.
 struct Previo<'a, O> {
     datos: &'a [u8],
@@ -290,44 +297,193 @@ fn recorrer(v: &[u8], ini: &Corte, fin: usize) -> Option<Resumen> {
     let mut cierra = 0usize;
     // Operandos: dónde empiezan, si hay, cuántos números y dónde empieza el último.
     let (mut op_ini, mut hay, mut nums, mut ultimo) = (0, false, 0usize, 0);
-    // Listas y diccionarios abiertos: el carácter que cierra cada uno.
-    let mut corchetes: Vec<u8> = Vec::new();
+    // Listas y diccionarios abiertos: el carácter que cierra cada uno (pila fija en pila, sin heap).
+    let mut corchetes = [0u8; 64];
+    let mut n_corch = 0usize;
     let mut marcas = (0, 0);
     // El path a medias: si lo hay, si empezó antes del trozo y dónde.
     let (mut abierto, mut antes, mut path_ini) = (ini.abierto, ini.abierto, 0);
     let mut recorta = false;
     let mut texto = false;
     while i < fin {
-        let c = v[i];
-        if blanco(c) {
+        while i < fin && blanco(v[i]) {
             i += 1;
-            continue;
         }
+        if i >= fin {
+            break;
+        }
+        let c = v[i];
         if !hay && c != b'%' {
             (op_ini, hay) = (i, true);
         }
         match c {
             b'0'..=b'9' | b'-' | b'+' | b'.' => {
-                ultimo = i;
-                let (mut puntos, mut cifras) = ((c == b'.') as u32, c.is_ascii_digit() as u32);
-                i += 1;
-                while i < fin {
-                    let d = v[i];
-                    if d.is_ascii_digit() {
-                        cifras += 1;
-                    } else if d == b'.' {
-                        puntos += 1;
-                    } else if es_regular(d) {
-                        return None;
-                    } else {
+                if n_corch == 0 {
+                    loop {
+                        ultimo = i;
+                        let c0 = v[i];
+                        if c0 == b'-' || c0 == b'+' {
+                            i += 1;
+                        }
+                        let d0 = i;
+                        while i < fin && v[i].wrapping_sub(b'0') < 10 {
+                            i += 1;
+                        }
+                        let mut cifras = i - d0;
+                        if i < fin && v[i] == b'.' {
+                            i += 1;
+                            let f0 = i;
+                            while i < fin && v[i].wrapping_sub(b'0') < 10 {
+                                i += 1;
+                            }
+                            cifras += i - f0;
+                        }
+                        if cifras == 0 || cifras > 30 || (i < fin && es_regular(v[i])) {
+                            return None;
+                        }
+                        nums += 1;
+                        while i < fin && (v[i] == b' ' || v[i] == b'\n') {
+                            i += 1;
+                        }
+                        if i >= fin {
+                            break;
+                        }
+                        let sig = v[i];
+                        if matches!(sig, b'0'..=b'9' | b'-' | b'+' | b'.') {
+                            continue;
+                        }
+                        // Atajo directo del operador tras los números sin volver al `match` exterior.
+                        if i + 1 == fin || !es_regular(v[i + 1]) {
+                            let ok = match sig {
+                                b'm' | b'l' => {
+                                    if nums < 2 {
+                                        return None;
+                                    }
+                                    if !abierto {
+                                        (abierto, path_ini) = (true, op_ini);
+                                    }
+                                    true
+                                }
+                                b'v' | b'y' => {
+                                    if nums < 4 {
+                                        return None;
+                                    }
+                                    if !abierto {
+                                        (abierto, path_ini) = (true, op_ini);
+                                    }
+                                    true
+                                }
+                                b'c' => {
+                                    if nums < 6 {
+                                        return None;
+                                    }
+                                    if !abierto {
+                                        (abierto, path_ini) = (true, op_ini);
+                                    }
+                                    true
+                                }
+                                b'g' if !abierto && !recorta => {
+                                    let n = &mut niveles[prof];
+                                    n.fijos[12] = (op_ini, i + 1);
+                                    n.fijos[13] = (0, 0);
+                                    true
+                                }
+                                b'G' if !abierto && !recorta => {
+                                    let n = &mut niveles[prof];
+                                    n.fijos[14] = (op_ini, i + 1);
+                                    n.fijos[15] = (0, 0);
+                                    true
+                                }
+                                b'w' if !abierto && !recorta => {
+                                    niveles[prof].fijos[7] = (op_ini, i + 1);
+                                    true
+                                }
+                                _ => false,
+                            };
+                            if ok {
+                                i += 1;
+                                while i < fin && (v[i] == b' ' || v[i] == b'\n') {
+                                    i += 1;
+                                }
+                                (hay, nums) = (false, 0);
+                                if i < fin && matches!(v[i], b'0'..=b'9' | b'-' | b'+' | b'.') {
+                                    (op_ini, hay) = (i, true);
+                                    continue;
+                                }
+                            }
+                        } else if i + 1 < fin && (i + 2 == fin || !es_regular(v[i + 2])) {
+                            let ok = match [sig, v[i + 1]] {
+                                [b'r', b'e'] => {
+                                    if nums < 4 {
+                                        return None;
+                                    }
+                                    if !abierto {
+                                        (abierto, path_ini) = (true, op_ini);
+                                    }
+                                    true
+                                }
+                                [b'T', b'f'] if !abierto && !recorta => {
+                                    niveles[prof].fijos[5] = (op_ini, i + 2);
+                                    true
+                                }
+                                [b'T', b'm'] | [b'T', b'd'] if !abierto && !recorta && texto => true,
+                                [b'r', b'g'] if !abierto && !recorta => {
+                                    let n = &mut niveles[prof];
+                                    n.fijos[12] = (op_ini, i + 2);
+                                    n.fijos[13] = (0, 0);
+                                    true
+                                }
+                                [b'R', b'G'] if !abierto && !recorta => {
+                                    let n = &mut niveles[prof];
+                                    n.fijos[14] = (op_ini, i + 2);
+                                    n.fijos[15] = (0, 0);
+                                    true
+                                }
+                                [b'c', b'm'] if !abierto && !recorta && !texto => {
+                                    if nums < 6 {
+                                        return None;
+                                    }
+                                    niveles[prof].v.push((op_ini, i + 2, false));
+                                    true
+                                }
+                                _ => false,
+                            };
+                            if ok {
+                                i += 2;
+                                while i < fin && (v[i] == b' ' || v[i] == b'\n') {
+                                    i += 1;
+                                }
+                                (hay, nums) = (false, 0);
+                                if i < fin && matches!(v[i], b'0'..=b'9' | b'-' | b'+' | b'.') {
+                                    (op_ini, hay) = (i, true);
+                                    continue;
+                                }
+                            }
+                        }
                         break;
                     }
-                    i += 1;
+                } else {
+                    ultimo = i;
+                    if c == b'-' || c == b'+' {
+                        i += 1;
+                    }
+                    let d0 = i;
+                    while i < fin && v[i].wrapping_sub(b'0') < 10 {
+                        i += 1;
+                    }
+                    let mut cifras = i - d0;
+                    if i < fin && v[i] == b'.' {
+                        i += 1;
+                        let f0 = i;
+                        while i < fin && v[i].wrapping_sub(b'0') < 10 {
+                            i += 1;
+                        }
+                        cifras += i - f0;
+                    }
+                    if cifras == 0 || cifras > 30 || (i < fin && es_regular(v[i])) {
+                        return None;
+                    }
                 }
-                if puntos > 1 || cifras == 0 || cifras > 30 {
-                    return None;
-                }
-                nums += corchetes.is_empty() as usize;
             }
             b'/' => {
                 i += 1;
@@ -336,26 +492,41 @@ fn recorrer(v: &[u8], ini: &Corte, fin: usize) -> Option<Resumen> {
                 }
             }
             b'(' => {
-                let mut n = 0;
-                loop {
-                    match v.get(i)? {
-                        b'\\' => i += 1,
-                        b'(' => n += 1,
-                        b')' => n -= 1,
-                        _ => {}
+                i += 1;
+                let mut n = 1usize;
+                while i < fin {
+                    match v[i] {
+                        b')' => {
+                            i += 1;
+                            n -= 1;
+                            if n == 0 {
+                                break;
+                            }
+                        }
+                        b'(' => {
+                            i += 1;
+                            n += 1;
+                        }
+                        b'\\' => {
+                            i += 2;
+                        }
+                        _ => i += 1,
                     }
-                    i += 1;
-                    if n == 0 {
-                        break;
-                    }
+                }
+                if n != 0 || i > fin {
+                    return None;
                 }
             }
             b'<' if v.get(i + 1) == Some(&b'<') => {
-                corchetes.push(b'>');
+                if n_corch >= corchetes.len() {
+                    return None;
+                }
+                corchetes[n_corch] = b'>';
+                n_corch += 1;
                 i += 2;
             }
-            b'>' if v.get(i + 1) == Some(&b'>') && corchetes.last() == Some(&b'>') => {
-                corchetes.pop();
+            b'>' if v.get(i + 1) == Some(&b'>') && n_corch > 0 && corchetes[n_corch - 1] == b'>' => {
+                n_corch -= 1;
                 i += 2;
             }
             b'<' => {
@@ -369,11 +540,15 @@ fn recorrer(v: &[u8], ini: &Corte, fin: usize) -> Option<Resumen> {
                 i += 1;
             }
             b'[' => {
-                corchetes.push(b']');
+                if n_corch >= corchetes.len() {
+                    return None;
+                }
+                corchetes[n_corch] = b']';
+                n_corch += 1;
                 i += 1;
             }
-            b']' if corchetes.last() == Some(&b']') => {
-                corchetes.pop();
+            b']' if n_corch > 0 && corchetes[n_corch - 1] == b']' => {
+                n_corch -= 1;
                 i += 1;
             }
             b'%' => {
@@ -385,7 +560,202 @@ fn recorrer(v: &[u8], ini: &Corte, fin: usize) -> Option<Resumen> {
                     return None;
                 }
             }
-            b'a'..=b'z' | b'A'..=b'Z' | b'\'' if corchetes.is_empty() => {
+            b'a'..=b'z' | b'A'..=b'Z' | b'\'' if n_corch == 0 => {
+                // Atajo 1–2 bytes para los operadores más frecuentes antes del `match` completo.
+                if i + 1 == fin || !es_regular(v[i + 1]) {
+                    let atendido = match c {
+                        b'm' | b'l' => {
+                            if nums < 2 {
+                                return None;
+                            }
+                            if !abierto {
+                                (abierto, path_ini) = (true, op_ini);
+                            }
+                            true
+                        }
+                        b'v' | b'y' => {
+                            if nums < 4 {
+                                return None;
+                            }
+                            if !abierto {
+                                (abierto, path_ini) = (true, op_ini);
+                            }
+                            true
+                        }
+                        b'c' => {
+                            if nums < 6 {
+                                return None;
+                            }
+                            if !abierto {
+                                (abierto, path_ini) = (true, op_ini);
+                            }
+                            true
+                        }
+                        b'h' => {
+                            if !abierto {
+                                (abierto, path_ini) = (true, op_ini);
+                            }
+                            true
+                        }
+                        b'S' | b's' | b'f' | b'F' | b'B' | b'b' | b'n' => {
+                            if recorta {
+                                niveles[prof].recortar((path_ini, op_ini));
+                            }
+                            (abierto, antes, recorta) = (false, false, false);
+                            true
+                        }
+                        b'W' => {
+                            if !abierto || antes {
+                                return None;
+                            }
+                            recorta = true;
+                            true
+                        }
+                        b'q' if !abierto && !recorta && !texto => {
+                            prof += 1;
+                            match niveles.get_mut(prof) {
+                                Some(n) => n.limpiar(),
+                                None => niveles.push(Nivel::default()),
+                            }
+                            true
+                        }
+                        b'Q' if !abierto && !recorta && !texto => {
+                            if prof > 0 {
+                                prof -= 1;
+                            } else {
+                                cierra += 1;
+                                niveles[0].limpiar();
+                            }
+                            true
+                        }
+                        b'g' | b'k' if !abierto && !recorta => {
+                            let n = &mut niveles[prof];
+                            n.fijos[12] = (op_ini, i + 1);
+                            n.fijos[13] = (0, 0);
+                            true
+                        }
+                        b'G' | b'K' if !abierto && !recorta => {
+                            let n = &mut niveles[prof];
+                            n.fijos[14] = (op_ini, i + 1);
+                            n.fijos[15] = (0, 0);
+                            true
+                        }
+                        b'w' | b'J' | b'j' | b'M' | b'd' if !abierto && !recorta => {
+                            if nums == 0 {
+                                return None;
+                            }
+                            let k = match c {
+                                b'w' => 7,
+                                b'J' => 8,
+                                b'j' => 9,
+                                b'M' => 10,
+                                _ => 11,
+                            };
+                            niveles[prof].fijos[k] = (op_ini, i + 1);
+                            true
+                        }
+                        _ => false,
+                    };
+                    if atendido {
+                        i += 1;
+                        if i < fin && (v[i] == b' ' || v[i] == b'\n') {
+                            i += 1;
+                        }
+                        (hay, nums) = (false, 0);
+                        continue;
+                    }
+                } else if i + 2 == fin || !es_regular(v[i + 2]) {
+                    let atendido = match [c, v[i + 1]] {
+                        [b'r', b'e'] => {
+                            if nums < 4 {
+                                return None;
+                            }
+                            if !abierto {
+                                (abierto, path_ini) = (true, op_ini);
+                            }
+                            true
+                        }
+                        [b'f', b'*'] | [b'B', b'*'] | [b'b', b'*'] => {
+                            if recorta {
+                                niveles[prof].recortar((path_ini, op_ini));
+                            }
+                            (abierto, antes, recorta) = (false, false, false);
+                            true
+                        }
+                        [b'W', b'*'] => {
+                            if !abierto || antes {
+                                return None;
+                            }
+                            recorta = true;
+                            true
+                        }
+                        [b'r', b'g'] | [b'c', b's'] if !abierto && !recorta => {
+                            let n = &mut niveles[prof];
+                            n.fijos[12] = (op_ini, i + 2);
+                            n.fijos[13] = (0, 0);
+                            true
+                        }
+                        [b'R', b'G'] | [b'C', b'S'] if !abierto && !recorta => {
+                            let n = &mut niveles[prof];
+                            n.fijos[14] = (op_ini, i + 2);
+                            n.fijos[15] = (0, 0);
+                            true
+                        }
+                        [b'B', b'T'] if !abierto && !recorta => {
+                            if std::mem::replace(&mut texto, true) {
+                                return None;
+                            }
+                            true
+                        }
+                        [b'E', b'T'] if !abierto && !recorta => {
+                            if !std::mem::replace(&mut texto, false) {
+                                return None;
+                            }
+                            true
+                        }
+                        [b'T', b'j'] | [b'T', b'J'] | [b'T', b'm'] | [b'T', b'd'] | [b'T', b'*']
+                            if !abierto && !recorta && texto =>
+                        {
+                            true
+                        }
+                        [b'T', b'f'] if !abierto && !recorta => {
+                            if nums == 0 {
+                                return None;
+                            }
+                            niveles[prof].fijos[5] = (op_ini, i + 2);
+                            true
+                        }
+                        [b'T', b'D'] if !abierto && !recorta && texto => {
+                            if nums < 2 {
+                                return None;
+                            }
+                            niveles[prof].fijos[0] = (op_ini, i + 2);
+                            true
+                        }
+                        [b'c', b'm'] if !abierto && !recorta && !texto => {
+                            if nums < 6 {
+                                return None;
+                            }
+                            niveles[prof].v.push((op_ini, i + 2, false));
+                            true
+                        }
+                        [b'g', b's'] if !abierto && !recorta => {
+                            let n = &mut niveles[prof];
+                            n.asentar();
+                            n.v.push((op_ini, i + 2, false));
+                            true
+                        }
+                        _ => false,
+                    };
+                    if atendido {
+                        i += 2;
+                        if i < fin && (v[i] == b' ' || v[i] == b'\n') {
+                            i += 1;
+                        }
+                        (hay, nums) = (false, 0);
+                        continue;
+                    }
+                }
                 let o = i;
                 while i < fin && es_regular(v[i]) {
                     i += 1;
@@ -513,8 +883,16 @@ fn recorrer(v: &[u8], ini: &Corte, fin: usize) -> Option<Resumen> {
             _ => return None,
         }
     }
-    if i != fin || hay || !corchetes.is_empty() || texto || recorta {
+    if i != fin || hay || n_corch != 0 || texto || recorta {
         return None;
+    }
+    if prof == 0
+        && cierra == 0
+        && !niveles[0].vago
+        && niveles[0].v.is_empty()
+        && niveles[0].fijos.iter().all(|f| f.0 >= f.1)
+    {
+        return Some(Resumen { cierra: 0, niveles: vec![(Vec::new(), false)], marcas });
     }
     let mut sal = Vec::with_capacity(prof + 1);
     for (k, n) in niveles[..=prof].iter_mut().enumerate() {
@@ -585,7 +963,7 @@ impl<'a> Comun<'a> {
             return None;
         }
         let lista = std::mem::take(&mut it.destino.lista);
-        let indice = Indice::new(&lista, self.marco.1, self.marco.3);
+        let indice = if lista.is_empty() { Indice::default() } else { Indice::new(&lista, self.marco.1, self.marco.3) };
         Some(Hecho {
             lista,
             indice,
@@ -732,6 +1110,10 @@ impl Interprete<'_> {
             if a.pila.len() > TOPE_PILA {
                 break;
             }
+            if r.es_vacio() {
+                arranques.push(Mutex::new(Some(a.clone())));
+                continue;
+            }
             arranques.push(Mutex::new(Some(a)));
             if !guia.resumen(r) {
                 break;
@@ -851,15 +1233,22 @@ impl Interprete<'_> {
             if a.pila.len() > TOPE_PILA {
                 return romper(k);
             }
-            let mut guia = comun.interprete(a.clone(), Lista::default());
-            if guia.resumen(&r) {
-                let a = Arranque { estado: guia.estado, pila: guia.pila, grabado: guia.grabado };
+            if r.es_vacio() {
                 if let Ok(mut p) = paso.lock() {
-                    poner(&mut p.arranques, k + 1, a);
+                    poner(&mut p.arranques, k + 1, a.clone());
                 }
                 hay.notify_all();
             } else {
-                romper(k + 1);
+                let mut guia = comun.interprete(a.clone(), Lista::default());
+                if guia.resumen(&r) {
+                    let a = Arranque { estado: guia.estado, pila: guia.pila, grabado: guia.grabado };
+                    if let Ok(mut p) = paso.lock() {
+                        poner(&mut p.arranques, k + 1, a);
+                    }
+                    hay.notify_all();
+                } else {
+                    romper(k + 1);
+                }
             }
             let lista = libres.lock().ok().and_then(|mut l| l.pop()).unwrap_or_default();
             let Some(h) = comun.trozo(a, &corte, v, lista) else { return romper(k) };
@@ -940,7 +1329,7 @@ impl Interprete<'_> {
             }
             self.trazar_repartido(&path)?;
         } else {
-        for (t, sigue) in path {
+            for (t, sigue) in path {
                 self.trayecto.unir(&t, sigue);
             }
             self.pintar(relleno, trazo)?;
@@ -959,43 +1348,51 @@ impl Interprete<'_> {
         }
         let total = ini[path.len()];
         let grupos = total.div_ceil(SUBS_TRAZO);
-        // La memoria de trabajo, que pasa de un grupo a otro.
+        // Agrupar hasta 4 bloques por tarea reduce barreras, listas e índices manteniendo
+        // intacto el tamaño `SUBS_TRAZO` de cada operación trazada.
+        let por_tarea = if grupos > TANDA { (grupos.div_ceil(TANDA)).min(4) } else { 1 };
+        let tareas = grupos.div_ceil(por_tarea);
+        // La memoria de trabajo, que pasa de una tarea a otra.
         let talleres: Mutex<Vec<(Taller, Trayecto, Trayecto)>> = Mutex::default();
         let (_, y0, _, alto) = self.destino.marco;
-        let mut g0 = 0;
-        while g0 < grupos {
-            let n = TANDA.min(grupos - g0);
+        let mut t0 = 0;
+        while t0 < tareas {
+            let n = TANDA.min(tareas - t0);
             let libres = Mutex::new(std::mem::take(&mut self.destino.libres));
             let hechos: Vec<Mutex<(Lista, Indice)>> = (0..n).map(|_| Mutex::default()).collect();
             let e = &self.estado;
             (self.reparto)(n, &|k| {
                 let mut lista = libres.lock().ok().and_then(|mut l| l.pop()).unwrap_or_default();
-                let (a, b) = ((g0 + k) * SUBS_TRAZO, ((g0 + k + 1) * SUBS_TRAZO).min(total));
-                let p = ini.partition_point(|&i| i <= a) - 1;
                 let (mut taller, mut poli, mut junto) = talleres.lock().ok().and_then(|mut t| t.pop()).unwrap_or_default();
-                poli.vaciar();
-                junto.vaciar();
-                let (t, r) = if b <= ini[p + 1] {
-                    (&path[p].0, a - ini[p]..b - ini[p])
-                } else {
-                    for (q, (t, _)) in path.iter().enumerate().skip(p) {
-                        let (x, y) = (a.max(ini[q]), b.min(ini[q + 1]));
-                        if x < y {
-                            junto.copiar(t, x - ini[q]..y - ini[q]);
+                let g_ini = (t0 + k) * por_tarea;
+                let g_fin = (g_ini + por_tarea).min(grupos);
+                for g in g_ini..g_fin {
+                    let (a, b) = (g * SUBS_TRAZO, ((g + 1) * SUBS_TRAZO).min(total));
+                    let p = ini.partition_point(|&i| i <= a) - 1;
+                    poli.vaciar();
+                    junto.vaciar();
+                    let (t, r) = if b <= ini[p + 1] {
+                        (&path[p].0, a - ini[p]..b - ini[p])
+                    } else {
+                        for (q, (t, _)) in path.iter().enumerate().skip(p) {
+                            let (x, y) = (a.max(ini[q]), b.min(ini[q + 1]));
+                            if x < y {
+                                junto.copiar(t, x - ini[q]..y - ini[q]);
+                            }
                         }
+                        (&junto, 0..b - a)
+                    };
+                    let f = trazar(t, r, &e.ctm, &e.pluma, &e.visible, &mut taller, &mut poli);
+                    if f > 0.0
+                        && let Some(geo) = lista.geo(&poli, Regla::NoNulo)
+                    {
+                        lista.ops.push(Op::Pintar(geo, Tinta::lisa(e.trazo.rgb, e.alfa_trazo * f as f32)));
                     }
-                    (&junto, 0..b - a)
-                };
-                let f = trazar(t, r, &e.ctm, &e.pluma, &e.visible, &mut taller, &mut poli);
-                if f > 0.0
-                    && let Some(g) = lista.geo(&poli, Regla::NoNulo)
-                {
-                    lista.ops.push(Op::Pintar(g, Tinta::lisa(e.trazo.rgb, e.alfa_trazo * f as f32)));
                 }
                 if let Ok(mut t) = talleres.lock() {
                     t.push((taller, poli, junto));
                 }
-                let indice = Indice::new(&lista, y0, alto);
+                let indice = if lista.is_empty() { Indice::default() } else { Indice::new(&lista, y0, alto) };
                 if let Ok(mut s) = hechos[k].lock() {
                     *s = (lista, indice);
                 }
@@ -1003,10 +1400,63 @@ impl Interprete<'_> {
             self.destino.libres = libres.into_inner().unwrap_or_default();
             for h in hechos {
                 let (l, i) = h.into_inner().unwrap_or_default();
-                self.destino.anexar(l, i, self.reparto)?;
+                if !l.is_empty() {
+                    self.destino.anexar(l, i, self.reparto)?;
+                }
             }
-            g0 += n;
+            t0 += n;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn corte_cero() -> Corte {
+        Corte { pos: 0, abierto: false, actual: None }
+    }
+
+    #[test]
+    fn recorrer_atajos_y_numeros_validos() {
+        let v = b"10 -20.5 m +.5 -.25 l 0 0 1 1 v 2 2 3 3 y 1 2 3 4 5 6 c h 0 0 10 10 re f 1 2 m 3 4 l S";
+        let r = recorrer(v, &corte_cero(), v.len()).expect("resumen válido");
+        assert!(r.es_vacio());
+    }
+
+    #[test]
+    fn recorrer_rechaza_numeros_invalidos_y_operandos_insuficientes() {
+        for malo in [
+            &b"1..2 3 m"[..],
+            b"1.2.3 4 m",
+            b"123abc 4 m",
+            b". 4 m",
+            b"- 4 m",
+            b"1-2 4 m",
+            b"1234567890123456789012345678901 1 m",
+            b"1 m",
+            b"1 2 3 re",
+            b"1 2 3 4 5 c",
+        ] {
+            assert!(recorrer(malo, &corte_cero(), malo.len()).is_none(), "esperaba None en {:?}", String::from_utf8_lossy(malo));
+        }
+    }
+
+    #[test]
+    fn recorrer_recorte_con_atajo_pintar() {
+        let v = b"0 0 10 10 re W n";
+        let r = recorrer(v, &corte_cero(), v.len()).expect("resumen con recorte");
+        assert!(!r.es_vacio());
+        assert_eq!(r.niveles.len(), 1);
+        assert!(r.niveles[0].0.starts_with(b"0 0 10 10 re W "));
+    }
+
+    #[test]
+    fn recorrer_texto_y_cadenas_escapadas() {
+        let v = b"BT/F1 12.5 Tf 1 0 0 1 10 20 Tm[(hola \\(ok\\)) -5 (fin)] TJ 0 -14 Td(x) Tj ET";
+        let r = recorrer(v, &corte_cero(), v.len()).expect("resumen de texto");
+        assert_eq!(r.niveles.len(), 1);
+        assert_eq!(r.niveles[0].0, b"/F1 12.5 Tf\n");
     }
 }

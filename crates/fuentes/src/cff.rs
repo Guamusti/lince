@@ -212,7 +212,38 @@ impl Cff {
     }
 
     fn leer_codigos(&mut self, i: usize) -> Option<()> {
-        if i <= 1 {
+        if i == 1 {
+            // ExpertEncoding (Adobe Technical Note 5176, apéndice B). El SID 0 es .notdef.
+            const EXPERTA: [u16; 256] = [
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                1, 229, 230, 0, 231, 232, 233, 234, 235, 236, 237, 238, 13, 14, 15, 99,
+                239, 240, 241, 242, 243, 244, 245, 246, 247, 248, 27, 28, 249, 250, 251, 252,
+                0, 253, 254, 255, 256, 257, 0, 0, 0, 258, 0, 0, 259, 260, 261, 262,
+                0, 0, 263, 264, 265, 0, 266, 109, 110, 267, 268, 269, 0, 270, 271, 272,
+                273, 274, 275, 276, 277, 278, 279, 280, 281, 282, 283, 284, 285, 286, 287, 288,
+                289, 290, 291, 292, 293, 294, 295, 296, 297, 298, 299, 300, 301, 302, 303, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 304, 305, 306, 0, 0, 307, 308, 309, 310, 311, 0, 312, 0, 0, 313,
+                0, 0, 314, 315, 0, 0, 316, 317, 318, 0, 0, 0, 158, 155, 163, 319,
+                320, 321, 322, 323, 324, 325, 0, 0, 326, 150, 164, 169, 327, 328, 329, 330,
+                331, 332, 333, 334, 335, 336, 337, 338, 339, 340, 341, 342, 343, 344, 345, 346,
+                347, 348, 349, 350, 351, 352, 353, 354, 355, 356, 357, 358, 359, 360, 361, 362,
+                363, 364, 365, 366, 367, 368, 369, 370, 371, 372, 373, 374, 375, 376, 377, 378,
+            ];
+            let cadenas = &nombres::cff().0;
+            for (c, sid) in EXPERTA.into_iter().enumerate() {
+                if sid != 0
+                    && let Some(&nombre) = cadenas.get(sid as usize)
+                    && let Some(&g) = self.nombres.get(nombre)
+                {
+                    self.codigos.insert(c as u8, g);
+                }
+            }
+            return Some(());
+        }
+        if i == 0 {
             for c in 0..=255u8 {
                 if let Some(&g) = Codificacion::Estandar.nombre(c).and_then(|n| self.nombres.get(n)) {
                     self.codigos.insert(c, g);
@@ -353,5 +384,83 @@ fn leer_fd(d: &[u8], i: usize, n: usize) -> Option<Vec<u8>> {
             Some(v)
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod pruebas {
+    use super::*;
+
+    /// Construye un INDEX CFF con desplazamientos de 1 byte.
+    fn hacer_index(entradas: &[&[u8]]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&(entradas.len() as u16).to_be_bytes());
+        if entradas.is_empty() {
+            return out;
+        }
+        out.push(1); // offSize = 1
+        let mut off = 1u8;
+        out.push(off);
+        for e in entradas {
+            off = off.wrapping_add(e.len() as u8);
+            out.push(off);
+        }
+        for e in entradas {
+            out.extend_from_slice(e);
+        }
+        out
+    }
+
+    /// Construye una fuente CFF mínima con `encoding` (0 = estándar, 1 = experta) y `charset` (0 o 1).
+    fn cff_minimo(encoding: u8, charset: u8, n_glifos: usize) -> Vec<u8> {
+        // Cabecera: major=1, minor=0, hdrSize=4, offSize=1.
+        let mut out = vec![1, 0, 4, 1];
+        // Name INDEX.
+        out.extend(hacer_index(&[b"Prueba"]));
+        // Top DICT INDEX: fijamos primero la longitud para conocer el desplazamiento de CharStrings.
+        let cod_enc = [139u8 + encoding, 16]; // Encoding
+        let cod_cs = [139u8 + charset, 15]; // charset
+        // Usaremos entero de 2 bytes (28 hi lo) para CharStrings (op 17): siempre 4 bytes.
+        let top_len = cod_enc.len() + cod_cs.len() + 4;
+        // Tamaño de Top DICT INDEX = 2 (count) + 1 (offSize) + 2 (offsets) + top_len.
+        let tam_top_index = 5 + top_len;
+        let string_index = hacer_index(&[]);
+        let global_subr = hacer_index(&[]);
+        let off_charstrings = out.len() + tam_top_index + string_index.len() + global_subr.len();
+
+        let mut top = Vec::with_capacity(top_len);
+        top.extend_from_slice(&cod_enc);
+        top.extend_from_slice(&cod_cs);
+        top.push(28);
+        top.extend_from_slice(&(off_charstrings as i16).to_be_bytes());
+        top.push(17); // CharStrings
+        out.extend(hacer_index(&[&top]));
+        out.extend(string_index);
+        out.extend(global_subr);
+        debug_assert_eq!(out.len(), off_charstrings);
+
+        // CharStrings INDEX: todos `endchar` (14).
+        let endchar: &[u8] = &[14];
+        let glifos: Vec<&[u8]> = vec![endchar; n_glifos];
+        out.extend(hacer_index(&glifos));
+        out
+    }
+
+    #[test]
+    fn codificacion_experta_cff() {
+        // Charset Expert (1) contiene 166 glifos (incluido .notdef): space, exclamsmall, ..., Asmall, ..., Ydieresissmall.
+        let f = Cff::abrir(cff_minimo(1, 1, 166)).expect("CFF válido con ExpertEncoding");
+        assert_eq!(f.por_codigo(32), f.por_nombre("space"));
+        assert_eq!(f.por_codigo(33), f.por_nombre("exclamsmall"));
+        assert_eq!(f.por_codigo(97), f.por_nombre("Asmall"));
+        assert_eq!(f.por_codigo(122), f.por_nombre("Zsmall"));
+        assert_eq!(f.por_codigo(255), f.por_nombre("Ydieresissmall"));
+        assert_eq!(f.por_codigo(0), None);
+        assert_ne!(f.por_codigo(97), None);
+
+        // StandardEncoding (0) con ISOAdobe (0) sigue mapeando 'a' -> código 97.
+        let s = Cff::abrir(cff_minimo(0, 0, 128)).expect("CFF válido con StandardEncoding");
+        assert_eq!(s.por_codigo(97), s.por_nombre("a"));
+        assert_eq!(s.por_codigo(32), s.por_nombre("space"));
     }
 }

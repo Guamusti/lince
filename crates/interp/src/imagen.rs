@@ -8,6 +8,7 @@ use raster::Reparto;
 use sintaxis::{Dic, Documento, Error, Flujo, Objeto, Resultado};
 
 use crate::color::{Espacio, booleano, entero, numeros};
+use crate::repartir::por_trozos;
 use crate::textura::{Texeles, Textura};
 
 /// Lado de una imagen: el producto de dos cabe de sobra en u64.
@@ -49,8 +50,54 @@ enum Conversion {
     Cmyk8 { inv: bool },
     /// Un componente de hasta 8 bits: una tabla.
     Tabla(Vec<[u8; 3]>),
-    /// Alfa de una máscara: una tabla de un solo canal.
+    /// Caso general.
     General(Vec<(f64, f64)>),
+}
+
+/// Camino especializado para reducir según el formato de la imagen.
+enum Modo {
+    /// 1 bit sin máscara de color: basta acumular el peso de los bits «activos» (1 float/celda).
+    Bits1 { xor_mask: u8, base_c: [u8; 3], alt_c: [u8; 3], gris: bool },
+    /// 8 bits gris sin máscara de color: un solo canal (1 float/celda).
+    Gris8 { tabla: Option<Box<[u8; 256]>> },
+    /// Sin máscara de color, en RGB (3 floats/celda; el peso total es `peso_x * peso_y`).
+    RgbOpaco,
+    /// Con máscara de color por clave (5 floats/celda: r·a, g·a, b·a, a, peso).
+    ConClave,
+}
+
+/// Información horizontal precalculada para reducir filas.
+struct EjeX {
+    cols: Vec<(u32, f32, f32)>,
+    tramos: Vec<(usize, usize, usize, f32)>, // celda, desde, hasta, peso
+    bordes: Vec<(usize, usize, f32, f32)>,   // columna, celda, peso, peso siguiente
+    peso_x: Vec<f32>,
+}
+
+impl EjeX {
+    fn new(ancho: usize, ex: &Eje) -> EjeX {
+        let mut cols = Vec::with_capacity(ancho);
+        let mut tramos: Vec<(usize, usize, usize, f32)> = Vec::new();
+        let mut bordes: Vec<(usize, usize, f32, f32)> = Vec::new();
+        let mut peso_x = vec![0.0f32; ex.n];
+        for i in 0..ancho {
+            let (c, w, z) = ex.de(i);
+            cols.push((c as u32, w, z));
+            peso_x[c] += w;
+            if z > 0.0 && c + 1 < ex.n {
+                peso_x[c + 1] += z;
+            }
+            if z == 0.0 {
+                match tramos.last_mut() {
+                    Some(t) if t.0 == c && t.2 == i && t.3 == w => t.2 = i + 1,
+                    _ => tramos.push((c, i, i + 1, w)),
+                }
+            } else {
+                bordes.push((i, c, w, z));
+            }
+        }
+        EjeX { cols, tramos, bordes, peso_x }
+    }
 }
 
 /// Una imagen lista para leer.
@@ -77,8 +124,14 @@ pub fn es_mascara(doc: &Documento, d: &Dic) -> bool {
     booleano(doc, d, b"ImageMask") || booleano(doc, d, b"IM")
 }
 
+#[inline(always)]
 fn a8(v: f32) -> u8 {
     (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+}
+
+#[inline(always)]
+fn a8_255(v: f32) -> u8 {
+    (v.clamp(0.0, 255.0) + 0.5) as u8
 }
 
 impl Imagen {
@@ -130,6 +183,47 @@ impl Imagen {
         (self.ancho * self.nc * self.bits as usize).div_ceil(8)
     }
 
+    fn modo_reducir(&self) -> Modo {
+        if self.clave.is_some() {
+            return Modo::ConClave;
+        }
+        if self.bits == 1
+            && self.nc == 1
+            && let Conversion::Tabla(t) = &self.conv
+            && t.len() >= 2
+        {
+            let (c0, c1) = (t[0], t[1]);
+            let l0 = c0[0] as u32 + c0[1] as u32 + c0[2] as u32;
+            let l1 = c1[0] as u32 + c1[1] as u32 + c1[2] as u32;
+            // Acumula el bit menos frecuente (el más oscuro), para saltar bytes de fondo de golpe.
+            let (xor_mask, base_c, alt_c) = if l1 > l0 { (0xFFu8, c1, c0) } else { (0x00u8, c0, c1) };
+            let gris = base_c[0] == base_c[1]
+                && base_c[1] == base_c[2]
+                && alt_c[0] == alt_c[1]
+                && alt_c[1] == alt_c[2];
+            return Modo::Bits1 { xor_mask, base_c, alt_c, gris };
+        }
+        if self.bits == 8
+            && self.nc == 1
+            && let Conversion::Tabla(t) = &self.conv
+            && t.len() == 256
+            && t.iter().all(|p| p[0] == p[1] && p[1] == p[2])
+        {
+            let identidad = t.iter().enumerate().all(|(i, p)| p[0] as usize == i);
+            let tabla = if identidad {
+                None
+            } else {
+                let mut g = Box::new([0u8; 256]);
+                for (i, p) in t.iter().enumerate() {
+                    g[i] = p[0];
+                }
+                Some(g)
+            };
+            return Modo::Gris8 { tabla };
+        }
+        Modo::RgbOpaco
+    }
+
     /// Convierte una fila a RGB y, si hay máscara de color, alfa.
     fn convertir(&self, fila: &[u8], sal: &mut Vec<u8>, alfa: &mut Vec<u8>) {
         sal.clear();
@@ -147,7 +241,42 @@ impl Imagen {
         match &self.conv {
             Conversion::Directa => sal.extend_from_slice(&fila[..self.ancho * 3]),
             Conversion::Cmyk8 { inv } => crate::color::cmyk8_a_rgb8(&fila[..self.ancho * 4], *inv, sal),
-            Conversion::Tabla(t) => sal.extend((0..self.ancho).flat_map(|i| t[muestra(i) as usize])),
+            Conversion::Tabla(t) => {
+                sal.reserve(self.ancho * 3);
+                match bits {
+                    8 => {
+                        for &idx in &fila[..self.ancho] {
+                            sal.extend_from_slice(&t[idx as usize]);
+                        }
+                    }
+                    4 => {
+                        let pares = self.ancho / 2;
+                        for &b in &fila[..pares] {
+                            sal.extend_from_slice(&t[(b >> 4) as usize]);
+                            sal.extend_from_slice(&t[(b & 0x0f) as usize]);
+                        }
+                        if self.ancho & 1 != 0 {
+                            sal.extend_from_slice(&t[(fila[pares] >> 4) as usize]);
+                        }
+                    }
+                    1 => {
+                        let full = self.ancho >> 3;
+                        for &b in &fila[..full] {
+                            for shift in (0..8).rev() {
+                                sal.extend_from_slice(&t[((b >> shift) & 1) as usize]);
+                            }
+                        }
+                        let rem = self.ancho & 7;
+                        if rem != 0 {
+                            let b = fila[full];
+                            for shift in (8 - rem..8).rev() {
+                                sal.extend_from_slice(&t[((b >> shift) & 1) as usize]);
+                            }
+                        }
+                    }
+                    _ => sal.extend((0..self.ancho).flat_map(|i| t[muestra(i) as usize])),
+                }
+            }
             Conversion::General(dec) => {
                 let max = ((1u64 << bits) - 1) as f64;
                 const LOTE: usize = 1024;
@@ -176,43 +305,179 @@ impl Imagen {
         }
     }
 
+    /// Reduce una fila de 1 bit opaca a `fila` (largo `ex.n + 1`). Devuelve `false` si toda la fila es fondo.
+    fn fila_bits1(&self, datos: &[u8], xor_mask: u8, cols: &[(u32, f32, f32)], fila: &mut [f32]) -> bool {
+        let full = self.ancho >> 3;
+        let rem = self.ancho & 7;
+        let mut iniciada = false;
+        let mut procesar_byte = |by: usize, mut b: u8| {
+            if !iniciada {
+                fila.fill(0.0);
+                iniciada = true;
+            }
+            let i0 = by << 3;
+            while b != 0 {
+                let bit = b.leading_zeros() as usize;
+                b ^= 0x80u8 >> bit;
+                let (c, w, z) = cols[i0 + bit];
+                let c = c as usize;
+                fila[c] += w;
+                fila[c + 1] += z;
+            }
+        };
+        let xor64 = u64::from_ne_bytes([xor_mask; 8]);
+        let (bloques, cola) = datos[..full].as_chunks::<8>();
+        for (bi, ch) in bloques.iter().enumerate() {
+            if u64::from_ne_bytes(*ch) == xor64 {
+                continue;
+            }
+            let base = bi << 3;
+            for (j, &raw) in ch.iter().enumerate() {
+                let b = raw ^ xor_mask;
+                if b != 0 {
+                    procesar_byte(base + j, b);
+                }
+            }
+        }
+        let base_cola = bloques.len() << 3;
+        for (j, &raw) in cola.iter().enumerate() {
+            let b = raw ^ xor_mask;
+            if b != 0 {
+                procesar_byte(base_cola + j, b);
+            }
+        }
+        if rem != 0 {
+            let mask = 0xFFu8 << (8 - rem);
+            let b = (datos[full] ^ xor_mask) & mask;
+            if b != 0 {
+                procesar_byte(full, b);
+            }
+        }
+        iniciada
+    }
+
+    /// Reduce una fila de 8 bits gris opaca a `fila` (largo `ex.n + 1`).
+    fn fila_gris8(&self, datos: &[u8], tabla: Option<&[u8; 256]>, ex: &EjeX, fila: &mut [f32]) {
+        fila.fill(0.0);
+        match tabla {
+            None => {
+                for &(c, a, b, w) in &ex.tramos {
+                    let mut s = 0u32;
+                    for &p in &datos[a..b] {
+                        s += p as u32;
+                    }
+                    fila[c] += s as f32 * w;
+                }
+                for &(i, c, w, z) in &ex.bordes {
+                    let g = datos[i] as f32;
+                    fila[c] += g * w;
+                    fila[c + 1] += g * z;
+                }
+            }
+            Some(t) => {
+                for &(c, a, b, w) in &ex.tramos {
+                    let mut s = 0u32;
+                    for &p in &datos[a..b] {
+                        s += t[p as usize] as u32;
+                    }
+                    fila[c] += s as f32 * w;
+                }
+                for &(i, c, w, z) in &ex.bordes {
+                    let g = t[datos[i] as usize] as f32;
+                    fila[c] += g * w;
+                    fila[c + 1] += g * z;
+                }
+            }
+        }
+    }
+
+    /// Reduce una fila RGB opaca a `fila` (largo `ex.n + 1`).
+    fn fila_rgb_opaco(
+        &self,
+        datos: &[u8],
+        ex: &EjeX,
+        fila: &mut [[f32; 3]],
+        rgb_buf: &mut Vec<u8>,
+        alfa: &mut Vec<u8>,
+    ) {
+        fila.fill([0.0; 3]);
+        if self.bits == 8
+            && self.nc == 1
+            && let Conversion::Tabla(t) = &self.conv
+        {
+            for &(c, a, b, w) in &ex.tramos {
+                let mut s = [0u32; 3];
+                for &idx in &datos[a..b] {
+                    let p = t[idx as usize];
+                    s[0] += p[0] as u32;
+                    s[1] += p[1] as u32;
+                    s[2] += p[2] as u32;
+                }
+                let f = &mut fila[c];
+                f[0] += s[0] as f32 * w;
+                f[1] += s[1] as f32 * w;
+                f[2] += s[2] as f32 * w;
+            }
+            for &(i, c, w, z) in &ex.bordes {
+                let p = t[datos[i] as usize];
+                let (r, g, b) = (p[0] as f32, p[1] as f32, p[2] as f32);
+                let f0 = &mut fila[c];
+                f0[0] += r * w;
+                f0[1] += g * w;
+                f0[2] += b * w;
+                let f1 = &mut fila[c + 1];
+                f1[0] += r * z;
+                f1[1] += g * z;
+                f1[2] += b * z;
+            }
+            return;
+        }
+        let rgb: &[u8] = if matches!(self.conv, Conversion::Directa) {
+            datos
+        } else {
+            self.convertir(datos, rgb_buf, alfa);
+            rgb_buf
+        };
+        for &(c, a, b, w) in &ex.tramos {
+            let mut s = [0u32; 3];
+            for p in rgb[3 * a..3 * b].as_chunks::<3>().0 {
+                s[0] += p[0] as u32;
+                s[1] += p[1] as u32;
+                s[2] += p[2] as u32;
+            }
+            let f = &mut fila[c];
+            f[0] += s[0] as f32 * w;
+            f[1] += s[1] as f32 * w;
+            f[2] += s[2] as f32 * w;
+        }
+        for &(i, c, w, z) in &ex.bordes {
+            let p = &rgb[3 * i..3 * i + 3];
+            let (r, g, b) = (p[0] as f32, p[1] as f32, p[2] as f32);
+            let f0 = &mut fila[c];
+            f0[0] += r * w;
+            f0[1] += g * w;
+            f0[2] += b * w;
+            let f1 = &mut fila[c + 1];
+            f1[0] += r * z;
+            f1[1] += g * z;
+            f1[2] += b * z;
+        }
+    }
+
     /// Lee la imagen reduciéndola a la rejilla `ex` × `ey`: color (sin premultiplicar) y alfa de cada celda.
     pub fn reducir(&self, mut o: Box<dyn Origen + Send>, ex: &Eje, ey: &Eje, reparto: Reparto) -> Resultado<Textura> {
+        let sin = || Error::new("sin memoria para la imagen");
+        let celdas = ex.n.checked_mul(ey.n).filter(|&n| n <= TOPE_ENTERA).ok_or_else(sin)?;
         let por = self.por_fila();
         let filas = (BLOQUE / por).clamp(1, self.alto);
-        let sin = || Error::new("sin memoria para la imagen");
-        let reservar = |n: usize| -> Resultado<Vec<u8>> {
+        let reservar_u8 = |n: usize| -> Resultado<Vec<u8>> {
             let mut v = Vec::new();
             v.try_reserve_exact(n).map_err(|_| sin())?;
             v.resize(n, 0);
             Ok(v)
         };
-        let celdas = ex.n.checked_mul(ey.n).filter(|&n| n <= TOPE_ENTERA).ok_or_else(sin)?;
-        // Suma de color por alfa, de alfa y de pesos.
-        let suma: Mutex<Vec<[f32; 5]>> = Mutex::new(vec![[0.0; 5]; celdas]);
-        let cols: Vec<(usize, f32, f32)> = (0..self.ancho).map(|i| ex.de(i)).collect();
-        // Tramos de columnas que caen enteras en una celda: se suman en enteros, y aparte solo los bordes.
-        let mut tramos: Vec<(usize, usize, usize, f32)> = Vec::new(); // celda, desde, hasta, peso
-        let mut bordes: Vec<(usize, usize, f32, f32)> = Vec::new(); // columna, celda, peso, peso siguiente
-        for (i, &(c, w, z)) in cols.iter().enumerate() {
-            if z == 0.0 {
-                match tramos.last_mut() {
-                    Some(t) if t.0 == c && t.2 == i && t.3 == w => t.2 = i + 1,
-                    _ => tramos.push((c, i, i + 1, w)),
-                }
-            } else {
-                bordes.push((i, c, w, z));
-            }
-        }
-        struct Trabajo {
-            fila: Vec<[f32; 5]>,
-            pend: Vec<(usize, Vec<[f32; 5]>)>,
-            rgb: Vec<u8>,
-            alfa: Vec<u8>,
-        }
-        let talleres: Mutex<Vec<Trabajo>> = Mutex::new(Vec::new());
         // Se pide sitio por adelantado para saber si lo hay; luego crece lo que pida cada lectura.
-        let (mut actual, mut otro) = (reservar(filas * por)?, Vec::new());
+        let (mut actual, otro) = (reservar_u8(filas * por)?, Vec::new());
         // Lee detrás de lo que ya hay hasta tener una fila entera. Da cuánto queda, y si se ha acabado.
         let lee = |o: &mut Box<dyn Origen + Send>, b: &mut Vec<u8>, mut hay: usize| -> (usize, bool) {
             while hay < por {
@@ -223,20 +488,309 @@ impl Imagen {
             }
             (hay, false)
         };
-        let (mut hay, mut fin) = lee(&mut o, &mut actual, 0);
+        let (hay, fin) = lee(&mut o, &mut actual, 0);
+        if hay == 0 {
+            let mut v = Vec::new();
+            v.try_reserve_exact(celdas).map_err(|_| sin())?;
+            v.resize(celdas, [0; 4]);
+            return Ok(Textura::sola(ex.n, ey.n, Texeles::Bytes(v)));
+        }
+
+        let ejex = EjeX::new(self.ancho, ex);
+        let modo = self.modo_reducir();
+
+        // Si toda la imagen cabe en el primer bloque y no lleva máscara por clave, se reduce por
+        // franjas de filas de destino directamente en el búfer RGBA: sin búfer `sumas` ni `Mutex`.
+        let mut n0 = (hay / por).min(self.alto);
+        if fin && n0 * por < hay && n0 < self.alto {
+            n0 += 1;
+            if actual.len() < n0 * por {
+                actual.resize(n0 * por, 0);
+            }
+            actual[hay..n0 * por].fill(0);
+        }
+        let sigue0 = n0 < self.alto && !fin;
+        if !sigue0 && !matches!(modo, Modo::ConClave) {
+            return self.reducir_directo(&actual, n0, &ejex, ex, ey, &modo, reparto);
+        }
+
+        // Imagen grande en varios bloques (streaming) o con máscara por clave.
+        match modo {
+            Modo::Bits1 { xor_mask, base_c, alt_c, gris } => {
+                self.reducir_streaming_f1(o, actual, otro, hay, fin, &ejex, ex, ey, reparto, |datos, fila| {
+                    self.fila_bits1(datos, xor_mask, &ejex.cols, fila)
+                }, |sumas, peso_y, v| {
+                    convertir_bits1(sumas, &ejex.peso_x, peso_y, ex.n, base_c, alt_c, gris, v, reparto);
+                })
+            }
+            Modo::Gris8 { tabla } => {
+                self.reducir_streaming_f1(o, actual, otro, hay, fin, &ejex, ex, ey, reparto, |datos, fila| {
+                    self.fila_gris8(datos, tabla.as_deref(), &ejex, fila);
+                    true
+                }, |sumas, peso_y, v| {
+                    convertir_gris8(sumas, &ejex.peso_x, peso_y, ex.n, v, reparto);
+                })
+            }
+            Modo::RgbOpaco => self.reducir_streaming_rgb3(o, actual, otro, hay, fin, &ejex, ex, ey, reparto),
+            Modo::ConClave => self.reducir_streaming_clave(o, actual, otro, hay, fin, &ejex, ex, ey, reparto),
+        }
+    }
+
+    /// Camino sin búfer intermedio ni `Mutex`: toda la imagen ya está en `datos[..n * por]`.
+    #[allow(clippy::too_many_arguments)]
+    fn reducir_directo(
+        &self,
+        datos: &[u8],
+        n_filas: usize,
+        ejex: &EjeX,
+        ex: &Eje,
+        ey: &Eje,
+        modo: &Modo,
+        reparto: Reparto,
+    ) -> Resultado<Textura> {
+        let sin = || Error::new("sin memoria para la imagen");
+        let celdas = ex.n.checked_mul(ey.n).filter(|&n| n <= TOPE_ENTERA).ok_or_else(sin)?;
+        let mut v: Vec<[u8; 4]> = Vec::new();
+        v.try_reserve_exact(celdas).map_err(|_| sin())?;
+        v.resize(celdas, [0; 4]);
+
+        let por = self.por_fila();
+        let mut filas_y: Vec<(usize, f32, f32)> = Vec::with_capacity(n_filas);
+        let mut peso_y = vec![0.0f32; ey.n];
+        let mut rangos_y = vec![(usize::MAX, 0usize); ey.n];
+        for sy in 0..n_filas {
+            let (f, w, z) = ey.de(sy);
+            filas_y.push((f, w, z));
+            if w > 0.0 && f < ey.n {
+                peso_y[f] += w;
+                let r = &mut rangos_y[f];
+                r.0 = r.0.min(sy);
+                r.1 = r.1.max(sy + 1);
+            }
+            if z > 0.0 && f + 1 < ey.n {
+                peso_y[f + 1] += z;
+                let r = &mut rangos_y[f + 1];
+                r.0 = r.0.min(sy);
+                r.1 = r.1.max(sy + 1);
+            }
+        }
+
+        let strip_filas = (ey.n / 32).clamp(4, 128);
+        const SUB: usize = 16;
+
+        match modo {
+            Modo::Bits1 { xor_mask, base_c, alt_c, gris } => {
+                let (xor_mask, base_c, alt_c, gris) = (*xor_mask, *base_c, *alt_c, *gris);
+                por_trozos(&mut v, strip_filas * ex.n, reparto, |k, sal| {
+                    let dy0 = k * strip_filas;
+                    let dy1 = (dy0 + sal.len() / ex.n).min(ey.n);
+                    let mut fila_h = vec![0.0f32; ex.n + 1];
+                    let mut acum = vec![0.0f32; SUB * ex.n];
+                    let mut s0 = dy0;
+                    while s0 < dy1 {
+                        let s1 = (s0 + SUB).min(dy1);
+                        let filas_sub = s1 - s0;
+                        let (mut sy_ini, mut sy_fin) = (usize::MAX, 0usize);
+                        for &(a, b) in &rangos_y[s0..s1] {
+                            sy_ini = sy_ini.min(a);
+                            sy_fin = sy_fin.max(b);
+                        }
+                        let buf = &mut acum[..filas_sub * ex.n];
+                        buf.fill(0.0);
+                        if sy_ini < sy_fin {
+                            for (sy, &(f, w, z)) in filas_y[sy_ini..sy_fin].iter().enumerate() {
+                                let sy = sy_ini + sy;
+                                let toca0 = w > 0.0 && f >= s0 && f < s1;
+                                let toca1 = z > 0.0 && f + 1 >= s0 && f + 1 < s1;
+                                if !toca0 && !toca1 {
+                                    continue;
+                                }
+                                if !self.fila_bits1(&datos[sy * por..][..por], xor_mask, &ejex.cols, &mut fila_h) {
+                                    continue;
+                                }
+                                if toca0 {
+                                    let dst = &mut buf[(f - s0) * ex.n..][..ex.n];
+                                    for (d, &h) in dst.iter_mut().zip(&fila_h[..ex.n]) {
+                                        *d += h * w;
+                                    }
+                                }
+                                if toca1 {
+                                    let dst = &mut buf[(f + 1 - s0) * ex.n..][..ex.n];
+                                    for (d, &h) in dst.iter_mut().zip(&fila_h[..ex.n]) {
+                                        *d += h * z;
+                                    }
+                                }
+                            }
+                        }
+                        let sal_sub = &mut sal[(s0 - dy0) * ex.n..(s1 - dy0) * ex.n];
+                        escribir_bits1_franja(buf, &ejex.peso_x, &peso_y[s0..s1], ex.n, base_c, alt_c, gris, sal_sub);
+                        s0 = s1;
+                    }
+                });
+            }
+            Modo::Gris8 { tabla } => {
+                por_trozos(&mut v, strip_filas * ex.n, reparto, |k, sal| {
+                    let dy0 = k * strip_filas;
+                    let dy1 = (dy0 + sal.len() / ex.n).min(ey.n);
+                    let mut fila_h = vec![0.0f32; ex.n + 1];
+                    let mut acum = vec![0.0f32; SUB * ex.n];
+                    let mut s0 = dy0;
+                    while s0 < dy1 {
+                        let s1 = (s0 + SUB).min(dy1);
+                        let filas_sub = s1 - s0;
+                        let (mut sy_ini, mut sy_fin) = (usize::MAX, 0usize);
+                        for &(a, b) in &rangos_y[s0..s1] {
+                            sy_ini = sy_ini.min(a);
+                            sy_fin = sy_fin.max(b);
+                        }
+                        let buf = &mut acum[..filas_sub * ex.n];
+                        buf.fill(0.0);
+                        if sy_ini < sy_fin {
+                            for (sy, &(f, w, z)) in filas_y[sy_ini..sy_fin].iter().enumerate() {
+                                let sy = sy_ini + sy;
+                                let toca0 = w > 0.0 && f >= s0 && f < s1;
+                                let toca1 = z > 0.0 && f + 1 >= s0 && f + 1 < s1;
+                                if !toca0 && !toca1 {
+                                    continue;
+                                }
+                                self.fila_gris8(&datos[sy * por..][..por], tabla.as_deref(), ejex, &mut fila_h);
+                                if toca0 {
+                                    let dst = &mut buf[(f - s0) * ex.n..][..ex.n];
+                                    for (d, &h) in dst.iter_mut().zip(&fila_h[..ex.n]) {
+                                        *d += h * w;
+                                    }
+                                }
+                                if toca1 {
+                                    let dst = &mut buf[(f + 1 - s0) * ex.n..][..ex.n];
+                                    for (d, &h) in dst.iter_mut().zip(&fila_h[..ex.n]) {
+                                        *d += h * z;
+                                    }
+                                }
+                            }
+                        }
+                        let sal_sub = &mut sal[(s0 - dy0) * ex.n..(s1 - dy0) * ex.n];
+                        escribir_gris8_franja(buf, &ejex.peso_x, &peso_y[s0..s1], ex.n, sal_sub);
+                        s0 = s1;
+                    }
+                });
+            }
+            Modo::RgbOpaco => {
+                por_trozos(&mut v, strip_filas * ex.n, reparto, |k, sal| {
+                    let dy0 = k * strip_filas;
+                    let dy1 = (dy0 + sal.len() / ex.n).min(ey.n);
+                    let mut fila_h = vec![[0.0f32; 3]; ex.n + 1];
+                    let mut acum = vec![[0.0f32; 3]; SUB * ex.n];
+                    let mut rgb_buf = Vec::new();
+                    let mut alfa_buf = Vec::new();
+                    let mut s0 = dy0;
+                    while s0 < dy1 {
+                        let s1 = (s0 + SUB).min(dy1);
+                        let filas_sub = s1 - s0;
+                        let (mut sy_ini, mut sy_fin) = (usize::MAX, 0usize);
+                        for &(a, b) in &rangos_y[s0..s1] {
+                            sy_ini = sy_ini.min(a);
+                            sy_fin = sy_fin.max(b);
+                        }
+                        let buf = &mut acum[..filas_sub * ex.n];
+                        buf.fill([0.0; 3]);
+                        if sy_ini < sy_fin {
+                            for (sy, &(f, w, z)) in filas_y[sy_ini..sy_fin].iter().enumerate() {
+                                let sy = sy_ini + sy;
+                                let toca0 = w > 0.0 && f >= s0 && f < s1;
+                                let toca1 = z > 0.0 && f + 1 >= s0 && f + 1 < s1;
+                                if !toca0 && !toca1 {
+                                    continue;
+                                }
+                                self.fila_rgb_opaco(&datos[sy * por..][..por], ejex, &mut fila_h, &mut rgb_buf, &mut alfa_buf);
+                                if toca0 {
+                                    let dst = &mut buf[(f - s0) * ex.n..][..ex.n];
+                                    for (d, h) in dst.iter_mut().zip(&fila_h[..ex.n]) {
+                                        d[0] += h[0] * w;
+                                        d[1] += h[1] * w;
+                                        d[2] += h[2] * w;
+                                    }
+                                }
+                                if toca1 {
+                                    let dst = &mut buf[(f + 1 - s0) * ex.n..][..ex.n];
+                                    for (d, h) in dst.iter_mut().zip(&fila_h[..ex.n]) {
+                                        d[0] += h[0] * z;
+                                        d[1] += h[1] * z;
+                                        d[2] += h[2] * z;
+                                    }
+                                }
+                            }
+                        }
+                        let sal_sub = &mut sal[(s0 - dy0) * ex.n..(s1 - dy0) * ex.n];
+                        escribir_rgb3_franja(buf, &ejex.peso_x, &peso_y[s0..s1], ex.n, sal_sub);
+                        s0 = s1;
+                    }
+                });
+            }
+            Modo::ConClave => return Err(Error::new("modo no admitido en reducción directa")),
+        }
+        Ok(Textura::sola(ex.n, ey.n, Texeles::Bytes(v)))
+    }
+
+    /// Streaming de 1 canal (`f32`) por franjas de `Mutex` sin contención global.
+    #[allow(clippy::too_many_arguments)]
+    fn reducir_streaming_f1(
+        &self,
+        mut o: Box<dyn Origen + Send>,
+        mut actual: Vec<u8>,
+        mut otro: Vec<u8>,
+        mut hay: usize,
+        mut fin: bool,
+        _ejex: &EjeX,
+        ex: &Eje,
+        ey: &Eje,
+        reparto: Reparto,
+        fila_fn: impl Fn(&[u8], &mut [f32]) -> bool + Sync,
+        convertir_fn: impl Fn(&[f32], &[f32], &mut [[u8; 4]]),
+    ) -> Resultado<Textura> {
+        let sin = || Error::new("sin memoria para la imagen");
+        let celdas = ex.n.checked_mul(ey.n).filter(|&n| n <= TOPE_ENTERA).ok_or_else(sin)?;
+        let por = self.por_fila();
+        let filas = (BLOQUE / por).clamp(1, self.alto);
+        let mut sumas = Vec::new();
+        sumas.try_reserve_exact(celdas).map_err(|_| sin())?;
+        sumas.resize(celdas, 0.0f32);
+        let filas_franja = (4096 / ex.n).max(1);
+        let suma: Vec<Mutex<&mut [f32]>> = sumas.chunks_mut(filas_franja * ex.n).map(Mutex::new).collect();
+        struct Trabajo {
+            fila: Vec<f32>,
+            pend: Vec<(usize, Vec<f32>)>,
+        }
+        let talleres: Mutex<Vec<Trabajo>> = Mutex::new(Vec::new());
+        let lee = |o: &mut Box<dyn Origen + Send>, b: &mut Vec<u8>, mut hay: usize| -> (usize, bool) {
+            while hay < por {
+                match o.anexar(b, hay, filas * por - hay) {
+                    Ok(0) | Err(_) => return (hay, true),
+                    Ok(k) => hay += k,
+                }
+            }
+            (hay, false)
+        };
+        let mut peso_y = vec![0.0f32; ey.n];
         let mut y0 = 0;
         while y0 < self.alto && hay > 0 {
             let mut n = (hay / por).min(self.alto - y0);
             if fin && n * por < hay && y0 + n < self.alto {
-                // Lo que falte de una fila cortada queda a cero.
                 n += 1;
                 if actual.len() < n * por {
                     actual.resize(n * por, 0);
                 }
                 actual[hay..n * por].fill(0);
             }
+            for y in 0..n {
+                let (f, w, z) = ey.de(y0 + y);
+                if w > 0.0 && f < ey.n {
+                    peso_y[f] += w;
+                }
+                if z > 0.0 && f + 1 < ey.n {
+                    peso_y[f + 1] += z;
+                }
+            }
             let sigue = y0 + n < self.alto && !fin;
-            // El trozo de fila que sobra va al principio de lo siguiente, que se lee mientras se suma esto.
             let resto = if sigue { hay - n * por } else { 0 };
             if otro.len() < resto {
                 otro.resize(resto, 0);
@@ -244,8 +798,8 @@ impl Imagen {
             otro[..resto].copy_from_slice(&actual[n * por..][..resto]);
             let a_la_vez = sigue && !o.reparte();
             let leido = Mutex::new((&mut o, &mut otro, (0, true)));
-            const PARTE: usize = 4;
-            let partes = n.div_ceil(PARTE);
+            let parte = (n / 32).clamp(8, 64);
+            let partes = n.div_ceil(parte);
             reparto(partes + a_la_vez as usize, &|k| {
                 let k = if a_la_vez {
                     if k == 0 {
@@ -259,28 +813,44 @@ impl Imagen {
                 } else {
                     k
                 };
-                let r = k * PARTE..((k + 1) * PARTE).min(n);
+                let r = k * parte..((k + 1) * parte).min(n);
                 let mut t = talleres.lock().ok().and_then(|mut v| v.pop()).unwrap_or_else(|| Trabajo {
-                    fila: vec![[0.0; 5]; ex.n],
+                    fila: vec![0.0; ex.n + 1],
                     pend: Vec::new(),
-                    rgb: Vec::new(),
-                    alfa: Vec::new(),
                 });
-                self.sumar(
-                    &actual,
-                    r,
-                    y0,
-                    &cols,
-                    &tramos,
-                    &bordes,
-                    ex,
-                    ey,
-                    &suma,
-                    &mut t.fila,
-                    &mut t.pend,
-                    &mut t.rgb,
-                    &mut t.alfa,
-                );
+                let mut usadas = 0usize;
+                for y in r {
+                    if !fila_fn(&actual[y * por..][..por], &mut t.fila) {
+                        continue;
+                    }
+                    let (f, w, z) = ey.de(y0 + y);
+                    for (f, w) in [(f, w), (f + 1, z)] {
+                        if w <= 0.0 || f >= ey.n {
+                            continue;
+                        }
+                        let idx = t.pend[..usadas].iter().position(|p| p.0 == f).unwrap_or_else(|| {
+                            if usadas == t.pend.len() {
+                                t.pend.push((f, vec![0.0; ex.n]));
+                            } else {
+                                t.pend[usadas].0 = f;
+                                t.pend[usadas].1.fill(0.0);
+                            }
+                            let idx = usadas;
+                            usadas += 1;
+                            idx
+                        });
+                        for (s, &v) in t.pend[idx].1.iter_mut().zip(&t.fila[..ex.n]) {
+                            *s += v * w;
+                        }
+                    }
+                }
+                for &(f, ref v) in &t.pend[..usadas] {
+                    if let Ok(mut s) = suma[f / filas_franja].lock() {
+                        for (s, &v) in s[(f % filas_franja) * ex.n..].iter_mut().zip(v) {
+                            *s += v;
+                        }
+                    }
+                }
                 if let Ok(mut v) = talleres.lock() {
                     v.push(t);
                 }
@@ -293,176 +863,330 @@ impl Imagen {
             std::mem::swap(&mut actual, &mut otro);
             y0 += n;
         }
-        let suma = suma.into_inner().map_err(|_| Error::new("error al reducir la imagen"))?;
-        let v = suma
-            .iter()
-            .map(|s| {
-                if s[3] <= 0.0 || s[4] <= 0.0 {
-                    return [0; 4];
-                }
-                let k = 1.0 / (s[3] * 255.0);
-                [a8(s[0] * k), a8(s[1] * k), a8(s[2] * k), a8(s[3] / s[4])]
-            })
-            .collect();
+        if suma.iter().any(Mutex::is_poisoned) {
+            return Err(Error::new("error al reducir la imagen"));
+        }
+        drop(suma);
+        let mut v = Vec::new();
+        v.try_reserve_exact(celdas).map_err(|_| sin())?;
+        v.resize(celdas, [0; 4]);
+        convertir_fn(&sumas, &peso_y, &mut v);
         Ok(Textura::sola(ex.n, ey.n, Texeles::Bytes(v)))
     }
 
+    /// Streaming RGB opaco (`[f32; 3]`) por franjas de `Mutex` sin contención global.
     #[allow(clippy::too_many_arguments)]
-    fn sumar(
+    fn reducir_streaming_rgb3(
         &self,
-        datos: &[u8],
-        filas: std::ops::Range<usize>,
-        y0: usize,
-        cols: &[(usize, f32, f32)],
-        tramos: &[(usize, usize, usize, f32)],
-        bordes: &[(usize, usize, f32, f32)],
+        mut o: Box<dyn Origen + Send>,
+        mut actual: Vec<u8>,
+        mut otro: Vec<u8>,
+        mut hay: usize,
+        mut fin: bool,
+        ejex: &EjeX,
         ex: &Eje,
         ey: &Eje,
-        suma: &Mutex<Vec<[f32; 5]>>,
-        fila: &mut [[f32; 5]],
-        pend: &mut Vec<(usize, Vec<[f32; 5]>)>,
-        rgb_buf: &mut Vec<u8>,
-        alfa: &mut Vec<u8>,
-    ) {
+        reparto: Reparto,
+    ) -> Resultado<Textura> {
+        let sin = || Error::new("sin memoria para la imagen");
+        let celdas = ex.n.checked_mul(ey.n).filter(|&n| n <= TOPE_ENTERA).ok_or_else(sin)?;
         let por = self.por_fila();
-        let sin_clave = self.clave.is_none();
-        let b1 = if self.bits == 1 && self.nc == 1 && sin_clave {
-            match &self.conv {
-                Conversion::Tabla(t) if t.len() >= 2 => Some((t[0], t[1])),
-                _ => None,
+        let filas = (BLOQUE / por).clamp(1, self.alto);
+        let mut sumas = Vec::new();
+        sumas.try_reserve_exact(celdas).map_err(|_| sin())?;
+        sumas.resize(celdas, [0.0f32; 3]);
+        let filas_franja = (4096 / ex.n).max(1);
+        let suma: Vec<Mutex<&mut [[f32; 3]]>> = sumas.chunks_mut(filas_franja * ex.n).map(Mutex::new).collect();
+        struct Trabajo {
+            fila: Vec<[f32; 3]>,
+            pend: Vec<(usize, Vec<[f32; 3]>)>,
+            rgb: Vec<u8>,
+            alfa: Vec<u8>,
+        }
+        let talleres: Mutex<Vec<Trabajo>> = Mutex::new(Vec::new());
+        let lee = |o: &mut Box<dyn Origen + Send>, b: &mut Vec<u8>, mut hay: usize| -> (usize, bool) {
+            while hay < por {
+                match o.anexar(b, hay, filas * por - hay) {
+                    Ok(0) | Err(_) => return (hay, true),
+                    Ok(k) => hay += k,
+                }
             }
-        } else {
-            None
+            (hay, false)
         };
-        let mut usadas = 0usize;
-        for y in filas {
-            let datos = &datos[y * por..][..por];
-            fila.fill([0.0; 5]);
-            if let Some((c0, c1)) = b1 {
-                let c0f = c0.map(f32::from);
-                let c1f = c1.map(f32::from);
-                for &(c, a, b, w) in tramos {
-                    let unos = contar_unos(datos, a, b) as f32;
-                    let n = (b - a) as f32;
-                    let ceros = n - unos;
-                    let f = &mut fila[c];
-                    f[0] += (ceros * c0f[0] + unos * c1f[0]) * w;
-                    f[1] += (ceros * c0f[1] + unos * c1f[1]) * w;
-                    f[2] += (ceros * c0f[2] + unos * c1f[2]) * w;
-                    f[3] += n * w;
-                    f[4] += n * w;
+        let mut peso_y = vec![0.0f32; ey.n];
+        let mut y0 = 0;
+        while y0 < self.alto && hay > 0 {
+            let mut n = (hay / por).min(self.alto - y0);
+            if fin && n * por < hay && y0 + n < self.alto {
+                n += 1;
+                if actual.len() < n * por {
+                    actual.resize(n * por, 0);
                 }
-                for &(i, c, w, z) in bordes {
-                    let p = if (datos[i >> 3] >> (7 - (i & 7))) & 1 != 0 { c1f } else { c0f };
-                    if w > 0.0 && c < ex.n {
-                        let f = &mut fila[c];
-                        f[0] += p[0] * w;
-                        f[1] += p[1] * w;
-                        f[2] += p[2] * w;
-                        f[3] += w;
-                        f[4] += w;
-                    }
-                    if z > 0.0 && c + 1 < ex.n {
-                        let f = &mut fila[c + 1];
-                        f[0] += p[0] * z;
-                        f[1] += p[1] * z;
-                        f[2] += p[2] * z;
-                        f[3] += z;
-                        f[4] += z;
-                    }
+                actual[hay..n * por].fill(0);
+            }
+            for y in 0..n {
+                let (f, w, z) = ey.de(y0 + y);
+                if w > 0.0 && f < ey.n {
+                    peso_y[f] += w;
                 }
-            } else {
-                let rgb: &[u8] = if matches!(self.conv, Conversion::Directa) && sin_clave {
-                    datos
+                if z > 0.0 && f + 1 < ey.n {
+                    peso_y[f + 1] += z;
+                }
+            }
+            let sigue = y0 + n < self.alto && !fin;
+            let resto = if sigue { hay - n * por } else { 0 };
+            if otro.len() < resto {
+                otro.resize(resto, 0);
+            }
+            otro[..resto].copy_from_slice(&actual[n * por..][..resto]);
+            let a_la_vez = sigue && !o.reparte();
+            let leido = Mutex::new((&mut o, &mut otro, (0, true)));
+            let parte = (n / 32).clamp(8, 64);
+            let partes = n.div_ceil(parte);
+            reparto(partes + a_la_vez as usize, &|k| {
+                let k = if a_la_vez {
+                    if k == 0 {
+                        if let Ok(mut l) = leido.lock() {
+                            let (o, b, r) = &mut *l;
+                            *r = lee(o, b, resto);
+                        }
+                        return;
+                    }
+                    k - 1
                 } else {
-                    self.convertir(datos, rgb_buf, alfa);
-                    rgb_buf
+                    k
                 };
-                if sin_clave {
-                    for &(c, a, b, w) in tramos {
-                        let mut s = [0u32; 3];
-                        for p in rgb[3 * a..3 * b].as_chunks::<3>().0 {
-                            s[0] += p[0] as u32;
-                            s[1] += p[1] as u32;
-                            s[2] += p[2] as u32;
+                let r = k * parte..((k + 1) * parte).min(n);
+                let mut t = talleres.lock().ok().and_then(|mut v| v.pop()).unwrap_or_else(|| Trabajo {
+                    fila: vec![[0.0; 3]; ex.n + 1],
+                    pend: Vec::new(),
+                    rgb: Vec::new(),
+                    alfa: Vec::new(),
+                });
+                let mut usadas = 0usize;
+                for y in r {
+                    self.fila_rgb_opaco(&actual[y * por..][..por], ejex, &mut t.fila, &mut t.rgb, &mut t.alfa);
+                    let (f, w, z) = ey.de(y0 + y);
+                    for (f, w) in [(f, w), (f + 1, z)] {
+                        if w <= 0.0 || f >= ey.n {
+                            continue;
                         }
-                        let f = &mut fila[c];
-                        let n = (b - a) as f32;
-                        f[0] += s[0] as f32 * w;
-                        f[1] += s[1] as f32 * w;
-                        f[2] += s[2] as f32 * w;
-                        f[3] += n * w;
-                        f[4] += n * w;
-                    }
-                    for &(i, c, w, z) in bordes {
-                        let p = &rgb[3 * i..3 * i + 3];
-                        let (r, g, b) = (p[0] as f32, p[1] as f32, p[2] as f32);
-                        if w > 0.0 && c < ex.n {
-                            let f = &mut fila[c];
-                            f[0] += r * w;
-                            f[1] += g * w;
-                            f[2] += b * w;
-                            f[3] += w;
-                            f[4] += w;
-                        }
-                        if z > 0.0 && c + 1 < ex.n {
-                            let f = &mut fila[c + 1];
-                            f[0] += r * z;
-                            f[1] += g * z;
-                            f[2] += b * z;
-                            f[3] += z;
-                            f[4] += z;
+                        let idx = t.pend[..usadas].iter().position(|p| p.0 == f).unwrap_or_else(|| {
+                            if usadas == t.pend.len() {
+                                t.pend.push((f, vec![[0.0; 3]; ex.n]));
+                            } else {
+                                t.pend[usadas].0 = f;
+                                t.pend[usadas].1.fill([0.0; 3]);
+                            }
+                            let idx = usadas;
+                            usadas += 1;
+                            idx
+                        });
+                        for (s, v) in t.pend[idx].1.iter_mut().zip(&t.fila[..ex.n]) {
+                            s[0] += v[0] * w;
+                            s[1] += v[1] * w;
+                            s[2] += v[2] * w;
                         }
                     }
+                }
+                for &(f, ref v) in &t.pend[..usadas] {
+                    if let Ok(mut s) = suma[f / filas_franja].lock() {
+                        for (s, v) in s[(f % filas_franja) * ex.n..].iter_mut().zip(v) {
+                            s[0] += v[0];
+                            s[1] += v[1];
+                            s[2] += v[2];
+                        }
+                    }
+                }
+                if let Ok(mut v) = talleres.lock() {
+                    v.push(t);
+                }
+            });
+            if !sigue {
+                break;
+            }
+            let Ok((o, b, r)) = leido.into_inner() else { break };
+            (hay, fin) = if a_la_vez { r } else { lee(o, b, resto) };
+            std::mem::swap(&mut actual, &mut otro);
+            y0 += n;
+        }
+        if suma.iter().any(Mutex::is_poisoned) {
+            return Err(Error::new("error al reducir la imagen"));
+        }
+        drop(suma);
+        let mut v = Vec::new();
+        v.try_reserve_exact(celdas).map_err(|_| sin())?;
+        v.resize(celdas, [0; 4]);
+        let strip = (ey.n / 32).clamp(4, 128);
+        por_trozos(&mut v, strip * ex.n, reparto, |k, sal| {
+            let dy0 = k * strip;
+            let dy1 = (dy0 + sal.len() / ex.n).min(ey.n);
+            escribir_rgb3_franja(&sumas[dy0 * ex.n..dy1 * ex.n], &ejex.peso_x, &peso_y[dy0..dy1], ex.n, sal);
+        });
+        Ok(Textura::sola(ex.n, ey.n, Texeles::Bytes(v)))
+    }
+
+    /// Streaming general con máscara de color por clave (`[f32; 5]`) por franjas de `Mutex`.
+    #[allow(clippy::too_many_arguments)]
+    fn reducir_streaming_clave(
+        &self,
+        mut o: Box<dyn Origen + Send>,
+        mut actual: Vec<u8>,
+        mut otro: Vec<u8>,
+        mut hay: usize,
+        mut fin: bool,
+        ejex: &EjeX,
+        ex: &Eje,
+        ey: &Eje,
+        reparto: Reparto,
+    ) -> Resultado<Textura> {
+        let sin = || Error::new("sin memoria para la imagen");
+        let celdas = ex.n.checked_mul(ey.n).filter(|&n| n <= TOPE_ENTERA).ok_or_else(sin)?;
+        let por = self.por_fila();
+        let filas = (BLOQUE / por).clamp(1, self.alto);
+        let mut sumas = Vec::new();
+        sumas.try_reserve_exact(celdas).map_err(|_| sin())?;
+        sumas.resize(celdas, [0.0f32; 5]);
+        let filas_franja = (4096 / ex.n).max(1);
+        let suma: Vec<Mutex<&mut [[f32; 5]]>> = sumas.chunks_mut(filas_franja * ex.n).map(Mutex::new).collect();
+        struct Trabajo {
+            fila: Vec<[f32; 5]>,
+            pend: Vec<(usize, Vec<[f32; 5]>)>,
+            rgb: Vec<u8>,
+            alfa: Vec<u8>,
+        }
+        let talleres: Mutex<Vec<Trabajo>> = Mutex::new(Vec::new());
+        let lee = |o: &mut Box<dyn Origen + Send>, b: &mut Vec<u8>, mut hay: usize| -> (usize, bool) {
+            while hay < por {
+                match o.anexar(b, hay, filas * por - hay) {
+                    Ok(0) | Err(_) => return (hay, true),
+                    Ok(k) => hay += k,
+                }
+            }
+            (hay, false)
+        };
+        let mut y0 = 0;
+        while y0 < self.alto && hay > 0 {
+            let mut n = (hay / por).min(self.alto - y0);
+            if fin && n * por < hay && y0 + n < self.alto {
+                n += 1;
+                if actual.len() < n * por {
+                    actual.resize(n * por, 0);
+                }
+                actual[hay..n * por].fill(0);
+            }
+            let sigue = y0 + n < self.alto && !fin;
+            let resto = if sigue { hay - n * por } else { 0 };
+            if otro.len() < resto {
+                otro.resize(resto, 0);
+            }
+            otro[..resto].copy_from_slice(&actual[n * por..][..resto]);
+            let a_la_vez = sigue && !o.reparte();
+            let leido = Mutex::new((&mut o, &mut otro, (0, true)));
+            let parte = (n / 32).clamp(8, 64);
+            let partes = n.div_ceil(parte);
+            reparto(partes + a_la_vez as usize, &|k| {
+                let k = if a_la_vez {
+                    if k == 0 {
+                        if let Ok(mut l) = leido.lock() {
+                            let (o, b, r) = &mut *l;
+                            *r = lee(o, b, resto);
+                        }
+                        return;
+                    }
+                    k - 1
                 } else {
-                    for (i, &(c, w, z)) in cols.iter().enumerate() {
-                        let a = alfa[i] as f32 * (1.0 / 255.0);
-                        let p = &rgb[3 * i..3 * i + 3];
+                    k
+                };
+                let r = k * parte..((k + 1) * parte).min(n);
+                let mut t = talleres.lock().ok().and_then(|mut v| v.pop()).unwrap_or_else(|| Trabajo {
+                    fila: vec![[0.0; 5]; ex.n],
+                    pend: Vec::new(),
+                    rgb: Vec::new(),
+                    alfa: Vec::new(),
+                });
+                let mut usadas = 0usize;
+                for y in r {
+                    let fila_datos = &actual[y * por..][..por];
+                    t.fila.fill([0.0; 5]);
+                    self.convertir(fila_datos, &mut t.rgb, &mut t.alfa);
+                    for (i, &(c, w, z)) in ejex.cols.iter().enumerate() {
+                        let c = c as usize;
+                        let a = t.alfa[i] as f32 * (1.0 / 255.0);
+                        let p = &t.rgb[3 * i..3 * i + 3];
                         let v = [p[0] as f32 * a, p[1] as f32 * a, p[2] as f32 * a, a, 1.0];
                         for (c, w) in [(c, w), (c + 1, z)] {
                             if w > 0.0 && c < ex.n {
-                                fila[c].iter_mut().zip(v).for_each(|(f, v)| *f += v * w);
+                                t.fila[c].iter_mut().zip(v).for_each(|(f, v)| *f += v * w);
                             }
                         }
                     }
+                    let (f, w, z) = ey.de(y0 + y);
+                    for (f, w) in [(f, w), (f + 1, z)] {
+                        if w <= 0.0 || f >= ey.n {
+                            continue;
+                        }
+                        let idx = t.pend[..usadas].iter().position(|p| p.0 == f).unwrap_or_else(|| {
+                            if usadas == t.pend.len() {
+                                t.pend.push((f, vec![[0.0; 5]; ex.n]));
+                            } else {
+                                t.pend[usadas].0 = f;
+                                t.pend[usadas].1.fill([0.0; 5]);
+                            }
+                            let idx = usadas;
+                            usadas += 1;
+                            idx
+                        });
+                        for (s, v) in t.pend[idx].1.iter_mut().zip(&t.fila) {
+                            s[0] += v[0] * w;
+                            s[1] += v[1] * w;
+                            s[2] += v[2] * w;
+                            s[3] += v[3] * w;
+                            s[4] += v[4] * w;
+                        }
+                    }
                 }
+                for &(f, ref v) in &t.pend[..usadas] {
+                    if let Ok(mut s) = suma[f / filas_franja].lock() {
+                        for (s, v) in s[(f % filas_franja) * ex.n..].iter_mut().zip(v) {
+                            s[0] += v[0];
+                            s[1] += v[1];
+                            s[2] += v[2];
+                            s[3] += v[3];
+                            s[4] += v[4];
+                        }
+                    }
+                }
+                if let Ok(mut v) = talleres.lock() {
+                    v.push(t);
+                }
+            });
+            if !sigue {
+                break;
             }
-            let (f, w, z) = ey.de(y0 + y);
-            for (f, w) in [(f, w), (f + 1, z)] {
-                if w <= 0.0 || f >= ey.n {
+            let Ok((o, b, r)) = leido.into_inner() else { break };
+            (hay, fin) = if a_la_vez { r } else { lee(o, b, resto) };
+            std::mem::swap(&mut actual, &mut otro);
+            y0 += n;
+        }
+        if suma.iter().any(Mutex::is_poisoned) {
+            return Err(Error::new("error al reducir la imagen"));
+        }
+        drop(suma);
+        let mut v = Vec::new();
+        v.try_reserve_exact(celdas).map_err(|_| sin())?;
+        v.resize(celdas, [0; 4]);
+        const LOTE: usize = 8192;
+        por_trozos(&mut v, LOTE, reparto, |k, t| {
+            for (p, s) in t.iter_mut().zip(&sumas[k * LOTE..]) {
+                if s[3] <= 0.0 || s[4] <= 0.0 {
                     continue;
                 }
-                let k = pend[..usadas].iter().position(|p| p.0 == f).unwrap_or_else(|| {
-                    if usadas == pend.len() {
-                        pend.push((f, vec![[0.0; 5]; ex.n]));
-                    } else {
-                        pend[usadas].0 = f;
-                        pend[usadas].1.fill([0.0; 5]);
-                    }
-                    let k = usadas;
-                    usadas += 1;
-                    k
-                });
-                for (s, v) in pend[k].1.iter_mut().zip(fila.iter()) {
-                    s[0] += v[0] * w;
-                    s[1] += v[1] * w;
-                    s[2] += v[2] * w;
-                    s[3] += v[3] * w;
-                    s[4] += v[4] * w;
-                }
+                let k = 1.0 / (s[3] * 255.0);
+                *p = [a8(s[0] * k), a8(s[1] * k), a8(s[2] * k), a8(s[3] / s[4])];
             }
-        }
-        if let Ok(mut s) = suma.lock() {
-            for (f, v) in &pend[..usadas] {
-                for (s, v) in s[f * ex.n..].iter_mut().zip(v) {
-                    s[0] += v[0];
-                    s[1] += v[1];
-                    s[2] += v[2];
-                    s[3] += v[3];
-                    s[4] += v[4];
-                }
-            }
-        }
+        });
+        Ok(Textura::sola(ex.n, ey.n, Texeles::Bytes(v)))
     }
 
     /// Texel a texel, sin sumar nada. Las filas que falten quedan transparentes.
@@ -478,6 +1202,7 @@ impl Imagen {
         let mut datos = Vec::new();
         datos.try_reserve_exact(filas * por).map_err(|_| sin())?;
         datos.resize(filas * por, 0);
+        let sin_clave = self.clave.is_none();
         for sal in v.chunks_mut(filas * w) {
             let quiere = sal.len() / w * por;
             let mut hay = 0;
@@ -495,9 +1220,73 @@ impl Imagen {
                 let Ok(mut sal) = partes[k].lock() else {
                     return;
                 };
+                if sin_clave {
+                    match (&self.conv, self.bits) {
+                        (Conversion::Directa, _) => {
+                            for (sal, fila) in sal.chunks_exact_mut(w).zip(datos[k * FILAS * por..].chunks_exact(por)) {
+                                for (s, p) in sal.iter_mut().zip(fila[..w * 3].as_chunks::<3>().0) {
+                                    *s = [p[0], p[1], p[2], 255];
+                                }
+                            }
+                            return;
+                        }
+                        (Conversion::Tabla(t), 8) => {
+                            for (sal, fila) in sal.chunks_exact_mut(w).zip(datos[k * FILAS * por..].chunks_exact(por)) {
+                                for (s, &idx) in sal.iter_mut().zip(&fila[..w]) {
+                                    let p = t[idx as usize];
+                                    *s = [p[0], p[1], p[2], 255];
+                                }
+                            }
+                            return;
+                        }
+                        (Conversion::Tabla(t), 4) => {
+                            let pares = w / 2;
+                            for (sal, fila) in sal.chunks_exact_mut(w).zip(datos[k * FILAS * por..].chunks_exact(por)) {
+                                for (par, &b) in sal[..pares * 2].as_chunks_mut::<2>().0.iter_mut().zip(&fila[..pares]) {
+                                    let p0 = t[(b >> 4) as usize];
+                                    let p1 = t[(b & 0x0f) as usize];
+                                    par[0] = [p0[0], p0[1], p0[2], 255];
+                                    par[1] = [p1[0], p1[1], p1[2], 255];
+                                }
+                                if w & 1 != 0 {
+                                    let p0 = t[(fila[pares] >> 4) as usize];
+                                    sal[pares * 2] = [p0[0], p0[1], p0[2], 255];
+                                }
+                            }
+                            return;
+                        }
+                        (Conversion::Tabla(t), 1) if t.len() >= 2 => {
+                            let c0 = [t[0][0], t[0][1], t[0][2], 255];
+                            let c1 = [t[1][0], t[1][1], t[1][2], 255];
+                            let full = w >> 3;
+                            let rem = w & 7;
+                            for (sal, fila) in sal.chunks_exact_mut(w).zip(datos[k * FILAS * por..].chunks_exact(por)) {
+                                for (chunk, &b) in sal[..full << 3].as_chunks_mut::<8>().0.iter_mut().zip(&fila[..full]) {
+                                    if b == 0 {
+                                        chunk.fill(c0);
+                                    } else if b == 0xFF {
+                                        chunk.fill(c1);
+                                    } else {
+                                        for (bit, s) in chunk.iter_mut().enumerate() {
+                                            *s = if (b >> (7 - bit)) & 1 != 0 { c1 } else { c0 };
+                                        }
+                                    }
+                                }
+                                if rem != 0 {
+                                    let b = fila[full];
+                                    for (bit, s) in sal[full << 3..].iter_mut().enumerate() {
+                                        *s = if (b >> (7 - bit)) & 1 != 0 { c1 } else { c0 };
+                                    }
+                                }
+                            }
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
                 let (mut rgb, mut alfa) = (Vec::new(), Vec::new());
                 for (sal, datos) in sal.chunks_exact_mut(w).zip(datos[k * FILAS * por..].chunks_exact(por)) {
-                    let rgb: &[u8] = if matches!(self.conv, Conversion::Directa) && self.clave.is_none() {
+                    let rgb: &[u8] = if matches!(self.conv, Conversion::Directa) && sin_clave {
                         datos
                     } else {
                         self.convertir(datos, &mut rgb, &mut alfa);
@@ -506,7 +1295,7 @@ impl Imagen {
                     for (s, p) in sal.iter_mut().zip(rgb.as_chunks::<3>().0) {
                         *s = [p[0], p[1], p[2], 255];
                     }
-                    if self.clave.is_some() {
+                    if !sin_clave {
                         // Lo que no se pinta tampoco deja su color.
                         sal.iter_mut().zip(&alfa).filter(|(_, a)| **a == 0).for_each(|(s, _)| *s = [0; 4]);
                     }
@@ -529,23 +1318,122 @@ impl Imagen {
     }
 }
 
-/// Cuenta bits a 1 en el rango de bits `[a, b)` de una fila empaquetada MSB primero.
-#[inline]
-fn contar_unos(datos: &[u8], a: usize, b: usize) -> u32 {
-    if a >= b {
-        return 0;
+#[allow(clippy::too_many_arguments)]
+fn escribir_bits1_franja(
+    sumas: &[f32],
+    peso_x: &[f32],
+    peso_y: &[f32],
+    w: usize,
+    base_c: [u8; 3],
+    alt_c: [u8; 3],
+    gris: bool,
+    sal: &mut [[u8; 4]],
+) {
+    let base_px = [base_c[0], base_c[1], base_c[2], 255];
+    if gris {
+        let g0 = base_c[0] as f32;
+        let dg = alt_c[0] as f32 - g0;
+        for ((fila_s, &py), fila_sal) in sumas.chunks_exact(w).zip(peso_y).zip(sal.chunks_exact_mut(w)) {
+            if py <= 0.0 {
+                continue;
+            }
+            let inv_py = 1.0 / py;
+            for ((&s, &px), dst) in fila_s.iter().zip(peso_x).zip(fila_sal) {
+                if px <= 0.0 {
+                    continue;
+                }
+                if s == 0.0 {
+                    *dst = base_px;
+                } else {
+                    let g = a8_255(g0 + (s * inv_py / px) * dg);
+                    *dst = [g, g, g, 255];
+                }
+            }
+        }
+    } else {
+        let b0 = base_c.map(f32::from);
+        let db = [alt_c[0] as f32 - b0[0], alt_c[1] as f32 - b0[1], alt_c[2] as f32 - b0[2]];
+        for ((fila_s, &py), fila_sal) in sumas.chunks_exact(w).zip(peso_y).zip(sal.chunks_exact_mut(w)) {
+            if py <= 0.0 {
+                continue;
+            }
+            let inv_py = 1.0 / py;
+            for ((&s, &px), dst) in fila_s.iter().zip(peso_x).zip(fila_sal) {
+                if px <= 0.0 {
+                    continue;
+                }
+                if s == 0.0 {
+                    *dst = base_px;
+                } else {
+                    let f = s * inv_py / px;
+                    *dst = [a8_255(b0[0] + f * db[0]), a8_255(b0[1] + f * db[1]), a8_255(b0[2] + f * db[2]), 255];
+                }
+            }
+        }
     }
-    let (ba, bb) = (a >> 3, (b - 1) >> 3);
-    let ma = 0xffu8 >> (a & 7);
-    let mb = 0xffu8 << (7 - ((b - 1) & 7));
-    if ba == bb {
-        return (datos[ba] & ma & mb).count_ones();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn convertir_bits1(
+    sumas: &[f32],
+    peso_x: &[f32],
+    peso_y: &[f32],
+    w: usize,
+    base_c: [u8; 3],
+    alt_c: [u8; 3],
+    gris: bool,
+    v: &mut [[u8; 4]],
+    reparto: Reparto,
+) {
+    let ey_n = peso_y.len();
+    let strip = (ey_n / 32).clamp(4, 128);
+    por_trozos(v, strip * w, reparto, |k, sal| {
+        let dy0 = k * strip;
+        let dy1 = (dy0 + sal.len() / w).min(ey_n);
+        escribir_bits1_franja(&sumas[dy0 * w..dy1 * w], peso_x, &peso_y[dy0..dy1], w, base_c, alt_c, gris, sal);
+    });
+}
+
+fn escribir_gris8_franja(sumas: &[f32], peso_x: &[f32], peso_y: &[f32], w: usize, sal: &mut [[u8; 4]]) {
+    for ((fila_s, &py), fila_sal) in sumas.chunks_exact(w).zip(peso_y).zip(sal.chunks_exact_mut(w)) {
+        if py <= 0.0 {
+            continue;
+        }
+        let inv_py = 1.0 / py;
+        for ((&s, &px), dst) in fila_s.iter().zip(peso_x).zip(fila_sal) {
+            if px <= 0.0 {
+                continue;
+            }
+            let g = a8_255(s * inv_py / px);
+            *dst = [g, g, g, 255];
+        }
     }
-    let mut s = (datos[ba] & ma).count_ones() + (datos[bb] & mb).count_ones();
-    for &byte in &datos[ba + 1..bb] {
-        s += byte.count_ones();
+}
+
+fn convertir_gris8(sumas: &[f32], peso_x: &[f32], peso_y: &[f32], w: usize, v: &mut [[u8; 4]], reparto: Reparto) {
+    let ey_n = peso_y.len();
+    let strip = (ey_n / 32).clamp(4, 128);
+    por_trozos(v, strip * w, reparto, |k, sal| {
+        let dy0 = k * strip;
+        let dy1 = (dy0 + sal.len() / w).min(ey_n);
+        escribir_gris8_franja(&sumas[dy0 * w..dy1 * w], peso_x, &peso_y[dy0..dy1], w, sal);
+    });
+}
+
+fn escribir_rgb3_franja(sumas: &[[f32; 3]], peso_x: &[f32], peso_y: &[f32], w: usize, sal: &mut [[u8; 4]]) {
+    for ((fila_s, &py), fila_sal) in sumas.chunks_exact(w).zip(peso_y).zip(sal.chunks_exact_mut(w)) {
+        if py <= 0.0 {
+            continue;
+        }
+        let inv_py = 1.0 / py;
+        for ((s, &px), dst) in fila_s.iter().zip(peso_x).zip(fila_sal) {
+            if px <= 0.0 {
+                continue;
+            }
+            let k = inv_py / px;
+            *dst = [a8_255(s[0] * k), a8_255(s[1] * k), a8_255(s[2] * k), 255];
+        }
     }
-    s
 }
 
 /// Abre los datos de una imagen.
@@ -560,5 +1448,124 @@ trait ComoNumeros {
 impl ComoNumeros for Objeto {
     fn as_array_numeros(&self, doc: &Documento) -> Option<Vec<u32>> {
         Some(self.como_array()?.iter().filter_map(|o| doc.numero(o)).map(|v| v.max(0.0) as u32).collect())
+    }
+}
+
+#[cfg(test)]
+mod pruebas {
+    use super::*;
+    use filtros::Propio;
+
+    fn uno(n: usize, f: &(dyn Fn(usize) + Sync)) {
+        (0..n).for_each(f);
+    }
+
+    fn reducir_referencia(rgb: &[[u8; 3]], w: usize, h: usize, ex: &Eje, ey: &Eje) -> Vec<[u8; 4]> {
+        let mut s = vec![[0.0f32; 4]; ex.n * ey.n];
+        for y in 0..h {
+            let (fy, wy, zy) = ey.de(y);
+            for x in 0..w {
+                let (fx, wx, zx) = ex.de(x);
+                let p = rgb[y * w + x];
+                for (f, wv) in [(fy, wy), (fy + 1, zy)] {
+                    if wv <= 0.0 || f >= ey.n {
+                        continue;
+                    }
+                    for (c, wh) in [(fx, wx), (fx + 1, zx)] {
+                        if wh <= 0.0 || c >= ex.n {
+                            continue;
+                        }
+                        let w = wv * wh;
+                        let dst = &mut s[f * ex.n + c];
+                        dst[0] += p[0] as f32 * w;
+                        dst[1] += p[1] as f32 * w;
+                        dst[2] += p[2] as f32 * w;
+                        dst[3] += w;
+                    }
+                }
+            }
+        }
+        s.into_iter()
+            .map(|c| {
+                if c[3] <= 0.0 {
+                    [0; 4]
+                } else {
+                    let k = 1.0 / c[3];
+                    [a8_255(c[0] * k), a8_255(c[1] * k), a8_255(c[2] * k), 255]
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn reducir_bits1_y_gris_coincide_con_referencia() {
+        let (w, h): (usize, usize) = (37, 29);
+        let por = w.div_ceil(8);
+        let mut datos = vec![0u8; por * h];
+        let mut rgb = vec![[0u8; 3]; w * h];
+        let (c0, c1) = ([255u8, 255, 255], [0u8, 0, 0]);
+        for y in 0..h {
+            for x in 0..w {
+                let bit = ((x * 7 + y * 13) % 5 == 0) as u8;
+                if bit != 0 {
+                    datos[y * por + (x >> 3)] |= 0x80 >> (x & 7);
+                }
+                rgb[y * w + x] = if bit != 0 { c1 } else { c0 };
+            }
+        }
+        let img = Imagen {
+            ancho: w,
+            alto: h,
+            bits: 1,
+            nc: 1,
+            espacio: Arc::new(Espacio::Gris),
+            conv: Conversion::Tabla(vec![c0, c1]),
+            clave: None,
+        };
+        let ex = Eje { n: 23, a: 23.0 / w as f64, b: 0.0 };
+        let ey = Eje { n: 19, a: -(19.0 / h as f64), b: 19.0 };
+        let tex = img.reducir(Box::new(Propio::new(datos)), &ex, &ey, &uno).ok();
+        let Some(tex) = tex else { panic!("fallo al reducir") };
+        let Texeles::Bytes(got) = &tex.niveles[0].t else { panic!("esperaba bytes") };
+        let esp = reducir_referencia(&rgb, w, h, &ex, &ey);
+        for (a, b) in got.iter().zip(&esp) {
+            for k in 0..4 {
+                assert!((a[k] as i16 - b[k] as i16).abs() <= 1, "dif {a:?} vs {b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn reducir_rgb_coincide_con_referencia() {
+        let (w, h) = (31, 25);
+        let mut datos = Vec::with_capacity(w * h * 3);
+        let mut rgb = Vec::with_capacity(w * h);
+        for y in 0..h {
+            for x in 0..w {
+                let p = [((x * 19 + y * 3) % 256) as u8, ((x * 5 + y * 11) % 256) as u8, ((x + y * 7) % 256) as u8];
+                datos.extend_from_slice(&p);
+                rgb.push(p);
+            }
+        }
+        let img = Imagen {
+            ancho: w,
+            alto: h,
+            bits: 8,
+            nc: 3,
+            espacio: Arc::new(Espacio::Rgb),
+            conv: Conversion::Directa,
+            clave: None,
+        };
+        let ex = Eje { n: 29, a: 29.0 / w as f64, b: 0.0 };
+        let ey = Eje { n: 17, a: 17.0 / h as f64, b: 0.0 };
+        let tex = img.reducir(Box::new(Propio::new(datos)), &ex, &ey, &uno).ok();
+        let Some(tex) = tex else { panic!("fallo al reducir") };
+        let Texeles::Bytes(got) = &tex.niveles[0].t else { panic!("esperaba bytes") };
+        let esp = reducir_referencia(&rgb, w, h, &ex, &ey);
+        for (a, b) in got.iter().zip(&esp) {
+            for k in 0..4 {
+                assert!((a[k] as i16 - b[k] as i16).abs() <= 1, "dif {a:?} vs {b:?}");
+            }
+        }
     }
 }

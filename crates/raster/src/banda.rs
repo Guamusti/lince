@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::cobertura::{Escaner, Trecho};
-use crate::costuras::{descarta, hay_costuras};
+use crate::costuras::{descarta, plan_costuras};
 use crate::lista::{Mota, Capa, Celda, EnTabla, Extra, Forma, Geo, Grupo, Lista, Op, RellenoPatron, Tinta};
 use crate::mezcla::{Mezcla, Px, componer, normal};
 use crate::recorte::{Corte, Libres, Nivel, Tmp};
@@ -38,8 +38,6 @@ const LOSETA: u32 = 4;
 const LADO_MEDIA: usize = 240;
 /// Filas de la página que se pintan a la vez en un grupo de píxeles más finos.
 const FILAS_FINAS: usize = 4;
-/// Cuántas veces más fino se pinta lo que tiene costuras.
-const FINO: usize = 4;
 
 /// Memoria de trabajo de un hilo.
 #[derive(Default)]
@@ -117,6 +115,8 @@ struct Banda<'a> {
     modo: Modo,
     /// Ya sobremuestreada.
     fina: bool,
+    /// Factor de sobremuestreo activo respecto a los píxeles de la página (1, 2 o 4).
+    escala_fina: usize,
 }
 
 impl<'a> Banda<'a> {
@@ -125,7 +125,22 @@ impl<'a> Banda<'a> {
         while ancho > 64 << loseta {
             loseta += 1;
         }
-        Banda { x0, y0, ancho, alto, px, fondo: None, pend: vec![None; alto], loseta, lleno: None, niveles: vec![], prof: 0, modo: Modo::Normal, fina: false }
+        Banda {
+            x0,
+            y0,
+            ancho,
+            alto,
+            px,
+            fondo: None,
+            pend: vec![None; alto],
+            loseta,
+            lleno: None,
+            niveles: vec![],
+            prof: 0,
+            modo: Modo::Normal,
+            fina: false,
+            escala_fina: 1,
+        }
     }
 
     /// Vacía, sin que haga falta que `px` lo esté.
@@ -319,11 +334,31 @@ impl<'a> Banda<'a> {
             return;
         };
         let (dx, dy) = (self.x0, self.y0 + y);
-        t.colores.clear();
-        t.colores.resize(b - a, [tinta.rgb[0], tinta.rgb[1], tinta.rgb[2], 1.0]);
-        if let Some(p) = &ex.pintor {
-            p.fila(dx + a, dy, &mut t.colores);
+        let Some(p) = &ex.pintor else {
+            let rgb = tinta.rgb;
+            for x in a..b {
+                if self.modo != Modo::Normal {
+                    let m = ex.mascara.as_ref().map_or(1.0, |m| m.en(dx + x, dy));
+                    self.especial(i0 + x, rgb, cob(x), tinta.alfa * m, ex.mezcla);
+                    continue;
+                }
+                let mut al = cob(x) * tinta.alfa;
+                if al <= 0.0 {
+                    continue;
+                }
+                if let Some(m) = &ex.mascara {
+                    al *= m.en(dx + x, dy);
+                }
+                let f = self.fondo.as_ref().map(|f| f[i0 + x]);
+                componer(&mut self.px[i0 + x], rgb, al, ex.mezcla, f);
+            }
+            return;
+        };
+        let len = b - a;
+        if t.colores.len() < len {
+            t.colores.resize(len, [0.0; 4]);
         }
+        p.fila(dx + a, dy, &mut t.colores[..len]);
         for x in a..b {
             let q = t.colores[x - a];
             if self.modo != Modo::Normal {
@@ -423,14 +458,60 @@ impl<'a> Banda<'a> {
                 && v.3 > v.1 + 1
                 && self.modo == Modo::Normal
             {
-                let (a0, a1) = (i0, (x1.ceil() as usize).min(v.2));
-                if a0 < a1 {
-                    let (bw, bh) = (a1 - a0, v.3 - v.1);
-                    t.colores.clear();
-                    t.colores.resize(bw * bh, [tinta.rgb[0], tinta.rgb[1], tinta.rgb[2], 1.0]);
-                    p.bloque(self.x0 + a0, self.y0 + v.1, bw, bh, &mut t.colores);
-                    let dx = self.x0;
+                let (mut a0, mut a1) = (i0, (x1.ceil() as usize).min(v.2));
+                let (mut vy0, mut vy1) = (v.1, v.3);
+                if !self.niveles.is_empty() {
+                    let (mut fa0, mut fa1) = (usize::MAX, 0usize);
+                    let (mut fy0, mut fy1) = (usize::MAX, 0usize);
                     for y in v.1..v.3 {
+                        let (e0, e1) = self.filas(y);
+                        let (ra, rb) = (a0.max(e0), a1.min(e1));
+                        if ra < rb {
+                            fa0 = fa0.min(ra);
+                            fa1 = fa1.max(rb);
+                            fy0 = fy0.min(y);
+                            fy1 = fy1.max(y + 1);
+                        }
+                    }
+                    if fa0 >= fa1 || fy0 >= fy1 {
+                        return;
+                    }
+                    (a0, a1, vy0, vy1) = (fa0, fa1, fy0, fy1);
+                }
+                if a0 < a1 {
+                    let (bw, bh) = (a1 - a0, vy1 - vy0);
+                    let esc = self.escala_fina;
+                    let py0 = (self.y0 + vy0) / esc;
+                    let py1 = (self.y0 + vy1 - 1) / esc;
+                    let n_py = py1 - py0 + 1;
+                    // En bandas sobremuestreadas (`escala_fina > 1`), evalúa primero 1 subfila por cada fila real
+                    // de página; si la variación entre filas consecutivas es suave, reutiliza esa fila para todas
+                    // sus subfilas. Si detecta cualquier borde nítido o salto de alfa, cae al bloque completo exacto.
+                    let mut reducido = false;
+                    if esc > 1 && n_py >= 2 && bh > n_py {
+                        let need_red = bw * n_py;
+                        if t.colores.len() < need_red {
+                            t.colores.resize(need_red, [0.0; 4]);
+                        }
+                        let y_min = self.y0 + vy0;
+                        let y_max = self.y0 + vy1 - 1;
+                        for k in 0..n_py {
+                            let y_sub = ((py0 + k) * esc + esc / 2).clamp(y_min, y_max);
+                            p.fila(self.x0 + a0, y_sub, &mut t.colores[k * bw..(k + 1) * bw]);
+                        }
+                        reducido = (0..n_py - 1).all(|k| {
+                            filas_suaves(&t.colores[k * bw..(k + 1) * bw], &t.colores[(k + 1) * bw..(k + 2) * bw])
+                        });
+                    }
+                    if !reducido {
+                        let need = bw * bh;
+                        if t.colores.len() < need {
+                            t.colores.resize(need, [0.0; 4]);
+                        }
+                        p.bloque(self.x0 + a0, self.y0 + vy0, bw, bh, &mut t.colores[..need]);
+                    }
+                    let dx = self.x0;
+                    for y in vy0..vy1 {
                         let h = r.y1.min((y + 1) as f64) - r.y0.max(y as f64);
                         if h <= 0.0 {
                             continue;
@@ -444,7 +525,8 @@ impl<'a> Banda<'a> {
                         self.volcar_en(y, ra, rb);
                         let i0_px = y * self.ancho;
                         let dy = self.y0 + y;
-                        let fila = &t.colores[(y - v.1) * bw..][..bw];
+                        let idx_fila = if reducido { (dy / esc) - py0 } else { y - vy0 };
+                        let fila = &t.colores[idx_fila * bw..][..bw];
                         let opaco_directo = ex.mezcla == Mezcla::Normal
                             && ex.mascara.is_none()
                             && self.fondo.is_none()
@@ -926,9 +1008,10 @@ impl<'a> Banda<'a> {
         for y in y0..y1 {
             self.volcar_en(y, x0, x1);
         }
-        let mut px = t.suelto();
-        px.resize(fw * fh, [0.0; 4]);
+        let n_px = fw * fh;
+        let mut px = t.suelto_con(n_px);
         if let Some(c) = &g.capa {
+            px[..n_px].fill([0.0; 4]);
             for y in 0..fh {
                 let cy = oy + y;
                 if cy >= c.y0 && cy < c.y0 + c.alto && ox >= c.x0 {
@@ -941,17 +1024,27 @@ impl<'a> Banda<'a> {
         // Qué parte de cada píxel cubre el grupo, si importa.
         let mut forma = vec![];
         if self.modo == Modo::Golpe {
-            forma.extend(px.iter().map(|p| [0.0, 0.0, 0.0, if g.capa.is_some() && p[3] > 0.0 { 1.0 } else { 0.0 }]));
+            if g.capa.is_some() {
+                forma.extend(px[..n_px].iter().map(|p| [0.0, 0.0, 0.0, if p[3] > 0.0 { 1.0 } else { 0.0 }]));
+            } else {
+                forma.resize(n_px, [0.0; 4]);
+            }
             let mut b = Banda::new(ox, oy, fw, fh, &mut forma);
             b.modo = Modo::Forma;
+            b.escala_fina = self.escala_fina * n;
             match pinta_ind {
                 Some((ind, p)) => b.ejecutar_con_indice(t, &g.lista, ind, p, cuerdas_ind, None, true),
                 None => b.ejecutar(t, &g.lista, None, None),
             }
             b.terminar(t);
-            reducir(&mut forma, fw, n);
+            reducir_slice(&mut forma, fw, n);
         }
-        let mut b = Banda::new(ox, oy, fw, fh, &mut px);
+        let mut b = if g.capa.is_some() {
+            Banda::new(ox, oy, fw, fh, &mut px[..n_px])
+        } else {
+            Banda::vacia(ox, oy, fw, fh, &mut px[..n_px])
+        };
+        b.escala_fina = self.escala_fina * n;
         b.modo = match self.modo {
             Modo::Forma => Modo::Forma,
             _ if g.lista.golpe => Modo::Golpe,
@@ -959,7 +1052,7 @@ impl<'a> Banda<'a> {
         };
         if !g.aislado && g.lista.funde {
             let mut f = t.suelto();
-            f.reserve(fw * fh);
+            f.reserve(n_px);
             for y in y0..y1 {
                 let i = y * self.ancho;
                 let uno = |x: usize| match &self.fondo {
@@ -986,30 +1079,130 @@ impl<'a> Banda<'a> {
             Some((ind, p)) => b.ejecutar_con_indice(t, &g.lista, ind, p, cuerdas_ind, None, true),
             None => b.ejecutar(t, &g.lista, None, None),
         }
+        let todo_vacio = g.capa.is_none()
+            && b.lleno.is_none()
+            && b.niveles.is_empty()
+            && b.pend.iter().all(|p| p.is_some_and(|p| p.hechas == 0 && p.c[3] == 0.0));
+        if todo_vacio {
+            if let Some(f) = b.fondo.take() {
+                t.soltar(f);
+            }
+            drop(b);
+            t.soltar(px);
+            return;
+        }
         b.terminar(t);
         if let Some(f) = b.fondo.take() {
             t.soltar(f);
         }
-        reducir(&mut px, fw, n);
-        for y in 0..h {
-            let (e0, e1) = self.filas(y0 + y);
-            for x in e0.max(x0)..e1.min(x1) {
-                let q = px[y * w + x - x0];
-                if q[3] <= 0.0 {
-                    continue;
+        drop(b);
+        reducir_slice(&mut px[..n_px], fw, n);
+        if g.mezcla == Mezcla::Normal && self.modo == Modo::Normal && self.fondo.is_none() {
+            match (&g.mascara, g.alfa >= 1.0) {
+                (None, true) => {
+                    for y in 0..h {
+                        let (e0, e1) = self.filas(y0 + y);
+                        let (xa, xb) = (e0.max(x0), e1.min(x1));
+                        if xa >= xb {
+                            continue;
+                        }
+                        let src = &px[y * w + (xa - x0)..y * w + (xb - x0)];
+                        let dst = &mut self.px[(y0 + y) * self.ancho + xa..(y0 + y) * self.ancho + xb];
+                        for (p, &q) in dst.iter_mut().zip(src) {
+                            let al = q[3];
+                            if al <= 0.0 {
+                                continue;
+                            }
+                            if al >= 1.0 {
+                                *p = q;
+                            } else {
+                                let inv = 1.0 - al;
+                                p[0] = q[0] + p[0] * inv;
+                                p[1] = q[1] + p[1] * inv;
+                                p[2] = q[2] + p[2] * inv;
+                                p[3] = al + p[3] * inv;
+                            }
+                        }
+                    }
                 }
-                let mut a = g.alfa;
-                if let Some(m) = &g.mascara {
-                    a *= m.en(self.x0 + x, self.y0 + y0 + y);
+                (None, false) => {
+                    let a = g.alfa;
+                    for y in 0..h {
+                        let (e0, e1) = self.filas(y0 + y);
+                        let (xa, xb) = (e0.max(x0), e1.min(x1));
+                        if xa >= xb {
+                            continue;
+                        }
+                        let src = &px[y * w + (xa - x0)..y * w + (xb - x0)];
+                        let dst = &mut self.px[(y0 + y) * self.ancho + xa..(y0 + y) * self.ancho + xb];
+                        for (p, &q) in dst.iter_mut().zip(src) {
+                            if q[3] <= 0.0 {
+                                continue;
+                            }
+                            let al = q[3] * a;
+                            let inv = 1.0 - al;
+                            p[0] = q[0] * a + p[0] * inv;
+                            p[1] = q[1] * a + p[1] * inv;
+                            p[2] = q[2] * a + p[2] * inv;
+                            p[3] = al + p[3] * inv;
+                        }
+                    }
                 }
-                let i = (y0 + y) * self.ancho + x;
-                let k = 1.0 / q[3];
-                if self.modo != Modo::Normal {
-                    let f = forma.get(y * w + x - x0).map_or(q[3], |f| f[3]).max(q[3]).min(1.0);
-                    self.especial(i, [q[0] * k, q[1] * k, q[2] * k], f, (q[3] / f).min(1.0) * a, g.mezcla);
-                    continue;
+                (Some(m), _) => {
+                    let ga = g.alfa;
+                    for y in 0..h {
+                        let (e0, e1) = self.filas(y0 + y);
+                        let (xa, xb) = (e0.max(x0), e1.min(x1));
+                        if xa >= xb {
+                            continue;
+                        }
+                        let dy = self.y0 + y0 + y;
+                        let i0_px = (y0 + y) * self.ancho;
+                        let src_base = y * w;
+                        for x in xa..xb {
+                            let q = px[src_base + x - x0];
+                            if q[3] <= 0.0 {
+                                continue;
+                            }
+                            let a = ga * m.en(self.x0 + x, dy);
+                            let al = q[3] * a;
+                            let inv = 1.0 - al;
+                            let p = &mut self.px[i0_px + x];
+                            p[0] = q[0] * a + p[0] * inv;
+                            p[1] = q[1] * a + p[1] * inv;
+                            p[2] = q[2] * a + p[2] * inv;
+                            p[3] = al + p[3] * inv;
+                        }
+                    }
                 }
-                componer(&mut self.px[i], [q[0] * k, q[1] * k, q[2] * k], q[3] * a, g.mezcla, self.fondo.as_ref().map(|f| f[i]));
+            }
+        } else {
+            for y in 0..h {
+                let (e0, e1) = self.filas(y0 + y);
+                for x in e0.max(x0)..e1.min(x1) {
+                    let q = px[y * w + x - x0];
+                    if q[3] <= 0.0 {
+                        continue;
+                    }
+                    let mut a = g.alfa;
+                    if let Some(m) = &g.mascara {
+                        a *= m.en(self.x0 + x, self.y0 + y0 + y);
+                    }
+                    let i = (y0 + y) * self.ancho + x;
+                    let k = 1.0 / q[3];
+                    if self.modo != Modo::Normal {
+                        let f = forma.get(y * w + x - x0).map_or(q[3], |f| f[3]).max(q[3]).min(1.0);
+                        self.especial(i, [q[0] * k, q[1] * k, q[2] * k], f, (q[3] / f).min(1.0) * a, g.mezcla);
+                        continue;
+                    }
+                    componer(
+                        &mut self.px[i],
+                        [q[0] * k, q[1] * k, q[2] * k],
+                        q[3] * a,
+                        g.mezcla,
+                        self.fondo.as_ref().map(|f| f[i]),
+                    );
+                }
             }
         }
         t.soltar(px);
@@ -1432,27 +1625,77 @@ fn escribir(fila: &mut [Px], p: &Pend, mut cuales: u64, loseta: u32) {
     }
 }
 
-/// Deja en `px`, de `ancho` píxeles, la media de cada `n` × `n`.
-fn reducir(px: &mut Vec<Px>, ancho: usize, n: usize) {
-    if n <= 1 {
-        return;
+/// Comprueba si dos filas consecutivas de página de un `Pintor` varían de forma suave (sin bordes nítidos
+/// ni saltos de alfa), condición bajo la cual reutilizar una muestra por fila de página preserva la media.
+#[inline]
+fn filas_suaves(a: &[Px], b: &[Px]) -> bool {
+    const MAX_ALFA: f32 = 0.06;
+    const MAX_COLOR: f32 = 0.15;
+    for (p, q) in a.iter().zip(b) {
+        let da = (p[3] - q[3]).abs();
+        if da > MAX_ALFA || (p[3] == 0.0) != (q[3] == 0.0) {
+            return false;
+        }
+        if p[3] > 0.0
+            && ((p[0] - q[0]).abs() > MAX_COLOR
+                || (p[1] - q[1]).abs() > MAX_COLOR
+                || (p[2] - q[2]).abs() > MAX_COLOR)
+        {
+            return false;
+        }
     }
-    let w = ancho / n;
-    let k = 1.0 / (n * n) as f32;
-    let filas = px.len() / (ancho * n);
+    true
+}
+
+/// Deja al principio de `px`, de `ancho` píxeles de fila, la media de cada bloque `n` × `n`.
+fn reducir_slice(px: &mut [Px], ancho: usize, n: usize) {
+    match n {
+        0 | 1 => {}
+        2 => reducir_const::<2>(px, ancho),
+        4 => reducir_const::<4>(px, ancho),
+        _ => {
+            let w = ancho / n;
+            let k = 1.0 / (n * n) as f32;
+            let filas = px.len() / (ancho * n);
+            for y in 0..filas {
+                for x in 0..w {
+                    let mut s = [0.0f32; 4];
+                    for j in 0..n {
+                        for p in &px[(y * n + j) * ancho + x * n..][..n] {
+                            s[0] += p[0];
+                            s[1] += p[1];
+                            s[2] += p[2];
+                            s[3] += p[3];
+                        }
+                    }
+                    px[y * w + x] = [s[0] * k, s[1] * k, s[2] * k, s[3] * k];
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn reducir_const<const N: usize>(px: &mut [Px], ancho: usize) {
+    let w = ancho / N;
+    let k = 1.0 / (N * N) as f32;
+    let filas = px.len() / (ancho * N);
     for y in 0..filas {
         for x in 0..w {
             let mut s = [0.0f32; 4];
-            for j in 0..n {
-                for p in &px[(y * n + j) * ancho + x * n..][..n] {
-                    s = std::array::from_fn(|i| s[i] + p[i]);
+            for j in 0..N {
+                let base = (y * N + j) * ancho + x * N;
+                for p in &px[base..base + N] {
+                    s[0] += p[0];
+                    s[1] += p[1];
+                    s[2] += p[2];
+                    s[3] += p[3];
                 }
             }
             // Va por delante de lo que queda por leer.
-            px[y * w + x] = s.map(|v| v * k);
+            px[y * w + x] = [s[0] * k, s[1] * k, s[2] * k, s[3] * k];
         }
     }
-    px.truncate(w * filas);
 }
 
 /// Primera y última celda en cada eje.
@@ -1814,6 +2057,15 @@ impl Taller {
     fn suelto(&mut self) -> Vec<Px> {
         let mut v = self.sueltos.pop().unwrap_or_default();
         v.clear();
+        v
+    }
+
+    /// Píxeles para un grupo con al menos `n` elementos ya reservados (su contenido es arbitrario).
+    fn suelto_con(&mut self, n: usize) -> Vec<Px> {
+        let mut v = self.sueltos.pop().unwrap_or_default();
+        if v.len() < n {
+            v.resize(n, [0.0; 4]);
+        }
         v
     }
 
@@ -2200,7 +2452,7 @@ pub fn pintar_en_bytes<const N: usize>(
     // Antes de las bandas, qué paths son simples: si se dejara para cuando hace falta, las bandas vecinas, que
     // suelen necesitar los mismos, se esperarían unas a otras.
     let dudas = Dudas::new(listas);
-    let finas = sin_costuras && hay_costuras(listas);
+    let costuras = sin_costuras.then(|| plan_costuras(listas, y0, ancho, alto, FILAS)).flatten();
     reparto(dudas.lotes + trozos.len(), &|i| {
         let Some(i) = i.checked_sub(dudas.lotes) else { return dudas.mirar(i) };
         let Ok(mut sal) = trozos[i].lock() else {
@@ -2211,19 +2463,28 @@ pub fn pintar_en_bytes<const N: usize>(
             return sal.fill(255); // blanca
         }
         let n = sal.len() / N;
+        let fino = costuras
+            .as_ref()
+            .and_then(|(f, b)| b.get(i).copied().filter(|&x| x).map(|_| *f))
+            .unwrap_or(1);
         talleres.con(|t| {
             let mut px = std::mem::take(&mut t.px);
-            if finas {
-                let m = Matriz::escala(FINO as f64);
-                for (j, sal) in sal.chunks_mut(FILAS_FINAS * ancho * N).enumerate() {
-                    let y = (y0 + i * FILAS + j * FILAS_FINAS) * FINO;
-                    px.clear();
-                    px.resize(sal.len() / N * FINO * FINO, [0.0; 4]);
-                    let mut b = Banda::new(x0 * FINO, y, ancho * FINO, px.len() / (ancho * FINO), &mut px);
+            if fino > 1 {
+                let paso = (FILAS / fino).max(1);
+                let m = Matriz::escala(fino as f64);
+                for (j, sal) in sal.chunks_mut(paso * ancho * N).enumerate() {
+                    let y = (y0 + i * FILAS + j * paso) * fino;
+                    let n_out = sal.len() / N;
+                    let n_sub = n_out * fino * fino;
+                    if px.len() < n_sub {
+                        px.resize(n_sub, [0.0; 4]);
+                    }
+                    let mut b = Banda::vacia(x0 * fino, y, ancho * fino, n_sub / (ancho * fino), &mut px[..n_sub]);
+                    b.escala_fina = fino;
                     b.ejecutar_banda(t, listas, i, Some(&m));
                     b.terminar(t);
-                    reducir(&mut px, ancho * FINO, FINO);
-                    a_bytes::<N>(&px, sal);
+                    reducir_slice(&mut px[..n_sub], ancho * fino, fino);
+                    a_bytes::<N>(&px[..n_out], sal);
                 }
                 t.px = px;
                 return;
@@ -2265,12 +2526,14 @@ pub fn pintar_en_factores(
         }
         talleres.con(|t| {
             let mut px = std::mem::take(&mut t.px);
-            px.clear();
-            px.resize(sal.len(), [0.0; 4]);
-            let mut b = Banda::new(x0, y0 + i * FILAS, ancho, sal.len() / ancho, &mut px);
+            let n = sal.len();
+            if px.len() < n {
+                px.resize(n, [0.0; 4]);
+            }
+            let mut b = Banda::vacia(x0, y0 + i * FILAS, ancho, n / ancho, &mut px[..n]);
             b.ejecutar_banda(t, listas, i, None);
             b.terminar(t);
-            sal.iter_mut().zip(&px).for_each(|(s, p)| *s = valor(p));
+            sal.iter_mut().zip(&px[..n]).for_each(|(s, p)| *s = valor(p));
             t.px = px;
         });
     });
@@ -2301,24 +2564,38 @@ impl RasterGlifo {
             return None;
         }
         let mut cob = vec![0u8; ancho * alto];
-        let mut algun = false;
+        let mut algun = 0u8;
         self.esc.rellenar(ancho, alto, Regla::NoNulo, false, |f, x, c| match c {
             Trecho::Varios(v) => {
+                let mut or = 0u8;
                 for (d, &val) in cob[f * ancho + x..][..v.len()].iter_mut().zip(v) {
-                    let b = (val.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                    let b = if val <= 0.0 {
+                        0
+                    } else if val >= 1.0 {
+                        255
+                    } else {
+                        (val * 255.0 + 0.5) as u8
+                    };
                     *d = b;
-                    algun |= b != 0;
+                    or |= b;
                 }
+                algun |= or;
             }
             Trecho::Liso(n, val) => {
-                let b = (val.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                let b = if val <= 0.0 {
+                    0
+                } else if val >= 1.0 {
+                    255
+                } else {
+                    (val * 255.0 + 0.5) as u8
+                };
                 if b != 0 {
                     cob[f * ancho + x..][..n].fill(b);
-                    algun = true;
+                    algun = 1;
                 }
             }
         });
-        algun.then(|| cob.into_boxed_slice())
+        (algun != 0).then(|| cob.into_boxed_slice())
     }
 }
 

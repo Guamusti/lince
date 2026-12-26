@@ -13,7 +13,7 @@ use sintaxis::{Dic, Documento, Flujo, Lector, Lexer, Nombre, Objeto, Pagina, Par
 use crate::capas::Ocultos;
 use crate::color::Espacio;
 use crate::estado::Estado;
-use crate::fuente::CacheFuentes;
+use crate::fuente::{CacheDoc, CacheFuentes};
 use crate::grabar::{Destino, grabar_recorte};
 use crate::imagen;
 use crate::objetos::Cache;
@@ -154,9 +154,19 @@ pub struct Guardados {
 }
 
 impl Guardados {
-    pub fn abrir<'a>(&mut self, doc: &'a Documento, f: &Flujo) -> Guardado<'a> {
-        if let Some(d) = f.objeto.and_then(|r| self.v.get(&r)) {
-            return Guardado { datos: d.clone(), pos: 0, resto: None };
+    pub(crate) fn abrir<'a>(&mut self, doc: &'a Documento, f: &Flujo, compartida: &CacheDoc) -> Guardado<'a> {
+        if let Some(r) = f.objeto {
+            if let Some(d) = self.v.get(&r) {
+                return Guardado { datos: d.clone(), pos: 0, resto: None };
+            }
+            if let Some(d) = compartida.contenido(r) {
+                let n = d.len();
+                if self.peso + n <= TOPE_CONTENIDOS {
+                    self.peso += n + 64;
+                    self.v.insert(r, d.clone());
+                }
+                return Guardado { datos: d, pos: 0, resto: None };
+            }
         }
         let mut c = Contenidos::new(doc, vec![f.clone()]);
         let mut d = vec![0; 4 << 10];
@@ -180,9 +190,12 @@ impl Guardados {
         if !acaba {
             return Guardado { datos, pos: 0, resto: Some(c) };
         }
-        if let Some(r) = f.objeto.filter(|_| self.peso + n <= TOPE_CONTENIDOS) {
-            self.peso += n + 64;
-            self.v.insert(r, datos.clone());
+        if let Some(r) = f.objeto {
+            compartida.guardar_contenido(r, datos.clone());
+            if self.peso + n <= TOPE_CONTENIDOS {
+                self.peso += n + 64;
+                self.v.insert(r, datos.clone());
+            }
         }
         Guardado { datos, pos: 0, resto: None }
     }
@@ -309,10 +322,10 @@ impl<'a> Interprete<'a> {
         base: Matriz,
         ancho: usize,
         alto: usize,
+        ocultos: Arc<Ocultos>,
     ) -> Self {
         let visible = Caja::new(0.0, 0.0, ancho as f64, alto as f64);
         let destino = Destino::pagina(ancho, alto, fuentes.talleres.clone());
-        let ocultos = Arc::new(Ocultos::cargar(doc));
         Self::con(doc, Fuentes::new(fuentes), reparto, destino, Estado::new(base, visible), base, ocultos)
     }
 
@@ -1345,11 +1358,12 @@ pub fn dibujar_pagina<const N: usize>(
     let dic = doc.dic_pagina(pagina)?;
     let flujos = flujos_de(doc, dic.como_dic().and_then(|d| d.get(b"Contents")))?;
     let origen = Contenidos::new(doc, flujos);
-    let mut it = Interprete::new(doc, fuentes, reparto, base, ancho, alto);
+    let ocultos = match &opciones.apagadas {
+        Some(v) => Arc::new(Ocultos::fijas(v)),
+        None => fuentes.doc.ocultos(doc),
+    };
+    let mut it = Interprete::new(doc, fuentes, reparto, base, ancho, alto, ocultos);
     it.recursos = pagina.recursos.clone();
-    if let Some(v) = &opciones.apagadas {
-        it.ocultos = Arc::new(Ocultos::fijas(v));
-    }
     it.hilos = opciones.hilos;
     it.fusion_fina = opciones.fusion_fina;
     let origen = it.ejecutar_pagina(origen)?;
@@ -1372,4 +1386,191 @@ pub fn dibujar_pagina<const N: usize>(
     let bytes = it.destino.bytes::<N>(reparto, it.fusion_fina);
     fuentes.talleres.aligerar();
     Ok((bytes?, avisos))
+}
+
+#[cfg(test)]
+mod pruebas {
+    use super::*;
+    use sintaxis::FuenteMemoria;
+
+    fn ensamblar_pdf(objetos: &[(usize, Vec<u8>)], raiz: usize) -> Vec<u8> {
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+        let max_id = objetos.iter().map(|(id, _)| *id).max().unwrap_or(0);
+        let mut offs = vec![0usize; max_id + 1];
+        for (id, cuerpo) in objetos {
+            offs[*id] = pdf.len();
+            pdf.extend_from_slice(format!("{id} 0 obj\n").as_bytes());
+            pdf.extend_from_slice(cuerpo);
+            pdf.extend_from_slice(b"\nendobj\n");
+        }
+        let xref = pdf.len();
+        pdf.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", max_id + 1).as_bytes());
+        for off in &offs[1..] {
+            if *off == 0 {
+                pdf.extend_from_slice(b"0000000000 65535 f \n");
+            } else {
+                pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+            }
+        }
+        pdf.extend_from_slice(
+            format!("trailer\n<< /Size {} /Root {raiz} 0 R >>\nstartxref\n{xref}\n%%EOF\n", max_id + 1).as_bytes(),
+        );
+        pdf
+    }
+
+    fn flujo(dic: &str, datos: &[u8]) -> Vec<u8> {
+        let mut v = format!("<< {dic} /Length {} >>\nstream\n", datos.len()).into_bytes();
+        v.extend_from_slice(datos);
+        v.extend_from_slice(b"\nendstream");
+        v
+    }
+
+    fn secuencial(n: usize, f: &(dyn Fn(usize) + Sync)) {
+        (0..n).for_each(f);
+    }
+
+    /// ISO 32000-1, tabla 89: la `/SMask` de una imagen sustituye a la del estado gráfico solo
+    /// durante el dibujo de esa imagen y se restaura al terminar.
+    #[test]
+    fn smask_imagen_sustituye_a_la_del_estado() {
+        let pdf = ensamblar_pdf(
+            &[
+                (1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()),
+                (2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec()),
+                (
+                    3,
+                    b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /ExtGState << /GS 4 0 R >> /XObject << /Im 6 0 R >> >> /Contents 8 0 R >>".to_vec(),
+                ),
+                // ExtGState con SMask de grupo vacío (alfa = 0 en todas partes).
+                (4, b"<< /Type /ExtGState /SMask << /Type /Mask /S /Alpha /G 5 0 R >> >>".to_vec()),
+                (
+                    5,
+                    flujo(
+                        "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /I true >>",
+                        b"",
+                    ),
+                ),
+                // Imagen roja 1x1 con su propia SMask opaca (255).
+                (
+                    6,
+                    flujo(
+                        "/Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8 /SMask 7 0 R",
+                        &[255, 0, 0],
+                    ),
+                ),
+                (
+                    7,
+                    flujo(
+                        "/Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8",
+                        &[255],
+                    ),
+                ),
+                // Bajo /GS (SMask vacía): pinta /Im en la mitad izquierda (debe verse roja) y luego un rectángulo
+                // verde en la mitad derecha (debe quedar oculto por la SMask restaurada del estado).
+                (8, flujo("", b"/GS gs q 50 0 0 100 0 0 cm /Im Do Q 0 1 0 rg 50 0 50 100 re f")),
+            ],
+            1,
+        );
+        let doc = Documento::abrir(Arc::new(FuenteMemoria(pdf))).expect("PDF válido");
+        let pag = doc.pagina(0).expect("página 0");
+        let cache = CacheFuentes::default();
+        let m = Matriz::new(1.0, 0.0, 0.0, -1.0, 0.0, 100.0);
+        let (rgb, _) = dibujar_pagina::<3>(&doc, &cache, &pag, m, 100, 100, &Opciones::default(), &secuencial)
+            .expect("dibujar");
+        let px = |x: usize, y: usize| {
+            let i = (y * 100 + x) * 3;
+            [rgb[i], rgb[i + 1], rgb[i + 2]]
+        };
+        assert_eq!(px(25, 50), [255, 0, 0], "la imagen con SMask propia debe ignorar la SMask del estado");
+        assert_eq!(px(75, 50), [255, 255, 255], "la SMask del estado debe restaurarse tras la imagen");
+    }
+
+    /// La caché de documento en `CacheFuentes` reutiliza recursos entre páginas y nunca mezcla
+    /// `/OCProperties` con capas `apagadas` a medida.
+    #[test]
+    fn cache_documento_entre_paginas_y_capas() {
+        // Dos páginas idénticas que comparten espacio Indexed, sombreado axial, Form, imagen y capas OC.
+        let contenido = b"/CS1 cs 0 sc 0 0 25 100 re f \
+            q 25 0 25 100 re W n /Sh1 sh Q \
+            /Fm1 Do \
+            /OC /L1 BDC q 25 0 0 100 75 0 cm /Im1 Do Q EMC";
+        let pdf = ensamblar_pdf(
+            &[
+                (
+                    1,
+                    b"<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [11 0 R] /D << /BaseState /ON >> >> >>"
+                        .to_vec(),
+                ),
+                (2, b"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".to_vec()),
+                (
+                    3,
+                    b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources 5 0 R /Contents 12 0 R >>".to_vec(),
+                ),
+                (
+                    4,
+                    b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources 5 0 R /Contents 12 0 R >>".to_vec(),
+                ),
+                (
+                    5,
+                    b"<< /ColorSpace << /CS1 6 0 R >> /Shading << /Sh1 7 0 R >> /XObject << /Fm1 9 0 R /Im1 10 0 R >> /Properties << /L1 11 0 R >> >>"
+                        .to_vec(),
+                ),
+                (6, b"[/Indexed /DeviceRGB 0 <0000FF>]".to_vec()),
+                (
+                    7,
+                    b"<< /ShadingType 2 /ColorSpace /DeviceRGB /Coords [25 0 50 0] /Function 8 0 R /Extend [true true] >>"
+                        .to_vec(),
+                ),
+                (8, b"<< /FunctionType 2 /Domain [0 1] /C0 [0 1 0] /C1 [0 1 0] /N 1 >>".to_vec()),
+                (9, flujo("/Type /XObject /Subtype /Form /BBox [0 0 100 100]", b"1 1 0 rg 50 0 25 100 re f")),
+                (
+                    10,
+                    flujo(
+                        "/Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8",
+                        &[255, 0, 0],
+                    ),
+                ),
+                (11, b"<< /Type /OCG /Name (Capa1) >>".to_vec()),
+                (12, flujo("", contenido)),
+            ],
+            1,
+        );
+        let doc = Documento::abrir(Arc::new(FuenteMemoria(pdf))).expect("PDF válido");
+        let p1 = doc.pagina(0).expect("página 1");
+        let p2 = doc.pagina(1).expect("página 2");
+        let cache = CacheFuentes::default();
+        let m = Matriz::new(1.0, 0.0, 0.0, -1.0, 0.0, 100.0);
+
+        let (rgb1, _) = dibujar_pagina::<3>(&doc, &cache, &p1, m, 100, 100, &Opciones::default(), &secuencial)
+            .expect("página 1");
+        let r = |num: u32| Ref { num, generacion: 0 };
+        // Tras la página 1, los recursos inmutables del documento deben estar en la caché compartida.
+        assert!(cache.doc.espacio(r(6)).is_some());
+        assert!(cache.doc.sombreado(r(7)).is_some());
+        assert!(cache.doc.contenido(r(9)).is_some());
+        assert!(cache.doc.imagen((r(10), None, 0, 1, 1)).is_some());
+
+        let (rgb2, _) = dibujar_pagina::<3>(&doc, &cache, &p2, m, 100, 100, &Opciones::default(), &secuencial)
+            .expect("página 2");
+        assert_eq!(rgb1, rgb2, "la página 2 debe dibujar idéntico reutilizando la caché");
+
+        let px = |buf: &[u8], x: usize, y: usize| {
+            let i = (y * 100 + x) * 3;
+            [buf[i], buf[i + 1], buf[i + 2]]
+        };
+        assert_eq!(px(&rgb1, 12, 50), [0, 0, 255]); // Indexed azul
+        assert_eq!(px(&rgb1, 37, 50), [0, 255, 0]); // Shading verde
+        assert_eq!(px(&rgb1, 62, 50), [255, 255, 0]); // Form amarillo
+        assert_eq!(px(&rgb1, 87, 50), [255, 0, 0]); // Imagen roja en capa L1
+
+        // Apagar L1 a medida oculta la imagen roja sin contaminar el Ocultos cacheado.
+        let opc_off = Opciones { apagadas: Some(vec![r(11)]), ..Opciones::default() };
+        let (rgb_off, _) = dibujar_pagina::<3>(&doc, &cache, &p1, m, 100, 100, &opc_off, &secuencial).expect("off");
+        assert_eq!(px(&rgb_off, 87, 50), [255, 255, 255], "L1 apagada a medida debe ocultar la imagen");
+
+        // Volver a dibujar sin apagadas a medida recupera el estado por defecto de /OCProperties.
+        let (rgb_on, _) = dibujar_pagina::<3>(&doc, &cache, &p2, m, 100, 100, &Opciones::default(), &secuencial)
+            .expect("on");
+        assert_eq!(px(&rgb_on, 87, 50), [255, 0, 0], "la vista por defecto no debe verse afectada por apagadas previas");
+    }
 }

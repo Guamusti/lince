@@ -136,6 +136,24 @@ impl Documento {
         self.bytes::<4>(&p, m, ancho, alto, o)
     }
 
+    /// Mantiene listo el equipo del ejecutor mientras dura `f` (por ejemplo, al dibujar varias
+    /// páginas seguidas). Es opcional y anidable.
+    pub fn con_equipo<R>(&self, f: impl FnOnce() -> R) -> R {
+        let mut f = Some(f);
+        let mut r = None;
+        self.ejecutor.con_equipo(&mut || {
+            if let Some(f) = f.take() {
+                r = Some(f());
+            }
+        });
+        match (r, f) {
+            (Some(v), _) => v,
+            // Solo si un `Ejecutor` ajeno no llama al cierre en `con_equipo`.
+            (None, Some(f)) => f(),
+            (None, None) => unreachable!(),
+        }
+    }
+
     fn bytes<const N: usize>(
         &self,
         p: &sintaxis::Pagina,
@@ -146,11 +164,7 @@ impl Documento {
     ) -> Resultado<(Vec<u8>, Avisos)> {
         let reparto = |n: usize, f: &(dyn Fn(usize) + Sync)| self.ejecutor.para_cada(n, f);
         let o = Opciones { hilos: self.ejecutor.hilos(), ..o.clone() };
-        let mut r = None;
-        self.ejecutor.con_equipo(&mut || {
-            r = Some(interp::dibujar_pagina::<N>(&self.doc, &self.fuentes, p, m, w as usize, h as usize, &o, &reparto));
-        });
-        r.unwrap_or_else(|| Err(Error::new("el ejecutor no ha hecho el trabajo")))
+        self.con_equipo(|| interp::dibujar_pagina::<N>(&self.doc, &self.fuentes, p, m, w as usize, h as usize, &o, &reparto))
     }
 }
 

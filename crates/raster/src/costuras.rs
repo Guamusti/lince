@@ -13,6 +13,12 @@ const TOPE_PINTURAS: usize = 1 << 14;
 const PUNTOS: usize = 8;
 /// Lados compartidos a partir de los que compensa.
 const MINIMO: usize = 8;
+/// Área máxima de bandas con costuras para sobremuestrear a 4×4 (2 Mpx).
+const AREA_FINO_4: usize = 0x20_0000;
+/// Área máxima de lienzo completo para sobremuestrear a 4×4 (8 Mpx).
+const AREA_LIENZO_4: usize = 0x80_0000;
+/// Área máxima de bandas con costuras para sobremuestrear a 2×2 (4 Mpx).
+const AREA_FINO_2: usize = 0x40_0000;
 
 /// Un lado, sin sentido y con los extremos redondeados. `None` si es corto o va justo entre dos píxeles.
 fn clave(a: Punto, b: Punto) -> Option<[i32; 4]> {
@@ -30,7 +36,7 @@ fn pocos_puntos(l: &Lista, g: &Geo) -> bool {
     g.sub1 == g.sub0 + 1 && l.fines[g.sub0 as usize] as usize - g.pt0 as usize <= PUNTOS
 }
 
-/// Va mirando listas y dice si, vengan las que vengan detrás, [`hay_costuras`] dará que no. `pinturas`: las
+/// Va mirando listas y dice si, vengan las que vengan detrás, [`plan_costuras`] dará que no. `pinturas`: las
 /// operaciones que lleva vistas.
 pub(crate) fn descarta(pinturas: &mut usize, l: &Lista) -> bool {
     *pinturas += l.ops.len();
@@ -42,8 +48,18 @@ pub(crate) fn descarta(pinturas: &mut usize, l: &Lista) -> bool {
     *pinturas > TOPE_PINTURAS || !l.ops.iter().all(lisa)
 }
 
-/// Si unas listas de colores lisos tienen bastantes lados compartidos.
-pub(crate) fn hay_costuras(listas: Listas) -> bool {
+/// Plan de sobremuestreo por costuras: factor (`2` o `4`) y máscara de qué bandas tocan lados compartidos.
+/// Devuelve `None` si no hay suficientes lados compartidos o si el área afectada es demasiado grande.
+pub(crate) fn plan_costuras(
+    listas: Listas,
+    y0: usize,
+    ancho: usize,
+    alto: usize,
+    filas_banda: usize,
+) -> Option<(usize, Vec<bool>)> {
+    if ancho == 0 || alto == 0 || filas_banda == 0 {
+        return None;
+    }
     let ops = || listas.iter().flat_map(|l| l.0.ops.iter().map(move |o| (&l.0, o)));
     let es_blanco = |t: &crate::Tinta| t.alfa >= 1.0 && t.rgb[0] > 0.99 && t.rgb[1] > 0.99 && t.rgb[2] > 0.99;
     let mut candidatos = 0;
@@ -55,17 +71,21 @@ pub(crate) fn hay_costuras(listas: Listas) -> bool {
                     candidatos += pocos_puntos(l, g) as usize;
                 }
             }
-            _ => return false,
+            _ => return None,
         }
         if n >= TOPE_PINTURAS {
-            return false;
+            return None;
         }
     }
     if candidatos < MINIMO {
-        return false;
+        return None;
     }
+    let n_bandas = alto.div_ceil(filas_banda);
+    let mut bandas = vec![false; n_bandas];
     let mut vistos = HashSet::with_capacity(candidatos * 4);
     let mut comunes = 0;
+    let y0f = y0 as f64;
+    let max_b = n_bandas.saturating_sub(1);
     for (l, o) in ops() {
         let Op::Pintar(g, t) = o else { continue };
         if es_blanco(t) || !pocos_puntos(l, g) {
@@ -73,16 +93,38 @@ pub(crate) fn hay_costuras(listas: Listas) -> bool {
         }
         for p in l.subs(g) {
             for (i, &a) in p.iter().enumerate() {
-                if let Some(k) = clave(a, p[(i + 1) % p.len()])
+                let b = p[(i + 1) % p.len()];
+                if let Some(k) = clave(a, b)
                     && !vistos.insert(k)
                 {
                     comunes += 1;
+                    let ya = (a.y.min(b.y) - 1.0 - y0f).floor().max(0.0) as usize / filas_banda;
+                    let yb = (a.y.max(b.y) + 1.0 - y0f).ceil().max(0.0) as usize / filas_banda;
+                    if ya < n_bandas {
+                        for m in &mut bandas[ya..=yb.min(max_b)] {
+                            *m = true;
+                        }
+                    }
                 }
             }
         }
-        if comunes >= MINIMO {
-            return true;
-        }
     }
-    false
+    if comunes < MINIMO {
+        return None;
+    }
+    let tocadas = bandas.iter().filter(|&&b| b).count();
+    if tocadas == 0 {
+        return None;
+    }
+    let filas_afectadas = (tocadas * filas_banda).min(alto);
+    let area_costuras = ancho.saturating_mul(filas_afectadas);
+    let area_total = ancho.saturating_mul(alto);
+    let fino = if area_costuras <= AREA_FINO_4 && area_total <= AREA_LIENZO_4 {
+        4
+    } else if area_costuras <= AREA_FINO_2 {
+        2
+    } else {
+        return None;
+    };
+    Some((fino, bandas))
 }

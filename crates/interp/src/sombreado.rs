@@ -136,6 +136,8 @@ struct Tabla {
     v: Vec<(Px, Px)>,
     ini: f64,
     por: f64,
+    /// `true` cuando todos los intervalos de la tabla son válidos y nunca hace falta evaluar la función.
+    toda_valida: bool,
 }
 
 const PASOS_TABLA: usize = 1024;
@@ -169,6 +171,10 @@ impl Tabla {
             .collect();
         let por = PASOS_TABLA as f64 / (b - a);
         for x in cortes {
+            // Los extremos del dominio (`x <= a` o `x >= b`) no caen dentro de ningún intervalo abierto.
+            if x <= a || x >= b {
+                continue;
+            }
             // Por si el redondeo lo deja al otro lado, también los de al lado.
             let i = ((x - a) * por).floor().clamp(-2.0, PASOS_TABLA as f64 + 1.0) as i64;
             for (j, v) in v.iter_mut().enumerate() {
@@ -177,7 +183,8 @@ impl Tabla {
                 }
             }
         }
-        Some(Tabla { v, ini: a, por })
+        let toda_valida = v.iter().all(|(a, _)| a[3] == 1.0);
+        Some(Tabla { v, ini: a, por, toda_valida })
     }
 
     /// El color en `t`; con alfa 0 si ahí no se puede interpolar.
@@ -187,7 +194,17 @@ impl Tabla {
         let i = x as usize;
         let Some((a, d)) = self.v.get(i) else { return [0.0; 4] };
         let f = x - i as f32;
-        std::array::from_fn(|k| a[k] + d[k] * f)
+        [a[0] + d[0] * f, a[1] + d[1] * f, a[2] + d[2] * f, a[3]]
+    }
+
+    /// El color en `s ∈ [0, 1]` cuando `self.toda_valida` es verdadero.
+    #[inline(always)]
+    fn color_s(&self, s: f64) -> Px {
+        let x = (s * PASOS_TABLA as f64) as f32;
+        let i = (x as usize).min(PASOS_TABLA);
+        let (a, d) = self.v[i];
+        let f = x - i as f32;
+        [a[0] + d[0] * f, a[1] + d[1] * f, a[2] + d[2] * f, 1.0]
     }
 }
 
@@ -245,64 +262,153 @@ impl Continuo {
             None if self.s.hechos.fetch_add(total, Ordering::Relaxed) < MINIMO_TABLA => None,
             None => self.s.tabla.get_or_init(|| Tabla::new(&self.s)).as_ref(),
         };
-        if tabla.is_some() {
-            sal.fill([0.0; 4]);
-        }
-        // Solo se evalúan los píxeles que caen dentro; con la tabla, casi ninguno.
-        let sitio = if tabla.is_some() { 0 } else { total };
-        let mut donde: Vec<u32> = Vec::with_capacity(sitio);
-        let dos = matches!(self.s.clase, Clase::Funcion(..));
-        let mut ent: Vec<Vec<f64>> = (0..if dos { 2 } else { 1 }).map(|_| Vec::with_capacity(sitio)).collect();
-        let mut ts = vec![f64::NAN; if dos { 0 } else { ancho }];
-        for fy in 0..alto {
-            let y = (y0 + fy) as f64 + 0.5;
-            let base = fy * ancho;
-            let punto = |i: usize| self.inv.aplicar(Punto::new((x0 + i) as f64 + 0.5, y));
-            let d = match &self.s.clase {
-                Clase::Funcion(d, _) => {
-                    for i in 0..ancho {
-                        let p = punto(i);
-                        if p.x >= d[0] && p.x <= d[1] && p.y >= d[2] && p.y <= d[3] {
-                            ent[0].push(p.x);
-                            ent[1].push(p.y);
-                            donde.push((base + i) as u32);
-                        }
-                    }
-                    continue;
+
+        // Camino rápido sin reservas de memoria cuando la tabla cubre todo el dominio.
+        if let Some(b) = tabla
+            && b.toda_valida
+        {
+            match &self.s.clase {
+                Clase::Axial(c, _, e) => {
+                    self.axial_tabla(c, e, b, x0, y0, ancho, alto, sal);
+                    return;
                 }
-                Clase::Axial(c, d, e) => {
-                    axial(c, e, punto, &mut ts);
-                    d
+                Clase::Radial(c, _, e) => {
+                    self.radial_tabla(c, e, b, x0, y0, ancho, alto, sal);
+                    return;
                 }
-                Clase::Radial(c, d, e) => {
-                    radial(c, e, punto, &mut ts);
-                    d
-                }
-                Clase::Malla(_) => continue,
-            };
-            for (i, t) in ts.iter().enumerate() {
-                if t.is_nan() {
-                    continue;
-                }
-                let t = d[0] + t * (d[1] - d[0]);
-                if let Some(b) = tabla {
-                    let c = b.color(t);
-                    if c[3] == 1.0 {
-                        sal[base + i] = c;
-                        continue;
-                    }
-                }
-                ent[0].push(t);
-                donde.push((base + i) as u32);
+                _ => {}
             }
         }
+
+        // Sin `Vec` de `ts` por banda: se avanza linealmente y solo se reservan `donde`/`ent` si hacen falta.
+        let mut donde: Vec<u32> = Vec::new();
+        let mut ent0: Vec<f64> = Vec::new();
+        let mut ent1: Vec<f64> = Vec::new();
+        if tabla.is_none() {
+            donde.reserve(total);
+            ent0.reserve(total);
+            if matches!(self.s.clase, Clase::Funcion(..)) {
+                ent1.reserve(total);
+            }
+        }
+        let (dpx, dpy) = (self.inv.a, self.inv.b);
+        match &self.s.clase {
+            Clase::Funcion(d, _) => {
+                for fy in 0..alto {
+                    let p0 = self.inv.aplicar(Punto::new(x0 as f64 + 0.5, (y0 + fy) as f64 + 0.5));
+                    let (mut px, mut py) = (p0.x, p0.y);
+                    let base = fy * ancho;
+                    for i in 0..ancho {
+                        if px >= d[0] && px <= d[1] && py >= d[2] && py <= d[3] {
+                            ent0.push(px);
+                            ent1.push(py);
+                            donde.push((base + i) as u32);
+                        }
+                        px += dpx;
+                        py += dpy;
+                    }
+                }
+            }
+            Clase::Axial(c, d, prolonga) => {
+                let (dx, dy) = (c[2] - c[0], c[3] - c[1]);
+                let l = dx * dx + dy * dy;
+                if l == 0.0 || !l.is_finite() {
+                    sal.fill([0.0; 4]);
+                    return;
+                }
+                let inv_l = 1.0 / l;
+                let ds = (dpx * dx + dpy * dy) * inv_l;
+                let (ini, fin) = limites(prolonga);
+                let dt = d[1] - d[0];
+                for fy in 0..alto {
+                    let p0 = self.inv.aplicar(Punto::new(x0 as f64 + 0.5, (y0 + fy) as f64 + 0.5));
+                    let mut s = ((p0.x - c[0]) * dx + (p0.y - c[1]) * dy) * inv_l;
+                    let base = fy * ancho;
+                    let fila = &mut sal[base..base + ancho];
+                    for (i, px) in fila.iter_mut().enumerate() {
+                        if s >= ini && s <= fin {
+                            let t = d[0] + s.clamp(0.0, 1.0) * dt;
+                            if let Some(b) = tabla {
+                                let col = b.color(t);
+                                if col[3] == 1.0 {
+                                    *px = col;
+                                    s += ds;
+                                    continue;
+                                }
+                                *px = [0.0; 4];
+                            }
+                            ent0.push(t);
+                            donde.push((base + i) as u32);
+                        } else if tabla.is_some() {
+                            *px = [0.0; 4];
+                        }
+                        s += ds;
+                    }
+                }
+            }
+            Clase::Radial(c, d, prolonga) => {
+                let [cx0, cy0, r0, cx1, cy1, r1] = *c;
+                let (dx, dy, dr) = (cx1 - cx0, cy1 - cy0, r1 - r0);
+                let a = dx * dx + dy * dy - dr * dr;
+                let deg = a.abs() <= 1e-12 * (dx * dx + dy * dy + dr * dr);
+                let inv_a = if deg { 0.0 } else { 1.0 / a };
+                let signo = a.signum();
+                let db = dpx * dx + dpy * dy;
+                let dp2 = dpx * dpx + dpy * dpy;
+                let ddk = 2.0 * dp2;
+                let r0_dr = r0 * dr;
+                let r0_sq = r0 * r0;
+                let (ini, fin) = limites(prolonga);
+                let dt = d[1] - d[0];
+                for fy in 0..alto {
+                    let p0 = self.inv.aplicar(Punto::new(x0 as f64 + 0.5, (y0 + fy) as f64 + 0.5));
+                    let (qx0, qy0) = (p0.x - cx0, p0.y - cy0);
+                    let mut b_coef = qx0 * dx + qy0 * dy + r0_dr;
+                    let mut k_coef = qx0 * qx0 + qy0 * qy0 - r0_sq;
+                    let mut dk = 2.0 * (qx0 * dpx + qy0 * dpy) + dp2;
+                    let base = fy * ancho;
+                    let fila = &mut sal[base..base + ancho];
+                    for (i, px) in fila.iter_mut().enumerate() {
+                        let s = if deg {
+                            radial_valida(k_coef / (2.0 * b_coef), r0, dr, ini, fin)
+                        } else {
+                            radial_raiz(b_coef, k_coef, a, inv_a, signo, r0, dr, ini, fin)
+                        };
+                        if let Some(sc) = s {
+                            let t = d[0] + sc * dt;
+                            if let Some(tb) = tabla {
+                                let col = tb.color(t);
+                                if col[3] == 1.0 {
+                                    *px = col;
+                                    b_coef += db;
+                                    k_coef += dk;
+                                    dk += ddk;
+                                    continue;
+                                }
+                                *px = [0.0; 4];
+                            }
+                            ent0.push(t);
+                            donde.push((base + i) as u32);
+                        } else if tabla.is_some() {
+                            *px = [0.0; 4];
+                        }
+                        b_coef += db;
+                        k_coef += dk;
+                        dk += ddk;
+                    }
+                }
+            }
+            Clase::Malla(_) => return,
+        }
+
+        if donde.is_empty() && tabla.is_some() {
+            return;
+        }
+        let ent = if matches!(self.s.clase, Clase::Funcion(..)) { vec![ent0, ent1] } else { vec![ent0] };
         let mut comps = Vec::new();
         match &self.s.funcion {
             Some(f) if !donde.is_empty() => f.evaluar(donde.len(), &ent, &mut comps),
             _ => comps = ent,
-        }
-        if donde.is_empty() && tabla.is_some() {
-            return;
         }
         if donde.len() == sal.len() {
             return self.s.espacio.rgb_lote(&comps, sal);
@@ -316,55 +422,176 @@ impl Continuo {
             sal[i as usize] = c;
         }
     }
-}
 
-/// La `s` de cada punto de una fila a lo largo del eje, entre 0 y 1; NaN donde no se pinta.
-fn axial(c: &[f64; 4], prolonga: &[bool; 2], punto: impl Fn(usize) -> Punto, sal: &mut [f64]) {
-    let (dx, dy) = (c[2] - c[0], c[3] - c[1]);
-    let l = dx * dx + dy * dy;
-    let vale = dentro(prolonga);
-    for (i, s) in sal.iter_mut().enumerate() {
-        let p = punto(i);
-        // Con los dos extremos en el mismo sitio sale infinito o NaN, y no se pinta.
-        *s = vale(((p.x - c[0]) * dx + (p.y - c[1]) * dy) / l);
-    }
-}
-
-/// Lleva `s` al intervalo [0, 1] si el sombreado se prolonga por ese lado; si no, NaN.
-#[inline(always)]
-fn dentro(prolonga: &[bool; 2]) -> impl Fn(f64) -> f64 {
-    let ini = if prolonga[0] { -f64::MAX } else { 0.0 };
-    let fin = if prolonga[1] { f64::MAX } else { 1.0 };
-    move |s| if (s >= ini) & (s <= fin) { s.clamp(0.0, 1.0) } else { f64::NAN }
-}
-
-/// Lo mismo con la circunferencia de mayor `s` que pasa por cada punto, de las que valen.
-fn radial(c: &[f64; 6], prolonga: &[bool; 2], punto: impl Fn(usize) -> Punto, sal: &mut [f64]) {
-    let [x0, y0, r0, x1, y1, r1] = *c;
-    let (dx, dy, dr) = (x1 - x0, y1 - y0, r1 - r0);
-    // |p − s·d| = r0 + s·dr
-    let a = dx * dx + dy * dy - dr * dr;
-    let dentro = dentro(prolonga);
-    let vale = |s: f64| if r0 + s * dr >= 0.0 { dentro(s) } else { f64::NAN };
-    let coefs = |i: usize| {
-        let p = punto(i);
-        let (px, py) = (p.x - x0, p.y - y0);
-        (px * dx + py * dy + r0 * dr, px * px + py * py - r0 * r0)
-    };
-    if a.abs() <= 1e-12 * (dx * dx + dy * dy + dr * dr) {
-        for (i, s) in sal.iter_mut().enumerate() {
-            let (b, k) = coefs(i);
-            *s = vale(k / (2.0 * b));
+    /// Axial directo sobre tabla completamente válida: cero reservas, avance lineal `s += ds`.
+    #[allow(clippy::too_many_arguments)]
+    fn axial_tabla(
+        &self,
+        c: &[f64; 4],
+        prolonga: &[bool; 2],
+        tabla: &Tabla,
+        x0: usize,
+        y0: usize,
+        ancho: usize,
+        alto: usize,
+        sal: &mut [Px],
+    ) {
+        let (dx, dy) = (c[2] - c[0], c[3] - c[1]);
+        let l = dx * dx + dy * dy;
+        if l == 0.0 || !l.is_finite() {
+            sal.fill([0.0; 4]);
+            return;
         }
-        return;
+        let inv_l = 1.0 / l;
+        let ds = (self.inv.a * dx + self.inv.b * dy) * inv_l;
+        let ambos = prolonga[0] && prolonga[1];
+        let (ini, fin) = limites(prolonga);
+        for fy in 0..alto {
+            let p0 = self.inv.aplicar(Punto::new(x0 as f64 + 0.5, (y0 + fy) as f64 + 0.5));
+            let mut s = ((p0.x - c[0]) * dx + (p0.y - c[1]) * dy) * inv_l;
+            let fila = &mut sal[fy * ancho..(fy + 1) * ancho];
+            if ambos {
+                for px in fila {
+                    *px = tabla.color_s(s.clamp(0.0, 1.0));
+                    s += ds;
+                }
+            } else {
+                for px in fila {
+                    *px = if s >= ini && s <= fin { tabla.color_s(s.clamp(0.0, 1.0)) } else { [0.0; 4] };
+                    s += ds;
+                }
+            }
+        }
     }
-    // La raíz mayor es la de +√ si a > 0.
-    let signo = a.signum();
-    for (i, s) in sal.iter_mut().enumerate() {
-        let (b, k) = coefs(i);
-        // Sin solución la raíz es NaN, y las dos lo son.
-        let q = (b * b - a * k).sqrt() * signo;
-        let (mayor, menor) = (vale((b + q) / a), vale((b - q) / a));
-        *s = if mayor.is_nan() { menor } else { mayor };
+
+    /// Radial directo sobre tabla completamente válida: cero reservas, avance incremental `b += db; k += dk`.
+    #[allow(clippy::too_many_arguments)]
+    fn radial_tabla(
+        &self,
+        c: &[f64; 6],
+        prolonga: &[bool; 2],
+        tabla: &Tabla,
+        x0: usize,
+        y0: usize,
+        ancho: usize,
+        alto: usize,
+        sal: &mut [Px],
+    ) {
+        let [cx0, cy0, r0, cx1, cy1, r1] = *c;
+        let (dx, dy, dr) = (cx1 - cx0, cy1 - cy0, r1 - r0);
+        let a = dx * dx + dy * dy - dr * dr;
+        let deg = a.abs() <= 1e-12 * (dx * dx + dy * dy + dr * dr);
+        let inv_a = if deg { 0.0 } else { 1.0 / a };
+        let signo = a.signum();
+        let (dpx, dpy) = (self.inv.a, self.inv.b);
+        let db = dpx * dx + dpy * dy;
+        let dp2 = dpx * dpx + dpy * dpy;
+        let ddk = 2.0 * dp2;
+        let r0_dr = r0 * dr;
+        let r0_sq = r0 * r0;
+        let (ini, fin) = limites(prolonga);
+        for fy in 0..alto {
+            let p0 = self.inv.aplicar(Punto::new(x0 as f64 + 0.5, (y0 + fy) as f64 + 0.5));
+            let (qx0, qy0) = (p0.x - cx0, p0.y - cy0);
+            let mut b_coef = qx0 * dx + qy0 * dy + r0_dr;
+            let mut k_coef = qx0 * qx0 + qy0 * qy0 - r0_sq;
+            let mut dk = 2.0 * (qx0 * dpx + qy0 * dpy) + dp2;
+            let fila = &mut sal[fy * ancho..(fy + 1) * ancho];
+            if deg {
+                for px in fila {
+                    *px = match radial_valida(k_coef / (2.0 * b_coef), r0, dr, ini, fin) {
+                        Some(sc) => tabla.color_s(sc),
+                        None => [0.0; 4],
+                    };
+                    b_coef += db;
+                    k_coef += dk;
+                    dk += ddk;
+                }
+            } else {
+                for px in fila {
+                    *px = match radial_raiz(b_coef, k_coef, a, inv_a, signo, r0, dr, ini, fin) {
+                        Some(sc) => tabla.color_s(sc),
+                        None => [0.0; 4],
+                    };
+                    b_coef += db;
+                    k_coef += dk;
+                    dk += ddk;
+                }
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn limites(prolonga: &[bool; 2]) -> (f64, f64) {
+    (if prolonga[0] { -f64::MAX } else { 0.0 }, if prolonga[1] { f64::MAX } else { 1.0 })
+}
+
+#[inline(always)]
+fn radial_valida(s: f64, r0: f64, dr: f64, ini: f64, fin: f64) -> Option<f64> {
+    if r0 + s * dr >= 0.0 && s >= ini && s <= fin { Some(s.clamp(0.0, 1.0)) } else { None }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn radial_raiz(b: f64, k: f64, a: f64, inv_a: f64, signo: f64, r0: f64, dr: f64, ini: f64, fin: f64) -> Option<f64> {
+    let disc = b * b - a * k;
+    if disc >= 0.0 {
+        let q = disc.sqrt() * signo;
+        if let Some(s) = radial_valida((b + q) * inv_a, r0, dr, ini, fin) {
+            return Some(s);
+        }
+        radial_valida((b - q) * inv_a, r0, dr, ini, fin)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod pruebas {
+    use super::*;
+    use funciones::Clase as ClaseFuncion;
+
+    fn sombreado_prueba(clase: Clase) -> Arc<Sombreado> {
+        let f = Funcion {
+            dominio: vec![(0.0, 1.0)],
+            rango: vec![(0.0, 1.0); 3],
+            clase: ClaseFuncion::Exponencial { c0: vec![0.1, 0.2, 0.9], c1: vec![0.9, 0.5, 0.1], n: 1.0 },
+        };
+        Arc::new(Sombreado {
+            clase,
+            espacio: Arc::new(Espacio::Rgb),
+            funcion: Some(Arc::new(f)),
+            fondo: None,
+            caja: None,
+            hechos: AtomicUsize::new(0),
+            tabla: OnceLock::new(),
+        })
+    }
+
+    #[test]
+    fn axial_y_radial_con_tabla_coinciden_sin_tabla() {
+        for clase in [
+            Clase::Axial([10.0, 5.0, 90.0, 45.0], [0.0, 1.0], [true, false]),
+            Clase::Radial([30.0, 30.0, 5.0, 60.0, 40.0, 35.0], [0.0, 1.0], [false, true]),
+            Clase::Radial([20.0, 20.0, 5.0, 50.0, 20.0, 35.0], [0.0, 1.0], [true, true]),
+        ] {
+            let s = sombreado_prueba(clase);
+            let cont = Continuo { s: s.clone(), inv: Matriz::IDENTIDAD, fondo: None, capa: None };
+            // Primero sin tabla (total < MINIMO_TABLA).
+            let (w, h) = (64, 32);
+            let mut sin_t = vec![[0.0; 4]; w * h];
+            cont.calcular(0, 0, w, h, &mut sin_t);
+            // Ahora fuerza la tabla y comprueba que toda_valida se activa y coincide.
+            s.hechos.store(MINIMO_TABLA, Ordering::Relaxed);
+            let mut con_t = vec![[0.0; 4]; w * h];
+            cont.calcular(0, 0, w, h, &mut con_t);
+            assert!(s.tabla.get().and_then(|t| t.as_ref()).is_some_and(|t| t.toda_valida));
+            for (a, b) in sin_t.iter().zip(&con_t) {
+                for k in 0..4 {
+                    assert!((a[k] - b[k]).abs() <= 2e-3, "dif {a:?} vs {b:?}");
+                }
+            }
+        }
     }
 }

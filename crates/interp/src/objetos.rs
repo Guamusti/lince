@@ -14,6 +14,7 @@ use sintaxis::{Cabecera, Dic, Documento, Flujo, Nombre, Objeto, Ref, Resultado};
 use crate::color::{Espacio, booleano, cargar_funcion, entero, numeros};
 use crate::contenido::{Guardados, Interprete};
 use crate::estado::Estado;
+use crate::fuente::ClaveImagen;
 use crate::grabar::Destino;
 use crate::imagen::{self, Eje, Imagen};
 use crate::sombreado::{Clase, Sombreado};
@@ -50,7 +51,7 @@ pub struct Cache {
     patrones: HashMap<Ref, Option<Arc<Patron>>>,
     /// Últimas mallas dibujadas: con qué matriz, marco y finura.
     mallas: Vec<MallaCache>,
-    imagenes: HashMap<(Ref, bool, u32, usize, usize), Arc<Textura>>,
+    imagenes: HashMap<ClaveImagen, Arc<Textura>>,
     vistas_img: HashSet<Ref>,
     peso_imagenes: usize,
     /// Lo que dicen de sí mismos los JPEG.
@@ -185,18 +186,47 @@ impl<'a> Interprete<'a> {
         if let Some(e) = self.cache.espacios.get(&r) {
             return e.clone();
         }
+        let doc_cache = &self.fuentes.cache().doc;
+        if let Some(e) = doc_cache.espacio(r) {
+            self.cache.espacios.insert(r, e.clone());
+            return e;
+        }
         let e = Espacio::cargar(self.doc, o, 0).map(Arc::new);
+        doc_cache.guardar_espacio(r, e.clone());
         self.cache.espacios.insert(r, e.clone());
         e
     }
 
     fn sombreado(&mut self, o: &Objeto) -> Option<Arc<Sombreado>> {
-        if let Some(s) = o.como_ref().and_then(|r| self.cache.sombreados.get(&r)) {
-            return s.clone();
+        if let Some(r) = o.como_ref() {
+            if let Some(s) = self.cache.sombreados.get(&r) {
+                return s.clone();
+            }
+            if let Some(s) = self.fuentes.cache().doc.sombreado(r) {
+                self.cache.sombreados.insert(r, s.clone());
+                return s;
+            }
         }
         let (doc, reparto) = (self.doc, self.reparto);
-        let s = Sombreado::cargar(doc, o, |e| self.espacio_de(e), reparto).map(Arc::new);
+        let mut cs_ajeno = false;
+        let s = Sombreado::cargar(
+            doc,
+            o,
+            |e| {
+                if let Some(n) = e.como_nombre()
+                    && Espacio::de_nombre(n.bytes()).is_none()
+                {
+                    cs_ajeno = true;
+                }
+                self.espacio_de(e)
+            },
+            reparto,
+        )
+        .map(Arc::new);
         if let Some(r) = o.como_ref() {
+            if !cs_ajeno && s.as_ref().is_none_or(|s| !matches!(s.clase, Clase::Malla(_))) {
+                self.fuentes.cache().doc.guardar_sombreado(r, s.clone());
+            }
             self.cache.sombreados.insert(r, s.clone());
         }
         s
@@ -502,7 +532,7 @@ impl<'a> Interprete<'a> {
         let ops = std::mem::take(&mut self.ops);
         self.nivel += 1;
         let r = {
-            let g = self.cache.contenidos.abrir(self.doc, f);
+            let g = self.cache.contenidos.abrir(self.doc, f, &self.fuentes.cache().doc);
             self.ejecutar_guardado(g)
         };
         let r = r.and_then(|()| self.cerrar_pila(0));
@@ -946,6 +976,7 @@ impl<'a> Interprete<'a> {
             self.avisos.insert("imagen que no se puede leer");
             return Ok(());
         };
+        let mut suave_propia = false;
         if es_mascara {
             let color = match self.estado.relleno.patron.clone() {
                 None => Ok(self.estado.relleno.rgb),
@@ -969,6 +1000,7 @@ impl<'a> Interprete<'a> {
                 let n = d.get(b"ColorSpace").and_then(|o| self.espacio_de(o)).map_or(0, |e| e.componentes());
                 poner_parametro(self.doc, &mut g.dic, b"Colores", Objeto::Entero(n as i64))?;
                 if let Some(alfa) = self.pintor_imagen(&g, clave, &ctm, Some(false), None)? {
+                    suave_propia = true;
                     p = Arc::new(Calada { alfa, color: Err(p), mate: None });
                 }
             }
@@ -979,12 +1011,20 @@ impl<'a> Interprete<'a> {
                 // Una `/Mask` que no es `/ImageMask` se usa como si fuera suave.
                 let mascara = mascara && imagen::es_mascara(self.doc, &m.dic);
                 if let Some(alfa) = self.pintor_imagen(m, o.como_ref(), &ctm, Some(mascara), None)? {
+                    suave_propia |= k == b"SMask";
                     p = Arc::new(Calada { alfa, color: Err(p), mate: self.mate(d, &m.dic) });
                     break;
                 }
             }
         }
-        self.pintar_con(&t, Regla::NoNulo, p, self.estado.alfa_relleno)
+        // La SMask de la imagen sustituye a la del estado solo durante este dibujo
+        // (ISO 32000-1, tabla 89). Se conservan la opacidad constante y la mezcla.
+        let anterior = suave_propia.then(|| self.estado.mascara.take());
+        let resultado = self.pintar_con(&t, Regla::NoNulo, p, self.estado.alfa_relleno);
+        if let Some(mascara) = anterior {
+            self.estado.mascara = mascara;
+        }
+        resultado
     }
 
     /// El `/Matte` de la máscara `m` de la imagen `d`, en RGB.
@@ -1011,7 +1051,23 @@ impl<'a> Interprete<'a> {
         };
         // Sin espacio, el de los componentes que traiga el JPEG o el JPX.
         let jpeg = match clave {
-            Some(r) => *self.cache.jpeg.entry(r).or_insert_with(|| doc.cabecera_imagen(f)),
+            Some(r) => {
+                if let Some(&c) = self.cache.jpeg.get(&r) {
+                    c
+                } else {
+                    let doc_cache = &self.fuentes.cache().doc;
+                    let c = match doc_cache.jpeg(r) {
+                        Some(c) => c,
+                        None => {
+                            let c = doc.cabecera_imagen(f);
+                            doc_cache.guardar_jpeg(r, c);
+                            c
+                        }
+                    };
+                    self.cache.jpeg.insert(r, c);
+                    c
+                }
+            }
             None => None,
         };
         let (pu, pv) = (m.a.hypot(m.b).max(1e-3), m.c.hypot(m.d).max(1e-3));
@@ -1089,7 +1145,13 @@ impl<'a> Interprete<'a> {
             });
             Textura { niveles: n.collect() }
         };
-        let repetida_img = clave.is_some_and(|r| !self.cache.vistas_img.insert(r));
+        let cs_propio = alfa.is_some()
+            || cs.is_none_or(|o| o.como_nombre().is_none_or(|n| Espacio::de_nombre(n.bytes()).is_some()));
+        let cacheable_doc = datos.is_none() && cs_propio;
+        let repetida_img = clave.is_some_and(|r| {
+            !self.cache.vistas_img.insert(r)
+                || (cacheable_doc && self.fuentes.cache().doc.registrar_imagen_vista(r))
+        });
         let reducir_directo = (recto || girado)
             && ((w * h > IMAGEN_CHICA && w as f64 >= pu && h as f64 >= pv)
                 || (!repetida_img && w * h >= 1 << 20 && w as f64 >= pu * 1.5 && h as f64 >= pv * 1.5));
@@ -1112,15 +1174,25 @@ impl<'a> Interprete<'a> {
         // Entera si es pequeña; si no (>= 512 Kpx), a unos dos texeles por píxel (y cacheable si se repite).
         let entre = |n: usize, p: f64| if w * h >= 1 << 19 { ((n as f64 / (2.0 * p)) as usize).max(1) } else { 1 };
         let entre = (entre(w, pu), entre(h, pv));
-        let clave = clave.map(|r| (r, alfa.is_some(), red, entre.0, entre.1));
-        let t = match clave.and_then(|k| self.cache.imagenes.get(&k)) {
+        let clave_img = clave.map(|r| (r, alfa, red, entre.0, entre.1));
+        let t = match clave_img.and_then(|k| self.cache.imagenes.get(&k)) {
             Some(t) => t.clone(),
             None => {
-                let Some(o) = abrir(self)? else { return Ok(None) };
-                let chica = w * h < 1 << 16;
-                let reparto: Reparto = if chica { &uno_a_uno } else { self.reparto };
-                let t = Arc::new(en_alfa(info.cargar(o, entre, reparto)?));
-                if let Some(k) = clave {
+                let en_doc = clave_img.filter(|_| cacheable_doc).and_then(|k| self.fuentes.cache().doc.imagen(k));
+                let t = match en_doc {
+                    Some(t) => t,
+                    None => {
+                        let Some(o) = abrir(self)? else { return Ok(None) };
+                        let chica = w * h < 1 << 16;
+                        let reparto: Reparto = if chica { &uno_a_uno } else { self.reparto };
+                        let t = Arc::new(en_alfa(info.cargar(o, entre, reparto)?));
+                        if cacheable_doc && let Some(k) = clave_img {
+                            self.fuentes.cache().doc.guardar_imagen(k, t.clone());
+                        }
+                        t
+                    }
+                };
+                if let Some(k) = clave_img {
                     self.cache.peso_imagenes += t.bytes();
                     if self.cache.peso_imagenes > TOPE_IMAGENES {
                         self.cache.imagenes.clear();
