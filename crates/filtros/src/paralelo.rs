@@ -33,7 +33,7 @@ const SALIDA: usize = 4 << 20;
 /// Salida de un trozo a partir de la que no compensa.
 const TOPE_SALIDA: usize = 24 << 20;
 /// Desde qué tamaño comprimido merece la pena.
-pub const MINIMO: u64 = 1 << 20;
+pub const MINIMO: u64 = 1 << 19;
 
 #[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
 enum Como {

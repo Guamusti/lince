@@ -361,7 +361,38 @@ impl Generica<'_> {
             let mut r2 = (0..d2).fold(0, |v, x| v << 1 | pix(f2, x));
             let mut r1 = (0..d1).fold(0, |v, x| v << 1 | pix(f1, x));
             let mut r0 = 0usize;
-            for x in 0..self.w {
+            let rapido = movidos.is_empty() && self.salta.is_none() && y >= 2;
+            let mut x = 0usize;
+            if rapido {
+                let d_max = d2.max(d1) as usize;
+                let w_fin = self.w.saturating_sub(d_max);
+                while x < w_fin {
+                    r2 = (r2 << 1 | f2[x + d2 as usize] as usize) & k2;
+                    r1 = (r1 << 1 | f1[x + d1 as usize] as usize) & k1;
+                    let c = (r2 << n1 | r1) << n0 | r0;
+                    if c == 0 {
+                        // Tirada de píxeles con contexto 0: mientras f2 y f1 sigan a 0, el contexto sigue siendo 0.
+                        let disp = (w_fin - x).min(64);
+                        let mut ceros = 1;
+                        while ceros < disp && f2[x + ceros + d2 as usize] == 0 && f1[x + ceros + d1 as usize] == 0 {
+                            ceros += 1;
+                        }
+                        if ceros >= 2 {
+                            let k = m.saltar_ceros(&mut cx[0], ceros);
+                            if k > 0 {
+                                // `actual` ya está inicializado a 0, y `r2 = r1 = r0 = 0`.
+                                x += k;
+                                continue;
+                            }
+                        }
+                    }
+                    let b = m.bit(&mut cx[c]);
+                    actual[x] = b;
+                    r0 = (r0 << 1 | b as usize) & k0;
+                    x += 1;
+                }
+            }
+            while x < self.w {
                 r2 = (r2 << 1 | pix(f2, x as i64 + d2)) & k2;
                 r1 = (r1 << 1 | pix(f1, x as i64 + d1)) & k1;
                 let mut c = (r2 << n1 | r1) << n0 | r0;
@@ -382,6 +413,7 @@ impl Generica<'_> {
                 let b = if self.salta.is_some_and(|s| s.px[y * self.w + x] == 1) { 0 } else { m.bit(&mut cx[c]) };
                 actual[x] = b;
                 r0 = (r0 << 1 | b as usize) & k0;
+                x += 1;
             }
         }
         Ok(r)
@@ -1245,7 +1277,13 @@ fn decodificar(globales: &[u8], d: &[u8]) -> R<Vec<u8>> {
     let mut sal = Vec::with_capacity(p.w.div_ceil(8) * p.h);
     for f in p.px.chunks_exact(p.w.max(1)) {
         // Los de relleno del final de la fila, blancos.
-        sal.extend(f.chunks(8).map(|b| !b.iter().enumerate().fold(0u8, |v, (i, &p)| v | p << (7 - i))));
+        let (grupos, resto) = f.as_chunks::<8>();
+        sal.extend(grupos.iter().map(|b| {
+            !((b[0] << 7) | (b[1] << 6) | (b[2] << 5) | (b[3] << 4) | (b[4] << 3) | (b[5] << 2) | (b[6] << 1) | b[7])
+        }));
+        if !resto.is_empty() {
+            sal.push(!resto.iter().enumerate().fold(0u8, |v, (i, &p)| v | p << (7 - i)));
+        }
     }
     Ok(sal)
 }

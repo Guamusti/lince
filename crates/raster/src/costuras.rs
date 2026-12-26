@@ -35,7 +35,7 @@ fn pocos_puntos(l: &Lista, g: &Geo) -> bool {
 pub(crate) fn descarta(pinturas: &mut usize, l: &Lista) -> bool {
     *pinturas += l.ops.len();
     let lisa = |o: &Op| match o {
-        Op::Guardar | Op::Restaurar | Op::Recortar(_) => true,
+        Op::Guardar | Op::Restaurar | Op::Recortar(_) | Op::Glifos(..) => true,
         Op::Pintar(_, t) => t.extra.is_none(),
         _ => false,
     };
@@ -45,11 +45,16 @@ pub(crate) fn descarta(pinturas: &mut usize, l: &Lista) -> bool {
 /// Si unas listas de colores lisos tienen bastantes lados compartidos.
 pub(crate) fn hay_costuras(listas: Listas) -> bool {
     let ops = || listas.iter().flat_map(|l| l.0.ops.iter().map(move |o| (&l.0, o)));
+    let es_blanco = |t: &crate::Tinta| t.alfa >= 1.0 && t.rgb[0] > 0.99 && t.rgb[1] > 0.99 && t.rgb[2] > 0.99;
     let mut candidatos = 0;
     for (n, (l, o)) in ops().enumerate() {
         match o {
-            Op::Guardar | Op::Restaurar | Op::Recortar(_) => {}
-            Op::Pintar(g, t) if t.extra.is_none() => candidatos += pocos_puntos(l, g) as usize,
+            Op::Guardar | Op::Restaurar | Op::Recortar(_) | Op::Glifos(..) => {}
+            Op::Pintar(g, t) if t.extra.is_none() => {
+                if !es_blanco(t) {
+                    candidatos += pocos_puntos(l, g) as usize;
+                }
+            }
             _ => return false,
         }
         if n >= TOPE_PINTURAS {
@@ -62,8 +67,8 @@ pub(crate) fn hay_costuras(listas: Listas) -> bool {
     let mut vistos = HashSet::with_capacity(candidatos * 4);
     let mut comunes = 0;
     for (l, o) in ops() {
-        let Op::Pintar(g, _) = o else { continue };
-        if !pocos_puntos(l, g) {
+        let Op::Pintar(g, t) = o else { continue };
+        if es_blanco(t) || !pocos_puntos(l, g) {
             continue;
         }
         for p in l.subs(g) {

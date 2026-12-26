@@ -1,6 +1,9 @@
 //! Lista de dibujo: lo que hay que pintar, ya en píxeles, para que cada banda lo pinte por su cuenta.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+
+static SIG_SELLO: AtomicU64 = AtomicU64::new(1);
 
 use crate::simple::vueltas;
 use crate::tabla::Tabla;
@@ -144,8 +147,28 @@ pub enum Op {
     Discos(u32, u32, f32, Tinta),
     /// Pinturas que caben en un píxel, cada una aparte: rango en `motas`.
     Motas(u32, u32, Tinta),
+    /// Glifos ya rasterizados (cobertura 0..=255): rango en `estampas`, caja total y tinta.
+    Glifos(u32, u32, Caja, Tinta),
     Grupo(Box<Grupo>),
     Patron(Box<RellenoPatron>),
+}
+
+/// Cobertura analítica (0..=255) de un glifo ya rasterizado, relativa a su posición entera.
+#[derive(Debug)]
+pub struct GlifoRaster {
+    pub ox: i16,
+    pub oy: i16,
+    pub ancho: u16,
+    pub alto: u16,
+    pub cob: Box<[u8]>,
+}
+
+/// Una instancia de un [`GlifoRaster`] colocada en `(x, y)` enteros de la página.
+#[derive(Debug, Clone, Copy)]
+pub struct Estampa {
+    pub x: i32,
+    pub y: i32,
+    pub mascara: u32,
 }
 
 /// Algo que cae entero en un píxel: cuál, y qué parte de él cubre.
@@ -165,6 +188,11 @@ pub struct Lista {
     pub vueltas: Vec<i8>,
     pub discos: Vec<[f32; 2]>,
     pub motas: Vec<Mota>,
+    /// Máscaras de glifos compartidas e instancias colocadas en la lista.
+    pub mascaras: Vec<Arc<GlifoRaster>>,
+    pub estampas: Vec<Estampa>,
+    /// Identificador único de la generación actual de `mascaras` (0 mientras está vacía).
+    pub sello: u64,
     /// Si contiene algo atado a los píxeles (grupos, texturas): no se puede repetir transformada.
     pub fija: bool,
     /// Si algún modo de fusión no es Normal.
@@ -254,6 +282,17 @@ pub(crate) fn es_rect(p: &[Punto]) -> bool {
 }
 
 impl Lista {
+    /// Registra una máscara de glifo en esta lista y devuelve su índice.
+    #[inline]
+    pub fn agregar_mascara(&mut self, g: Arc<GlifoRaster>) -> u32 {
+        if self.sello == 0 {
+            self.sello = SIG_SELLO.fetch_add(1, Ordering::Relaxed);
+        }
+        let idx = self.mascaras.len() as u32;
+        self.mascaras.push(g);
+        idx
+    }
+
     /// Guarda un cuadrilátero convexo ya validado (p. ej. un segmento trazado).
     #[inline]
     pub fn geo_cuadrilatero(&mut self, pts: [Punto; 4], regla: Regla) -> Geo {
@@ -364,7 +403,13 @@ impl Lista {
 
     /// Bytes que ocupa, más o menos.
     pub fn peso(&self) -> usize {
-        self.ops.len() * size_of::<Op>() + self.pts.len() * 16 + self.fines.len() * 4 + (self.discos.len() + self.motas.len()) * 12 + self.dudosos.len() * size_of::<(Geo, OnceLock<i8>)>() + self.anidado
+        self.ops.len() * size_of::<Op>()
+            + self.pts.len() * 16
+            + self.fines.len() * 4
+            + (self.discos.len() + self.motas.len() + self.estampas.len()) * 12
+            + self.mascaras.len() * size_of::<Arc<GlifoRaster>>()
+            + self.dudosos.len() * size_of::<(Geo, OnceLock<i8>)>()
+            + self.anidado
     }
 
     /// Bytes que tiene reservados, aunque esté vacía.
@@ -375,6 +420,8 @@ impl Lista {
             + self.vueltas.capacity()
             + self.discos.capacity() * 8
             + self.motas.capacity() * size_of::<Mota>()
+            + self.estampas.capacity() * size_of::<Estampa>()
+            + self.mascaras.capacity() * size_of::<Arc<GlifoRaster>>()
             + self.dudosos.capacity() * size_of::<(Geo, OnceLock<i8>)>()
     }
 
@@ -385,6 +432,9 @@ impl Lista {
         self.vueltas.clear();
         self.discos.clear();
         self.motas.clear();
+        self.mascaras.clear();
+        self.estampas.clear();
+        self.sello = 0;
         self.dudosos.clear();
         self.anidado = 0;
     }

@@ -1232,22 +1232,20 @@ fn vecinos(i: usize, k: usize, n: usize) -> (usize, usize) {
 const COLUMNAS: usize = 64;
 
 /// Deshace un nivel: el plano trae juntas las bajas y las altas, y queda con las muestras en su sitio.
-fn sintesis<T: Muestra>(v: &mut [T], ancho: usize, n: &Nivel, tmp: &mut Vec<T>) {
+fn sintesis<T: Muestra + Send + Sync>(v: &mut [T], ancho: usize, n: &Nivel, tmp: &mut Vec<T>, repartir: Option<&Repartir>) {
     let (w, h) = ((n.x1 - n.x0) as usize, (n.y1 - n.y0) as usize);
     if w == 0 || h == 0 {
         return;
     }
     let (ix, iy) = ((n.x0 & 1) as usize, (n.y0 & 1) as usize);
     let bajas = (w + 1 - ix) / 2;
-    tmp.clear();
-    tmp.resize(w.max(h * w.min(COLUMNAS)), T::default());
-    for f in v.chunks_mut(ancho).take(h) {
+    let horiz_fila = |f: &mut [T], tmp: &mut Vec<T>| {
         let f = &mut f[..w];
         if w == 1 {
             if ix == 1 {
                 f[0] = f[0].mitad();
             }
-            continue;
+            return;
         }
         let (l, a) = f.split_at_mut(bajas);
         if let Some((kl, ka)) = T::ESCALA {
@@ -1272,6 +1270,24 @@ fn sintesis<T: Muestra>(v: &mut [T], ancho: usize, n: &Nivel, tmp: &mut Vec<T>) 
         l.iter().enumerate().for_each(|(i, &x)| tmp[2 * i + ix] = x);
         a.iter().enumerate().for_each(|(i, &x)| tmp[2 * i + 1 - ix] = x);
         f.copy_from_slice(&tmp[..w]);
+    };
+    let paralelo = repartir.filter(|_| w.saturating_mul(h) >= 256 * 1024 && h >= 64);
+    if let Some(rep) = paralelo {
+        let filas_banda = h.div_ceil(32).max(16);
+        let bandas: Vec<Mutex<&mut [T]>> = v[..h * ancho].chunks_mut(filas_banda * ancho).map(Mutex::new).collect();
+        rep(bandas.len(), &|k| {
+            let Ok(mut trozo) = bandas[k].lock() else { return };
+            let mut local = vec![T::default(); w];
+            for f in trozo.chunks_mut(ancho) {
+                horiz_fila(f, &mut local);
+            }
+        });
+    } else {
+        tmp.clear();
+        tmp.resize(w.max(h * w.min(COLUMNAS)), T::default());
+        for f in v.chunks_mut(ancho).take(h) {
+            horiz_fila(f, tmp);
+        }
     }
     if h == 1 {
         if iy == 1 {
@@ -1280,14 +1296,7 @@ fn sintesis<T: Muestra>(v: &mut [T], ancho: usize, n: &Nivel, tmp: &mut Vec<T>) 
         return;
     }
     let bajas = (h + 1 - iy) / 2;
-    for x0 in (0..w).step_by(COLUMNAS) {
-        let c = COLUMNAS.min(w - x0);
-        // Cada fila a su sitio definitivo.
-        for y in 0..h {
-            let d = if y < bajas { 2 * y + iy } else { 2 * (y - bajas) + 1 - iy };
-            tmp[d * c..][..c].copy_from_slice(&v[y * ancho + x0..][..c]);
-        }
-        let t = &mut tmp[..h * c];
+    let vert_franja = |t: &mut [T], c: usize| {
         if let Some((kl, ka)) = T::ESCALA {
             for (y, f) in t.chunks_exact_mut(c).enumerate() {
                 T::escalar(f, if y & 1 == iy { kl } else { ka });
@@ -1304,6 +1313,45 @@ fn sintesis<T: Muestra>(v: &mut [T], ancho: usize, n: &Nivel, tmp: &mut Vec<T>) 
                 }
             }
         }
+    };
+    if let Some(rep) = paralelo {
+        let franjas = w.div_ceil(COLUMNAS);
+        let resultados: Vec<Mutex<Vec<T>>> = (0..franjas).map(|_| Mutex::new(Vec::new())).collect();
+        let v_ref: &[T] = &*v;
+        rep(franjas, &|idx| {
+            let x0 = idx * COLUMNAS;
+            let c = COLUMNAS.min(w - x0);
+            let mut t = vec![T::default(); h * c];
+            for y in 0..h {
+                let d = if y < bajas { 2 * y + iy } else { 2 * (y - bajas) + 1 - iy };
+                t[d * c..][..c].copy_from_slice(&v_ref[y * ancho + x0..][..c]);
+            }
+            vert_franja(&mut t, c);
+            if let Ok(mut s) = resultados[idx].lock() {
+                *s = t;
+            }
+        });
+        for (idx, m) in resultados.into_iter().enumerate() {
+            let Ok(t) = m.into_inner() else { continue };
+            let x0 = idx * COLUMNAS;
+            let c = COLUMNAS.min(w - x0);
+            for y in 0..h {
+                v[y * ancho + x0..][..c].copy_from_slice(&t[y * c..][..c]);
+            }
+        }
+        return;
+    }
+    tmp.clear();
+    tmp.resize(h * w.min(COLUMNAS), T::default());
+    for x0 in (0..w).step_by(COLUMNAS) {
+        let c = COLUMNAS.min(w - x0);
+        // Cada fila a su sitio definitivo.
+        for y in 0..h {
+            let d = if y < bajas { 2 * y + iy } else { 2 * (y - bajas) + 1 - iy };
+            tmp[d * c..][..c].copy_from_slice(&v[y * ancho + x0..][..c]);
+        }
+        let t = &mut tmp[..h * c];
+        vert_franja(t, c);
         for y in 0..h {
             v[y * ancho + x0..][..c].copy_from_slice(&t[y * c..][..c]);
         }
@@ -1364,7 +1412,7 @@ fn plano<T: Muestra + Send + Sync>(
                     res.clear();
                 }
                 if r > 0 {
-                    sintesis(&mut v, w, n, &mut tmp);
+                    sintesis(&mut v, w, n, &mut tmp, repartir);
                 }
                 continue;
             }
@@ -1386,7 +1434,7 @@ fn plano<T: Muestra + Send + Sync>(
             }
         }
         if r > 0 {
-            sintesis(&mut v, w, n, &mut tmp);
+            sintesis(&mut v, w, n, &mut tmp, repartir);
         }
     }
     v
@@ -1479,7 +1527,7 @@ fn decodificar_tesela(
     if a.mezcla
         && let [x, y, z, ..] = &mut v[..]
     {
-        desmezclar(x, y, z);
+        desmezclar(x, y, z, rep_bloques);
     }
     let mut salidas = Vec::with_capacity(ps.len());
     for (c, (p, v)) in ps.iter().zip(v).enumerate() {
@@ -1716,15 +1764,57 @@ impl Imagen {
 }
 
 /// Deshace la mezcla de los tres primeros componentes (anexo G).
-fn desmezclar(x: &mut Plano, y: &mut Plano, z: &mut Plano) {
+fn desmezclar(x: &mut Plano, y: &mut Plano, z: &mut Plano, repartir: Option<&Repartir>) {
+    type Tri<'a, T> = (&'a mut [T], &'a mut [T], &'a mut [T]);
     match (x, y, z) {
         (Plano::Entero(x), Plano::Entero(y), Plano::Entero(z)) => {
+            let n = x.len().min(y.len()).min(z.len());
+            if let Some(rep) = repartir
+                && n >= 256 * 1024
+            {
+                let paso = n.div_ceil(32).max(16 * 1024);
+                let lotes: Vec<Mutex<Tri<i32>>> = x[..n]
+                    .chunks_mut(paso)
+                    .zip(y[..n].chunks_mut(paso))
+                    .zip(z[..n].chunks_mut(paso))
+                    .map(|((a, b), c)| Mutex::new((a, b, c)))
+                    .collect();
+                rep(lotes.len(), &|k| {
+                    let Ok(mut g) = lotes[k].lock() else { return };
+                    let (a, b, c) = &mut *g;
+                    for ((x, y), z) in a.iter_mut().zip(b.iter_mut()).zip(c.iter_mut()) {
+                        let gv = x.wrapping_sub(y.wrapping_add(*z) >> 2);
+                        (*x, *y, *z) = (z.wrapping_add(gv), gv, y.wrapping_add(gv));
+                    }
+                });
+                return;
+            }
             for ((x, y), z) in x.iter_mut().zip(y).zip(z) {
                 let g = x.wrapping_sub(y.wrapping_add(*z) >> 2);
                 (*x, *y, *z) = (z.wrapping_add(g), g, y.wrapping_add(g));
             }
         }
         (Plano::Real(x), Plano::Real(y), Plano::Real(z)) => {
+            let n = x.len().min(y.len()).min(z.len());
+            if let Some(rep) = repartir
+                && n >= 256 * 1024
+            {
+                let paso = n.div_ceil(32).max(16 * 1024);
+                let lotes: Vec<Mutex<Tri<f32>>> = x[..n]
+                    .chunks_mut(paso)
+                    .zip(y[..n].chunks_mut(paso))
+                    .zip(z[..n].chunks_mut(paso))
+                    .map(|((a, b), c)| Mutex::new((a, b, c)))
+                    .collect();
+                rep(lotes.len(), &|k| {
+                    let Ok(mut g) = lotes[k].lock() else { return };
+                    let (a, b, c) = &mut *g;
+                    for ((x, y), z) in a.iter_mut().zip(b.iter_mut()).zip(c.iter_mut()) {
+                        (*x, *y, *z) = a_rgb(*x, *y, *z);
+                    }
+                });
+                return;
+            }
             for ((x, y), z) in x.iter_mut().zip(y).zip(z) {
                 (*x, *y, *z) = a_rgb(*x, *y, *z);
             }

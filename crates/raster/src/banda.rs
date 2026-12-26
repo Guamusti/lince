@@ -445,6 +445,45 @@ impl<'a> Banda<'a> {
                         let i0_px = y * self.ancho;
                         let dy = self.y0 + y;
                         let fila = &t.colores[(y - v.1) * bw..][..bw];
+                        let opaco_directo = ex.mezcla == Mezcla::Normal
+                            && ex.mascara.is_none()
+                            && self.fondo.is_none()
+                            && tinta.alfa >= 1.0
+                            && h >= 1.0;
+                        if opaco_directo && f0 <= i1 {
+                            let mid_a = ra.max(f0);
+                            let mid_b = rb.min(f1);
+                            if ra < mid_a {
+                                for x in ra..mid_a {
+                                    let q = fila[x - a0];
+                                    let al = (f0 as f64 - x0) as f32 * q[3];
+                                    if al > 0.0 {
+                                        normal(&mut self.px[i0_px + x], [q[0], q[1], q[2]], al);
+                                    }
+                                }
+                            }
+                            if mid_a < mid_b {
+                                let dst = &mut self.px[i0_px + mid_a..i0_px + mid_b];
+                                let src = &fila[mid_a - a0..mid_b - a0];
+                                for (p, &q) in dst.iter_mut().zip(src) {
+                                    if q[3] >= 1.0 {
+                                        *p = [q[0], q[1], q[2], 1.0];
+                                    } else if q[3] > 0.0 {
+                                        normal(p, [q[0], q[1], q[2]], q[3]);
+                                    }
+                                }
+                            }
+                            if mid_b < rb {
+                                for x in mid_b..rb {
+                                    let q = fila[x - a0];
+                                    let al = (x1 - f1 as f64).max(0.0) as f32 * q[3];
+                                    if al > 0.0 {
+                                        normal(&mut self.px[i0_px + x], [q[0], q[1], q[2]], al);
+                                    }
+                                }
+                            }
+                            continue;
+                        }
                         for x in ra..rb {
                             let cx = if f0 > i1 {
                                 x1 - x0
@@ -579,6 +618,127 @@ impl<'a> Banda<'a> {
                         continue;
                     }
                     normal(&mut self.px[i], tinta.rgb, a.min(1.0) * tinta.alfa);
+                }
+            }
+        }
+    }
+
+    /// Estampa glifos ya rasterizados (cobertura 0..=255) de `lista.estampas[ini..fin]`.
+    fn glifos(&mut self, lista: &Lista, ini: usize, fin: usize, caja: &Caja, tinta: &Tinta, m: Option<&Matriz>) {
+        const U8_A_F32: [f32; 256] = {
+            let mut t = [0.0; 256];
+            let mut i = 0;
+            while i < 256 {
+                t[i] = i as f32 / 255.0;
+                i += 1;
+            }
+            t
+        };
+        let estampas = &lista.estampas[ini..fin];
+        if estampas.is_empty() {
+            return;
+        }
+        let rgb = tinta.rgb;
+        let lleno = [rgb[0], rgb[1], rgb[2], 1.0];
+        let rapido = self.modo == Modo::Normal && tinta.alfa >= 1.0;
+        if let Some(m) = m {
+            // Modo fino (`FINO × FINO`): cada píxel del glifo cubre un bloque `esc × esc`.
+            let esc = m.a.round().max(1.0) as i32;
+            let caja_esc = caja.por(m);
+            let Some(v) = self.dentro(&caja_esc) else { return };
+            let (vx0, vy0, vx1, vy1) = (v.0 as i32, v.1 as i32, v.2 as i32, v.3 as i32);
+            let (ox_b, oy_b) = (self.x0 as i32, self.y0 as i32);
+            for est in estampas {
+                let masc = &lista.mascaras[est.mascara as usize];
+                let (mw, mh) = (masc.ancho as i32, masc.alto as i32);
+                let gx0 = (est.x + masc.ox as i32) * esc - ox_b;
+                let gy0 = (est.y + masc.oy as i32) * esc - oy_b;
+                let (x0, x1) = (gx0.max(vx0), (gx0 + mw * esc).min(vx1));
+                let (y0, y1) = (gy0.max(vy0), (gy0 + mh * esc).min(vy1));
+                if x0 >= x1 || y0 >= y1 {
+                    continue;
+                }
+                for y in y0..y1 {
+                    let yu = y as usize;
+                    let (e0, e1) = self.filas(yu);
+                    let (a, b) = ((x0 as usize).max(e0), (x1 as usize).min(e1));
+                    if a >= b {
+                        continue;
+                    }
+                    self.volcar_en(yu, a, b);
+                    let my = ((y - gy0) / esc) as usize;
+                    let fila_m = &masc.cob[my * masc.ancho as usize..];
+                    let base_px = yu * self.ancho;
+                    for x in a..b {
+                        let mx = ((x as i32 - gx0) / esc) as usize;
+                        let c = fila_m[mx];
+                        if c == 0 {
+                            continue;
+                        }
+                        if rapido {
+                            if c == 255 {
+                                self.px[base_px + x] = lleno;
+                            } else {
+                                normal(&mut self.px[base_px + x], rgb, U8_A_F32[c as usize]);
+                            }
+                        } else if self.modo != Modo::Normal {
+                            self.especial(base_px + x, rgb, U8_A_F32[c as usize], tinta.alfa, Mezcla::Normal);
+                        } else {
+                            normal(&mut self.px[base_px + x], rgb, U8_A_F32[c as usize] * tinta.alfa);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        let Some(v) = self.dentro(caja) else { return };
+        let (vx0, vy0, vx1, vy1) = (v.0 as i32, v.1 as i32, v.2 as i32, v.3 as i32);
+        let (ox_b, oy_b) = (self.x0 as i32, self.y0 as i32);
+        for est in estampas {
+            let masc = &lista.mascaras[est.mascara as usize];
+            let (mw, mh) = (masc.ancho as i32, masc.alto as i32);
+            let gx0 = est.x + masc.ox as i32 - ox_b;
+            let gy0 = est.y + masc.oy as i32 - oy_b;
+            let (x0, x1) = (gx0.max(vx0), (gx0 + mw).min(vx1));
+            let (y0, y1) = (gy0.max(vy0), (gy0 + mh).min(vy1));
+            if x0 >= x1 || y0 >= y1 {
+                continue;
+            }
+            for y in y0..y1 {
+                let yu = y as usize;
+                let (e0, e1) = self.filas(yu);
+                let (a, b) = ((x0 as usize).max(e0), (x1 as usize).min(e1));
+                if a >= b {
+                    continue;
+                }
+                self.volcar_en(yu, a, b);
+                let src_off = ((y - gy0) * mw + (a as i32 - gx0)) as usize;
+                let src = &masc.cob[src_off..src_off + (b - a)];
+                if rapido {
+                    let dst = &mut self.px[yu * self.ancho + a..yu * self.ancho + b];
+                    for (p, &c) in dst.iter_mut().zip(src) {
+                        if c == 0 {
+                            continue;
+                        }
+                        if c == 255 {
+                            *p = lleno;
+                        } else {
+                            normal(p, rgb, U8_A_F32[c as usize]);
+                        }
+                    }
+                } else {
+                    let base_px = yu * self.ancho + a;
+                    for (dx, &c) in src.iter().enumerate() {
+                        if c == 0 {
+                            continue;
+                        }
+                        let al = U8_A_F32[c as usize];
+                        if self.modo != Modo::Normal {
+                            self.especial(base_px + dx, rgb, al, tinta.alfa, Mezcla::Normal);
+                        } else {
+                            normal(&mut self.px[base_px + dx], rgb, al * tinta.alfa);
+                        }
+                    }
                 }
             }
         }
@@ -1182,6 +1342,7 @@ impl<'a> Banda<'a> {
                 Op::Pintar(g, tinta) => b.pintar(t, lista, g, m, tinta),
                 Op::Discos(i, f, r, tinta) => b.discos(&lista.discos[*i as usize..*f as usize], *r, tinta),
                 Op::Motas(i, f, tinta) => b.motas(&lista.motas[*i as usize..*f as usize], tinta),
+                Op::Glifos(i, f, caja, tinta) => b.glifos(lista, *i as usize, *f as usize, caja, tinta, m),
                 Op::Grupo(g) => b.grupo(t, g),
                 Op::Patron(p) => b.patron(t, lista, p, m),
             }
@@ -1390,6 +1551,7 @@ fn filas_de(lista: &Lista, op: &Op) -> Option<(f64, f64)> {
     match op {
         Op::Guardar | Op::Restaurar | Op::Recortar(_) => None,
         Op::Pintar(g, _) => Some((g.caja.y0, g.caja.y1)),
+        Op::Glifos(_, _, caja, _) => Some((caja.y0, caja.y1)),
         Op::Patron(p) => Some((p.geo.caja.y0, p.geo.caja.y1)),
         Op::Grupo(g) => Some((g.y0 as f64, g.y1 as f64)),
         Op::Motas(i, f, _) => {

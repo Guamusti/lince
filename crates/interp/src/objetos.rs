@@ -996,9 +996,9 @@ impl<'a> Interprete<'a> {
                 }));
             }
             if c.jpx {
-                // JPEG 2000: se decodifica solo hasta algo más de la resolución con la que se va a ver.
+                // JPEG 2000: se decodifica solo hasta algo más de la resolución con la que se va a ver (margen 1,25× como DCT).
                 let sobra = (c.ancho as f64 / pu).min(c.alto as f64 / pv);
-                red = ((sobra / 1.5).log2().floor() as i32).clamp(0, c.niveles as i32) as u32;
+                red = ((sobra / 1.25).log2().floor() as i32).clamp(0, c.niveles as i32) as u32;
                 let mut g = f.clone();
                 poner_parametro(self.doc, &mut g.dic, b"Reduccion", Objeto::Entero(red as i64))?;
                 if let (Some(e), None) = (&espacio, alfa) {
@@ -1057,9 +1057,7 @@ impl<'a> Interprete<'a> {
             });
             Textura { niveles: n.collect() }
         };
-        let reducir_directo = (recto || girado)
-            && ((w * h > IMAGEN_CHICA && w as f64 >= pu && h as f64 >= pv)
-                || (w * h >= 1 << 20 && w as f64 >= pu * 1.5 && h as f64 >= pv * 1.5));
+        let reducir_directo = (recto || girado) && w * h > IMAGEN_CHICA && w as f64 >= pu && h as f64 >= pv;
         if reducir_directo {
             // Derecha a la rejilla de la página (y transpuesta si viene girada, para copiar 1:1).
             let c = Caja::new(0.0, 0.0, 1.0, 1.0).por(&m_limpia);
@@ -1076,8 +1074,8 @@ impl<'a> Interprete<'a> {
             let t = if girado { t.transponer() } else { t };
             return Ok(Some(Arc::new(Colocada::directa(Arc::new(t), Matriz::mover(-x, -y)))));
         }
-        // Entera si es pequeña; si no, a unos dos texeles por píxel.
-        let entre = |n: usize, p: f64| if w * h > IMAGEN_CHICA { ((n as f64 / (2.0 * p)) as usize).max(1) } else { 1 };
+        // Entera si es pequeña; si no (>= 512 Kpx), a unos dos texeles por píxel (y cacheable si se repite).
+        let entre = |n: usize, p: f64| if w * h >= 1 << 19 { ((n as f64 / (2.0 * p)) as usize).max(1) } else { 1 };
         let entre = (entre(w, pu), entre(h, pv));
         let clave = clave.map(|r| (r, alfa.is_some(), red, entre.0, entre.1));
         let t = match clave.and_then(|k| self.cache.imagenes.get(&k)) {

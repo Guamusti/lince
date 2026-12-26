@@ -29,6 +29,10 @@ pub struct Predictor<O: Origen> {
     p: Parametros,
     fila: Vec<u8>,
     previa: Vec<u8>,
+    /// Búfer de lectura por lotes del origen (evita dos llamadas `leer` por fila).
+    ent: Vec<u8>,
+    ent_pos: usize,
+    ent_len: usize,
     /// Bytes ya entregados de `fila`.
     entregados: usize,
     terminado: bool,
@@ -62,6 +66,9 @@ impl<O: Origen> Predictor<O> {
             p: Parametros { colores, bits, columnas, ..p },
             fila: vec![0; largo],
             previa: vec![0; largo],
+            ent: Vec::new(),
+            ent_pos: 0,
+            ent_len: 0,
             entregados: largo,
             terminado: false,
         })
@@ -69,13 +76,34 @@ impl<O: Origen> Predictor<O> {
 
     /// Lee exactamente `buf.len()` bytes o los que queden; devuelve cuántos.
     fn llenar(&mut self, buf: &mut [u8]) -> Result<usize, ErrorFiltro> {
+        const BLOQUE: usize = 1 << 16;
         let mut n = 0;
         while n < buf.len() {
-            let k = self.origen.leer(&mut buf[n..])?;
+            let disp = self.ent_len - self.ent_pos;
+            if disp > 0 {
+                let k = disp.min(buf.len() - n);
+                buf[n..n + k].copy_from_slice(&self.ent[self.ent_pos..self.ent_pos + k]);
+                self.ent_pos += k;
+                n += k;
+                continue;
+            }
+            if buf.len() - n >= BLOQUE {
+                let k = self.origen.leer(&mut buf[n..])?;
+                if k == 0 {
+                    break;
+                }
+                n += k;
+                continue;
+            }
+            if self.ent.len() < BLOQUE {
+                self.ent.resize(BLOQUE, 0);
+            }
+            let k = self.origen.leer(&mut self.ent)?;
+            self.ent_pos = 0;
+            self.ent_len = k;
             if k == 0 {
                 break;
             }
-            n += k;
         }
         Ok(n)
     }
@@ -105,11 +133,7 @@ impl<O: Origen> Predictor<O> {
             let prev = &self.previa;
             match tipo {
                 0 => {}
-                1 => {
-                    for i in bpp..fila.len() {
-                        fila[i] = fila[i].wrapping_add(fila[i - bpp]);
-                    }
-                }
+                1 => png_sub(&mut fila, bpp),
                 2 => {
                     for (b, &p) in fila.iter_mut().zip(prev) {
                         *b = b.wrapping_add(p);
@@ -137,6 +161,62 @@ impl<O: Origen> Predictor<O> {
         self.fila = fila;
         self.entregados = 0;
         Ok(true)
+    }
+}
+
+fn png_sub(fila: &mut [u8], bpp: usize) {
+    match bpp {
+        1 => {
+            let mut a = 0u8;
+            for b in fila.iter_mut() {
+                a = a.wrapping_add(*b);
+                *b = a;
+            }
+        }
+        2 => {
+            let mut a = [0u8; 2];
+            let (chunks, resto) = fila.as_chunks_mut::<2>();
+            for c in chunks {
+                a[0] = a[0].wrapping_add(c[0]);
+                a[1] = a[1].wrapping_add(c[1]);
+                *c = a;
+            }
+            for (r, prev) in resto.iter_mut().zip(a) {
+                *r = r.wrapping_add(prev);
+            }
+        }
+        3 => {
+            let mut a = [0u8; 3];
+            let (chunks, resto) = fila.as_chunks_mut::<3>();
+            for c in chunks {
+                a[0] = a[0].wrapping_add(c[0]);
+                a[1] = a[1].wrapping_add(c[1]);
+                a[2] = a[2].wrapping_add(c[2]);
+                *c = a;
+            }
+            for (r, prev) in resto.iter_mut().zip(a) {
+                *r = r.wrapping_add(prev);
+            }
+        }
+        4 => {
+            let mut a = [0u8; 4];
+            let (chunks, resto) = fila.as_chunks_mut::<4>();
+            for c in chunks {
+                a[0] = a[0].wrapping_add(c[0]);
+                a[1] = a[1].wrapping_add(c[1]);
+                a[2] = a[2].wrapping_add(c[2]);
+                a[3] = a[3].wrapping_add(c[3]);
+                *c = a;
+            }
+            for (r, prev) in resto.iter_mut().zip(a) {
+                *r = r.wrapping_add(prev);
+            }
+        }
+        _ => {
+            for i in bpp..fila.len() {
+                fila[i] = fila[i].wrapping_add(fila[i - bpp]);
+            }
+        }
     }
 }
 
@@ -191,6 +271,10 @@ fn tiff2(fila: &mut [u8], p: Parametros) {
 }
 
 impl<O: Origen> Origen for Predictor<O> {
+    fn reparte(&self) -> bool {
+        self.origen.reparte()
+    }
+
     fn leer(&mut self, buf: &mut [u8]) -> Result<usize, ErrorFiltro> {
         if self.terminado || buf.is_empty() {
             return Ok(0);

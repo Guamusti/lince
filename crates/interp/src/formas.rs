@@ -72,7 +72,7 @@ fn ligera(l: &Lista) -> bool {
     l.peso() < TOPE_UNO
         && l.ops.iter().all(|o| match o {
             Op::Guardar | Op::Restaurar | Op::Recortar(_) => true,
-            Op::Pintar(_, t) | Op::Discos(_, _, _, t) | Op::Motas(_, _, t) => lisa(t),
+            Op::Pintar(_, t) | Op::Discos(_, _, _, t) | Op::Motas(_, _, t) | Op::Glifos(_, _, _, t) => lisa(t),
             Op::Grupo(_) | Op::Patron(_) => false,
         })
 }

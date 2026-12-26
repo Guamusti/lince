@@ -1,10 +1,13 @@
 //! Diccionarios de fuente: qué glifo y qué avance tiene cada código (ISO 32000-1, 9.6 y 9.7).
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use fuentes::{CMap, Codificacion, Contorno, Estilo, Programa, Seg, estandar, unicode_de, unicode_de_glifo};
-use raster::{Matriz, Punto, Regla, Talleres, Trayecto, cobertura_de, vueltas_de};
+use raster::{GlifoRaster, Matriz, Punto, Regla, Talleres, Trayecto, cobertura_de, vueltas_de};
+
+static SIG_FUENTE: AtomicU64 = AtomicU64::new(1);
 use sintaxis::{Dic, Documento, Objeto, Ref};
 
 use crate::color::{entero, numeros};
@@ -159,11 +162,63 @@ enum Clase {
 }
 
 pub struct Fuente {
+    id: u64,
     clase: Clase,
     programa: Option<Arc<Programa>>,
     /// Caché directa sin mutex para los primeros 256 glifos.
     rapidos: Box<[OnceLock<Glifo>]>,
     glifos: Mutex<HashMap<u32, Arc<Glifo>>>,
+}
+
+/// Clave de un glifo ya rasterizado: fuente, gid, parte lineal cuantizada (1/64 px) y fase subpíxel (4×4).
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ClaveGlifo {
+    pub fuente: u64,
+    pub gid: u32,
+    pub lin: [i32; 4],
+    pub sub: u8,
+}
+
+/// Caché compartida entre páginas de glifos rasterizados (dos generaciones de 2 MiB c/u para evitar caídas bruscas).
+#[derive(Default)]
+pub(crate) struct CacheGlifos(Mutex<EstadoGlifos>);
+
+#[derive(Default)]
+struct EstadoGlifos {
+    actual: HashMap<ClaveGlifo, Option<Arc<GlifoRaster>>>,
+    anterior: HashMap<ClaveGlifo, Option<Arc<GlifoRaster>>>,
+    bytes: usize,
+}
+
+const TOPE_GEN_GLIFOS: usize = 2 << 20;
+
+impl CacheGlifos {
+    pub fn obtener(&self, k: &ClaveGlifo) -> Option<Option<Arc<GlifoRaster>>> {
+        let g = self.0.lock().ok()?;
+        if let Some(v) = g.actual.get(k) {
+            return Some(v.clone());
+        }
+        g.anterior.get(k).cloned()
+    }
+
+    pub fn guardar(&self, k: ClaveGlifo, v: Option<Arc<GlifoRaster>>) {
+        let Ok(mut g) = self.0.lock() else { return };
+        let peso = v.as_ref().map_or(32, |m| m.cob.len() + 64);
+        if g.bytes + peso > TOPE_GEN_GLIFOS {
+            let mut viejo = std::mem::take(&mut g.actual);
+            std::mem::swap(&mut g.anterior, &mut viejo);
+            g.bytes = 0;
+        }
+        if g.actual.insert(k, v).is_none() {
+            g.bytes += peso;
+        }
+    }
+}
+
+/// Caracteres Unicode invisibles o espacios de formato que nunca dibujan tinta.
+fn es_invisible(u: u32) -> bool {
+    u < 0x20
+        || matches!(u, 0x00ad | 0x00a0 | 0x200b..=0x200f | 0x202a..=0x202e | 0x2060..=0x206f | 0x3000 | 0xfeff)
 }
 
 fn nombre_de(o: Option<&Objeto>, doc: &Documento) -> Option<String> {
@@ -284,7 +339,13 @@ impl Fuente {
             }
         };
         let rapidos = (0..256).map(|_| OnceLock::new()).collect::<Vec<_>>().into_boxed_slice();
-        Some(Fuente { clase, programa, rapidos, glifos: Mutex::default() })
+        let id = SIG_FUENTE.fetch_add(1, Ordering::Relaxed);
+        Some(Fuente { id, clase, programa, rapidos, glifos: Mutex::default() })
+    }
+
+    #[inline]
+    pub fn id(&self) -> u64 {
+        self.id
     }
 
     pub fn vertical(&self) -> bool {
@@ -341,17 +402,23 @@ impl Fuente {
                 let cid = f.cmap.cid(codigo, n);
                 let ancho = f.ancho(codigo, cid) / 1000.0;
                 let g = self.programa.as_ref().and_then(|p| f.glifo(p, codigo, cid));
-                // Una sustituta más ancha que la original se estrecha.
-                let estrecha = |g| match self.programa.as_ref().and_then(|p| p.avance(g)) {
-                    Some(a) if f.sustituida && ancho > 0.0 && a > ancho => ancho / a,
-                    _ => 1.0,
+                // Una sustituta más ancha que la original se estrecha (nunca llama a `avance` en fuentes incrustadas).
+                let estrecha = |g| {
+                    if !f.sustituida || ancho <= 0.0 {
+                        return 1.0;
+                    }
+                    match self.programa.as_ref().and_then(|p| p.avance(g)) {
+                        Some(a) if a > ancho => ancho / a,
+                        _ => 1.0,
+                    }
                 };
+                let falta = f.sustituida && g.is_none() && cid > 1 && !f.unicode_invisible(codigo, cid);
                 let mut l = Letra {
                     dibujo: g.map_or(Dibujo::Nada, |g| Dibujo::Glifo(g, estrecha(g))),
                     avance: ancho,
                     origen: (0.0, 0.0),
                     blanco: n == 1 && b == 32,
-                    falta: f.sustituida && g.is_none() && cid > 1,
+                    falta,
                 };
                 if f.cmap.vertical {
                     let [w, x, y] = buscar(&f.verticales, cid).unwrap_or([f.dw2[1], ancho * 500.0, f.dw2[0]]);
@@ -372,6 +439,15 @@ impl Compuesta {
             Some(espacio) => (0x20..=0x7e).contains(&codigo).then(|| codigo - 0x20 + espacio),
         };
         cid.and_then(|c| buscar(&self.anchos, c)).unwrap_or(self.dw)
+    }
+
+    fn unicode_invisible(&self, codigo: u32, cid: u32) -> bool {
+        let u = match self.textos.as_ref().and_then(|t| t.texto(codigo)) {
+            Some(t) => t.chars().next().map(|c| c as u32),
+            None if self.unicode || self.orden == Orden::Unicode => Some(codigo),
+            None => Some(cid),
+        };
+        u.is_some_and(es_invisible)
     }
 
     fn glifo(&self, p: &Programa, codigo: u32, cid: u32) -> Option<u32> {
@@ -430,7 +506,9 @@ fn simple(doc: &Documento, d: &Dic) -> Option<(Simple, Arc<Programa>)> {
             }
         };
         s.glifos[i] = g.or_else(|| if sustituida { None } else { p.por_nombre(".notdef").filter(|_| declarados[i].is_some()) });
-        let propio = s.glifos[i].and_then(|g| p.avance(g));
+        // Solo pedimos `p.avance` si de verdad hace falta (evita ejecutar 256 charstrings en Type1/CFF incrustadas).
+        let necesita_propio = (declarados[i].is_none() && !hay) || (sustituida && declarados[i].is_some_and(|w| w > 0.0));
+        let propio = if necesita_propio { s.glifos[i].and_then(|g| p.avance(g)) } else { None };
         s.anchos[i] = match declarados[i] {
             Some(w) => w / 1000.0,
             None if hay => falta / 1000.0,
@@ -454,9 +532,14 @@ fn compuesta(doc: &Documento, d: &Dic) -> Option<(Compuesta, Option<Arc<Programa
     let fd = h.get(b"FontDescriptor").and_then(|o| doc.resolver(o).ok());
     let fd = fd.as_ref().and_then(|v| v.como_dic());
     let (cmap, unicode) = leer_cmap(doc, d.get(b"Encoding"), 0).unwrap_or_else(|| (CMap::identidad(false), false));
-    let textos = d.get(b"ToUnicode").and_then(|o| bytes_de(doc, o, TOPE_CMAP)).map(|b| CMap::leer(&b, None));
     let propio = incrustado(doc, fd).map(Arc::new);
     let sustituida = propio.is_none();
+    // `/ToUnicode` solo se consulta en fuentes sustituidas o con CMap Unicode (ahorra el parseo en el 95 % de Type0 incrustadas).
+    let textos = if sustituida || unicode {
+        d.get(b"ToUnicode").and_then(|o| bytes_de(doc, o, TOPE_CMAP)).map(|b| CMap::leer(&b, None))
+    } else {
+        None
+    };
     let nombre = nombre_de(h.get(b"BaseFont"), doc).unwrap_or_default();
     let p = propio.or_else(|| estandar(&nombre, estilo(doc, fd)).map(|e| e.0));
     let info = h.get(b"CIDSystemInfo").and_then(|o| doc.resolver(o).ok());
@@ -527,6 +610,7 @@ pub struct CacheFuentes {
     fuentes: Mutex<HashMap<Ref, Option<Arc<Fuente>>>>,
     pub(crate) formas: CacheFormas,
     pub(crate) talleres: Arc<Talleres>,
+    pub(crate) glifos: CacheGlifos,
 }
 
 /// Fuentes que se guardan de una página a otra.

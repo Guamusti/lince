@@ -4,11 +4,18 @@ use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 use std::sync::Arc;
 
-use raster::{Caja, Matriz, Menudo, Mezcla, Regla, Trayecto};
+use raster::{Caja, Estampa, GlifoRaster, Matriz, Menudo, Mezcla, Op, Regla, Tinta, Trayecto, cobertura_de};
 use sintaxis::{Nombre, Objeto, Resultado};
 
 use crate::contenido::{Interprete, es_regular, numero};
-use crate::fuente::{CacheFuentes, Dibujo, Fuente, Glifo, contornear};
+use crate::fuente::{CacheFuentes, ClaveGlifo, Dibujo, Fuente, Glifo, contornear};
+
+/// Centinelas de la caché local de glifos dentro de una `Lista`.
+const NO_CACHEADO: u32 = u32::MAX;
+const GLIFO_VACIO: u32 = u32::MAX - 1;
+const GLIFO_GRANDE: u32 = u32::MAX - 2;
+/// Lado máximo (en píxeles) de un glifo para entrar en la caché rasterizada.
+const TOPE_LADO_GLIFO: i64 = 64;
 
 /// Aviso de texto que no se ve porque falta su fuente.
 pub const SIN_LETRA: &str = "letras de una fuente que no está en el fichero";
@@ -79,6 +86,12 @@ pub struct Fuentes<'a> {
     rec_actual: Option<Arc<Objeto>>,
     por_nombre: HashMap<Nombre, Option<Propia>>,
     ultima: Option<(Nombre, Option<Propia>)>,
+    /// Caché local de índices en `Lista::mascaras` para evitar `Mutex` y hashes por carácter.
+    lista_sello: u64,
+    clave_dir: (u64, [i32; 4], u8),
+    directo: Vec<u32>,
+    locales: HashMap<ClaveGlifo, u32>,
+    ras_t: Trayecto,
 }
 
 impl<'a> Fuentes<'a> {
@@ -97,6 +110,24 @@ impl<'a> Fuentes<'a> {
             rec_actual: None,
             por_nombre: HashMap::new(),
             ultima: None,
+            lista_sello: 0,
+            clave_dir: (0, [0; 4], 0),
+            directo: Vec::new(),
+            locales: HashMap::new(),
+            ras_t: Trayecto::new(),
+        }
+    }
+
+    /// Garantiza que los índices locales de `mascaras` correspondan a la `Lista` activa.
+    #[inline]
+    fn sincronizar_lista(&mut self, sello: u64) {
+        if self.lista_sello != sello {
+            if self.lista_sello != 0 {
+                self.locales.clear();
+                self.directo.fill(NO_CACHEADO);
+                self.clave_dir = (0, [0; 4], 0);
+            }
+            self.lista_sello = sello;
         }
     }
 }
@@ -111,6 +142,12 @@ impl<'a> Fuentes<'a> {
 enum Parte {
     Numero(f64),
     Cadena(usize, usize),
+}
+
+enum ResGlifo {
+    Mascara(Arc<GlifoRaster>),
+    Vacio,
+    Grande,
 }
 
 /// Lo que lleva pintado un operador de texto.
@@ -129,6 +166,10 @@ struct Escrito {
     primeros: Option<Caja>,
     /// Dos letras se montan: sus áreas no se suman, y hay que repetir el operador sin motas.
     montadas: bool,
+    /// Rango en `Lista::estampas` y caja acumulada de los glifos estampados en este operador.
+    est_ini: u32,
+    est_fin: u32,
+    est_caja: Option<Caja>,
 }
 
 /// Si una caja cae en un solo píxel.
@@ -397,15 +438,31 @@ impl Interprete<'_> {
 
     /// Escribe con `f` todo lo de un operador, que es un solo path: las letras que se montan no se pintan dos veces.
     fn mostrar_con(&mut self, f: impl Fn(&mut Self, &mut Escrito) -> Resultado<()>) -> Resultado<()> {
-        // Una celda se repetirá a otra escala, y ahí no se sabe qué cabe en un píxel.
-        let motear = self.estado.texto.modo == 0 && self.estado.recto && !self.destino.celda;
+        // Solo compensa `motear` en texto diminuto (<= 6 px, tope de `Menudo`); en texto normal evita re-ejecutar `TJ`.
+        let motear = if self.estado.texto.modo == 0 && self.estado.recto && !self.destino.celda {
+            let e = &self.estado.texto;
+            let base = self.estado.ctm.tras(&self.fuentes.t.tm);
+            let sx = e.tam * e.ancho;
+            let tam_px = (base.a * sx).hypot(base.b * sx).max((base.c * e.tam).hypot(base.d * e.tam));
+            tam_px > 0.0 && tam_px <= 6.0
+        } else {
+            false
+        };
         let mut s = std::mem::take(&mut self.fuentes.escrito);
         s.limpiar(motear);
+        let ini = self.destino.lista.estampas.len() as u32;
+        s.est_ini = ini;
+        s.est_fin = ini;
+        s.est_caja = None;
         let tm = self.fuentes.t.tm;
         f(self, &mut s)?;
         if s.montadas {
             self.fuentes.t.tm = tm;
+            self.destino.lista.estampas.truncate(ini as usize);
             s.limpiar(false);
+            s.est_ini = ini;
+            s.est_fin = ini;
+            s.est_caja = None;
             f(self, &mut s)?;
         }
         let r = self.pintar_escrito(&mut s);
@@ -432,6 +489,33 @@ impl Interprete<'_> {
     }
 
     fn pintar_escrito(&mut self, s: &mut Escrito) -> Resultado<()> {
+        if s.est_fin > s.est_ini
+            && let Some(caja) = s.est_caja
+        {
+            let rgb = self.estado.relleno.rgb;
+            let (ini, fin) = (s.est_ini, s.est_fin);
+            let fusionado = if let Some(Op::Glifos(p_ini, p_fin, p_caja, p_tinta)) = self.destino.lista.ops.last_mut()
+                && *p_fin == ini
+                && fin - *p_ini <= 256
+                && p_tinta.rgb == rgb
+                && p_tinta.alfa >= 1.0
+                && p_tinta.extra.is_none()
+                && (p_caja.y0.max(0.0) as usize / 16) == (caja.y0.max(0.0) as usize / 16)
+                && (p_caja.y1.max(0.0) as usize / 16) == (caja.y1.max(0.0) as usize / 16)
+            {
+                *p_fin = fin;
+                *p_caja = p_caja.unir(&caja);
+                true
+            } else {
+                false
+            };
+            if !fusionado {
+                self.destino.lista.ops.push(Op::Glifos(ini, fin, caja, Tinta::lisa(rgb, 1.0)));
+            }
+            if s.t.is_empty() && s.motas.is_empty() {
+                return self.destino.quiza(self.reparto);
+            }
+        }
         if self.pintar_menudo(s) {
             return self.destino.quiza(self.reparto);
         }
@@ -522,6 +606,22 @@ impl Interprete<'_> {
         let sube_e = base_lin.c * sube;
         let sube_f = base_lin.d * sube;
         let visible = self.estado.visible;
+        let tam_px = base_f.a.hypot(base_f.b).max(base_f.c.hypot(base_f.d));
+        let estampable = ver
+            && modo == 0
+            && !t.motear
+            && tam_px >= 4.0
+            && tam_px <= TOPE_LADO_GLIFO as f64
+            && !self.destino.celda
+            && self.estado.alfa_relleno >= 1.0
+            && self.estado.relleno.patron.is_none()
+            && self.estado.mezcla == Mezcla::Normal
+            && self.estado.mascara.is_none()
+            && !self.estado.relleno.espacio.es_nada();
+        if estampable {
+            self.fuentes.sincronizar_lista(self.destino.lista.sello);
+        }
+        let fid = f.id();
         let mut r = s;
         while !r.is_empty() {
             let (l, n) = f.letra(r);
@@ -548,32 +648,105 @@ impl Interprete<'_> {
                         m.a *= k;
                         m.b *= k;
                     }
-                    let mut montadas = false;
-                    let _ = f.con_glifo(g, |g| {
-                        if g.c.segs.is_empty() {
-                            return;
+                    let mut estampado = false;
+                    if estampable
+                        && m.es_finita()
+                        && m.a.abs().max(m.b.abs()).max(m.c.abs()).max(m.d.abs()) < 1e7
+                        && m.e.abs().max(m.f.abs()) < 1e7
+                    {
+                        let lin = [
+                            (m.a * 64.0).round() as i32,
+                            (m.b * 64.0).round() as i32,
+                            (m.c * 64.0).round() as i32,
+                            (m.d * 64.0).round() as i32,
+                        ];
+                        let (qx, qy) = ((m.e * 4.0).round() as i64, (m.f * 4.0).round() as i64);
+                        let (px_x, fx) = (qx.div_euclid(4) as i32, qx.rem_euclid(4) as u8);
+                        let (px_y, fy) = (qy.div_euclid(4) as i32, qy.rem_euclid(4) as u8);
+                        let clave_dir = (fid, lin, fy);
+                        let en_directo = g < 256;
+                        if en_directo && self.fuentes.clave_dir != clave_dir {
+                            if self.fuentes.directo.is_empty() {
+                                self.fuentes.directo = vec![NO_CACHEADO; 256 * 4];
+                            } else {
+                                self.fuentes.directo.fill(NO_CACHEADO);
+                            }
+                            self.fuentes.clave_dir = clave_dir;
                         }
-                        let [x0, y0, x1, y1] = g.caja;
-                        let caja = Caja::new(x0, y0, x1, y1).por(&m);
-                        if m.es_finita() && (!recorta || caja.toca(&visible)) {
-                            if t.motear && !t.suelta(&caja) {
-                                t.montadas = true;
-                                montadas = true;
+                        let slot = (g as usize) * 4 + fx as usize;
+                        let mut idx = if en_directo {
+                            self.fuentes.directo[slot]
+                        } else {
+                            let ck = ClaveGlifo { fuente: fid, gid: g, lin, sub: fx | (fy << 2) };
+                            self.fuentes.locales.get(&ck).copied().unwrap_or(NO_CACHEADO)
+                        };
+                        if idx == NO_CACHEADO {
+                            let ck = ClaveGlifo { fuente: fid, gid: g, lin, sub: fx | (fy << 2) };
+                            idx = if let Some(&prev) = self.fuentes.locales.get(&ck) {
+                                prev
+                            } else {
+                                let res = self.obtener_o_rasterizar_glifo(f, g, ck, lin, fx, fy);
+                                let nuevo = match res {
+                                    ResGlifo::Mascara(arc) => {
+                                        let i = self.destino.lista.agregar_mascara(arc);
+                                        self.fuentes.lista_sello = self.destino.lista.sello;
+                                        i
+                                    }
+                                    ResGlifo::Vacio => GLIFO_VACIO,
+                                    ResGlifo::Grande => GLIFO_GRANDE,
+                                };
+                                self.fuentes.locales.insert(ck, nuevo);
+                                nuevo
+                            };
+                            if en_directo {
+                                self.fuentes.directo[slot] = idx;
+                            }
+                        }
+                        match idx {
+                            GLIFO_VACIO => estampado = true,
+                            GLIFO_GRANDE => {}
+                            i => {
+                                let masc = &self.destino.lista.mascaras[i as usize];
+                                let gx0 = (px_x + masc.ox as i32) as f64;
+                                let gy0 = (px_y + masc.oy as i32) as f64;
+                                let caja = Caja::new(gx0, gy0, gx0 + masc.ancho as f64, gy0 + masc.alto as f64);
+                                if caja.toca(&visible) {
+                                    self.destino.lista.estampas.push(Estampa { x: px_x, y: px_y, mascara: i });
+                                    t.est_fin = self.destino.lista.estampas.len() as u32;
+                                    t.est_caja = Some(t.est_caja.map_or(caja, |c| c.unir(&caja)));
+                                }
+                                estampado = true;
+                            }
+                        }
+                    }
+                    if !estampado {
+                        let mut montadas = false;
+                        let _ = f.con_glifo(g, |g| {
+                            if g.c.segs.is_empty() {
                                 return;
                             }
-                            if t.motear && en_un_pixel(&caja) && visible.contiene(&caja) {
-                                t.motas.push((caja, g.area() * (m.a * m.d - m.b * m.c).abs()));
-                            } else {
-                                // Ahí las letras van derechas aunque la línea esté girada.
-                                let (ox, oy) = l.origen;
-                                let (ax, bx) = (t.pos.0 + sx * (x0 * k - ox), t.pos.0 + sx * (x1 * k - ox));
-                                let (ay, by) = (t.pos.1 + sube + sy * (y0 - oy), t.pos.1 + sube + sy * (y1 - oy));
-                                t.contornear(g, &m, &Caja::new(ax.min(bx), ay.min(by), ax.max(bx), ay.max(by)));
+                            let [x0, y0, x1, y1] = g.caja;
+                            let caja = Caja::new(x0, y0, x1, y1).por(&m);
+                            if m.es_finita() && (!recorta || caja.toca(&visible)) {
+                                if t.motear && !t.suelta(&caja) {
+                                    t.montadas = true;
+                                    montadas = true;
+                                    return;
+                                }
+                                if t.motear && en_un_pixel(&caja) && visible.contiene(&caja) {
+                                    t.motas.push((caja, g.area() * (m.a * m.d - m.b * m.c).abs()));
+                                } else {
+                                    // Ahí las letras van derechas aunque la línea esté girada.
+                                    let (ox, oy) = l.origen;
+                                    let (ax, bx) = (t.pos.0 + sx * (x0 * k - ox), t.pos.0 + sx * (x1 * k - ox));
+                                    let (ay, by) = (t.pos.1 + sube + sy * (y0 - oy), t.pos.1 + sube + sy * (y1 - oy));
+                                    t.contornear(g, &m, &Caja::new(ax.min(bx), ay.min(by), ax.max(bx), ay.max(by)));
+                                }
                             }
+                        });
+                        if montadas {
+                            return Ok(());
                         }
-                    });
-                    if montadas {
-                        return Ok(());
                     }
                 }
                 Dibujo::Proc(c) if ver && modo != 3 => self.tipo3(f, c, &m)?,
@@ -585,6 +758,68 @@ impl Interprete<'_> {
             t.pos = (t.pos.0 + dx, t.pos.1 + dy);
         }
         Ok(())
+    }
+
+    /// Busca en la caché compartida o rasteriza una sola vez el glifo en cobertura analítica `0..=255`.
+    fn obtener_o_rasterizar_glifo(
+        &mut self,
+        f: &Arc<Fuente>,
+        gid: u32,
+        ck: ClaveGlifo,
+        lin: [i32; 4],
+        fx: u8,
+        fy: u8,
+    ) -> ResGlifo {
+        if let Some(hit) = self.fuentes.cache().glifos.obtener(&ck) {
+            return match hit {
+                Some(m) => ResGlifo::Mascara(m),
+                None => ResGlifo::Vacio,
+            };
+        }
+        let mut ras_t = std::mem::take(&mut self.fuentes.ras_t);
+        let res = f.con_glifo(gid, |gl| {
+            if gl.c.segs.is_empty() {
+                return ResGlifo::Vacio;
+            }
+            let [x0, y0, x1, y1] = gl.caja;
+            let m_rel = Matriz::new(
+                lin[0] as f64 / 64.0,
+                lin[1] as f64 / 64.0,
+                lin[2] as f64 / 64.0,
+                lin[3] as f64 / 64.0,
+                fx as f64 * 0.25,
+                fy as f64 * 0.25,
+            );
+            let caja = Caja::new(x0, y0, x1, y1).por(&m_rel);
+            let ox = caja.x0.floor() as i64;
+            let oy = caja.y0.floor() as i64;
+            let w = caja.x1.ceil() as i64 - ox;
+            let h = caja.y1.ceil() as i64 - oy;
+            if w <= 0 || h <= 0 {
+                return ResGlifo::Vacio;
+            }
+            if w > TOPE_LADO_GLIFO || h > TOPE_LADO_GLIFO || ox.abs() > 30_000 || oy.abs() > 30_000 {
+                return ResGlifo::Grande;
+            }
+            ras_t.vaciar();
+            let m_ras = Matriz::new(m_rel.a, m_rel.b, m_rel.c, m_rel.d, m_rel.e - ox as f64, m_rel.f - oy as f64);
+            contornear(&mut ras_t, gl, &m_ras);
+            ras_t.terminar();
+            let cob_f = cobertura_de(&ras_t, w as usize, h as usize, Regla::NoNulo);
+            let cob: Box<[u8]> = cob_f.into_iter().map(|c| (c.clamp(0.0, 1.0) * 255.0 + 0.5) as u8).collect();
+            if cob.iter().all(|&c| c == 0) {
+                return ResGlifo::Vacio;
+            }
+            ResGlifo::Mascara(Arc::new(GlifoRaster { ox: ox as i16, oy: oy as i16, ancho: w as u16, alto: h as u16, cob }))
+        });
+        self.fuentes.ras_t = ras_t;
+        let res = res.unwrap_or(ResGlifo::Vacio);
+        match &res {
+            ResGlifo::Mascara(m) => self.fuentes.cache().glifos.guardar(ck, Some(m.clone())),
+            ResGlifo::Vacio => self.fuentes.cache().glifos.guardar(ck, None),
+            ResGlifo::Grande => {}
+        }
+        res
     }
 
     /// Un glifo de una Type 3: su procedimiento es un content stream.

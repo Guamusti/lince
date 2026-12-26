@@ -205,6 +205,7 @@ impl Destino {
             match op {
                 Op::Guardar | Op::Restaurar | Op::Recortar(_) => {}
                 Op::Pintar(g, _) => c = c.unir(&g.caja),
+                Op::Glifos(_, _, caja, _) => c = c.unir(caja),
                 Op::Patron(p) => c = c.unir(&p.geo.caja),
                 Op::Grupo(g) => c = c.unir(&Caja::new(g.x0 as f64, g.y0 as f64, g.x1 as f64, g.y1 as f64)),
                 Op::Motas(i, f, _) => {

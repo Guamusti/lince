@@ -116,6 +116,26 @@ impl<'a> Mq<'a> {
         }
         if probable { e & 1 } else { 1 - (e & 1) }
     }
+
+    /// Salta en O(1) hasta `max` bits seguidos que salgan 0 sin renormalizar bajo el mismo contexto `cx` (cuando MPS=0).
+    /// Devuelve cuántos ceros se consumieron; bit a bit idéntico a llamar `bit(cx)` tantas veces.
+    #[inline]
+    pub fn saltar_ceros(&mut self, cx: &mut Ctx, max: usize) -> usize {
+        let e = *cx;
+        if e & 1 != 0 || max == 0 {
+            return 0;
+        }
+        let qe = T[e as usize].0;
+        let k_a = (self.a.saturating_sub(0x8000) / qe) as usize;
+        let k_c = ((self.c >> 16) / qe) as usize;
+        let k = max.min(k_a).min(k_c);
+        if k > 0 {
+            let d = (k as u32) * qe;
+            self.a -= d;
+            self.c -= d << 16;
+        }
+        k
+    }
 }
 
 #[cfg(test)]
@@ -199,5 +219,37 @@ mod tests {
             assert_eq!(b1, b2, "bit {i}");
             assert_eq!((m.a, m.c, m.ct, m.p), (r.a, r.c, r.ct, r.p), "estado en bit {i}");
         }
+    }
+
+    #[test]
+    fn saltar_ceros_igual_que_bit_a_bit() {
+        let mut d = Vec::with_capacity(256);
+        let mut s = 0x1357_9bdfu32;
+        for i in 0..256 {
+            s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+            d.push(if i % 5 == 0 { 0xff } else { (s >> 24) as u8 });
+        }
+        let mut m1 = Mq::new(&d);
+        let mut m2 = Mq::new(&d);
+        let mut cx1: Ctx = 44 * 2; // Qe muy pequeño, MPS=0 -> tiradas largas
+        let mut cx2 = cx1;
+        let mut hechos = 0;
+        let mut saltados_total = 0;
+        while hechos < 10_000 {
+            let k = m1.saltar_ceros(&mut cx1, 10_000 - hechos);
+            saltados_total += k;
+            for _ in 0..k {
+                assert_eq!(m2.bit(&mut cx2), 0);
+            }
+            hechos += k;
+            if hechos < 10_000 {
+                let b1 = m1.bit(&mut cx1);
+                let b2 = m2.bit(&mut cx2);
+                assert_eq!(b1, b2, "bit {hechos}");
+                hechos += 1;
+            }
+            assert_eq!((m1.a, m1.c, m1.ct, m1.p, cx1), (m2.a, m2.c, m2.ct, m2.p, cx2));
+        }
+        assert!(saltados_total > 100, "esperaba saltos largos, tuvo {saltados_total}");
     }
 }

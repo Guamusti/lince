@@ -219,10 +219,13 @@ pub fn cmyk8_a_rgb8(fila: &[u8], inv: bool, sal: &mut Vec<u8>) {
     let mut ant_out = [0u8; 3];
     let mut hay_ant = false;
     let inv_mask = if inv { 0xffu8 } else { 0u8 };
-    for px in fila.as_chunks::<4>().0 {
+    let (pares, _) = fila.as_chunks::<4>();
+    let base_sal = sal.len();
+    sal.resize(base_sal + pares.len() * 3, 0);
+    for (px, dst) in pares.iter().zip(sal[base_sal..].as_chunks_mut::<3>().0) {
         let p = [px[0] ^ inv_mask, px[1] ^ inv_mask, px[2] ^ inv_mask, px[3] ^ inv_mask];
         if hay_ant && p == ant_in {
-            sal.extend_from_slice(&ant_out);
+            *dst = ant_out;
             continue;
         }
         let (ic, fc) = IDX[p[0] as usize];
@@ -255,7 +258,7 @@ pub fn cmyk8_a_rgb8(fila: &[u8], inv: bool, sal: &mut Vec<u8>) {
         ant_in = p;
         ant_out = rgb;
         hay_ant = true;
-        sal.extend_from_slice(&rgb);
+        *dst = rgb;
     }
 }
 

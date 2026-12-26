@@ -143,6 +143,10 @@ pub extern "C" fn dibujar(
     let o = Opciones { sin_campos: modo & 1 != 0, apagadas: (modo & 2 != 0).then(|| apagadas.collect()), ..Opciones::default() };
     acabar(DOCS.with_borrow(|v| {
         let d2 = v.get(&doc).ok_or_else(|| Error::new("documento sin abrir"))?;
+        let previo = SALIDA.take();
+        if !previo.is_empty() {
+            d2.reciclar(previo);
+        }
         let (px, av) = d2.dibujar_ventana(pagina, [a, b, c, d, e, f], ancho, alto, &o)?;
         Ok((px, av.into_iter().collect::<Vec<_>>().join("\n")))
     }))

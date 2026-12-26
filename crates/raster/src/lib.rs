@@ -24,7 +24,7 @@ mod trazo;
 pub use banda::{Indice, Listas, Obra, Reparto, Talleres, cobertura_de, pintar_en_bytes, pintar_en_factores, pintar_listas};
 pub use cobertura::Regla;
 pub use geom::{Caja, Matriz, Punto};
-pub use lista::{Capa, Celda, Extra, Forma, Geo, Grupo, Lista, Mascara, Mota, Op, Pintor, RellenoPatron, Tinta};
+pub use lista::{Capa, Celda, Estampa, Extra, Forma, Geo, GlifoRaster, Grupo, Lista, Mascara, Mota, Op, Pintor, RellenoPatron, Tinta};
 pub use menudo::Menudo;
 pub use mezcla::{Mezcla, Px, lum};
 pub use simple::vueltas_de;
