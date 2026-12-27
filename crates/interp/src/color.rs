@@ -382,6 +382,57 @@ fn de_xyz([x, y, z]: [f64; 3]) -> [f32; 3] {
     ]
 }
 
+/// Perfiles ICC RGB de matriz con curvas de potencia. El PCS de ICC es XYZ D50.
+/// Las LUT, las curvas muestreadas y las tablas truncadas conservan el espacio alternativo.
+fn perfil_rgb(datos: &[u8]) -> Option<Espacio> {
+    let entero = |b: &[u8]| Some(u32::from_be_bytes(b.get(..4)?.try_into().ok()?) as usize);
+    let d = datos.get(..entero(datos)?)?;
+    if d.get(36..40)? != b"acsp" || d.get(16..24)? != b"RGB XYZ " {
+        return None;
+    }
+    let n = entero(d.get(128..)?)?;
+    if n > 256 {
+        return None;
+    }
+    let tabla = d.get(132..132 + 12 * n)?;
+    if tabla.as_chunks::<12>().0.iter().any(|t| matches!(&t[..4], b"A2B0" | b"A2B1" | b"A2B2" | b"D2B0")) {
+        return None;
+    }
+    let etiqueta = |nombre: &[u8; 4]| {
+        let t = tabla.as_chunks::<12>().0.iter().find(|t| &t[..4] == nombre)?;
+        let inicio = entero(&t[4..])?;
+        if inicio < 132 + tabla.len() {
+            return None;
+        }
+        d.get(inicio..)?.get(..entero(&t[8..])?)
+    };
+    let fijo = |b: &[u8]| Some(i32::from_be_bytes(b.get(..4)?.try_into().ok()?) as f64 / 65536.0);
+    let mut m = [0.0; 9];
+    let mut gamma = [1.0; 3];
+    for (i, canal) in b"rgb".iter().copied().enumerate() {
+        let curva = etiqueta(&[canal, b'T', b'R', b'C'])?;
+        gamma[i] = match curva.get(..4)? {
+            b"curv" => match entero(curva.get(8..)?)? {
+                0 => 1.0,
+                1 => u16::from_be_bytes(curva.get(12..14)?.try_into().ok()?) as f64 / 256.0,
+                _ => return None,
+            },
+            b"para" if curva.get(8..10)? == [0, 0] => fijo(curva.get(12..)?)?,
+            _ => return None,
+        };
+        let xyz = etiqueta(&[canal, b'X', b'Y', b'Z'])?;
+        if xyz.get(..4)? != b"XYZ " || gamma[i] <= 0.0 {
+            return None;
+        }
+        let (x, y, z) = (fijo(xyz.get(8..)?)?, fijo(xyz.get(12..)?)?, fijo(xyz.get(16..)?)?);
+        // Adaptación cromática de Bradford de D50 a D65, una vez por columna.
+        m[3 * i] = 0.9555766 * x - 0.0230393 * y + 0.0631636 * z;
+        m[3 * i + 1] = -0.0282895 * x + 1.0099416 * y + 0.0210077 * z;
+        m[3 * i + 2] = 0.0122982 * x - 0.0204830 * y + 1.3299098 * z;
+    }
+    Some(Espacio::Calibrado { gris: false, gamma, m })
+}
+
 /// CalGray (10.3.2) y CalRGB (10.3.3). El blanco del espacio se lleva al de sRGB escalando XYZ.
 fn calibrado(doc: &Documento, d: &Dic, gris: bool) -> Espacio {
     let blanco: [f64; 3] = numeros(doc, d.get(b"WhitePoint")).try_into().unwrap_or(D65);
@@ -430,7 +481,16 @@ impl Espacio {
                 match (entero(doc, d, b"N"), alt) {
                     (_, Some(e @ Espacio::Lab { .. })) => e,
                     (Some(1), _) => Espacio::Gris,
-                    (Some(3), _) => Espacio::Rgb,
+                    (Some(3), _) => {
+                        let perfil = doc.resolver(a.get(1)?).ok()?;
+                        if let Objeto::Flujo(f) = &*perfil
+                            && let Ok(datos) = doc.decodificar_entero(f, 64 << 10)
+                            && let Some(e) = perfil_rgb(&datos)
+                        {
+                            return Some(e);
+                        }
+                        Espacio::Rgb
+                    }
                     (Some(4), _) => Espacio::Cmyk,
                     (_, Some(e)) => e,
                     _ => return None,
@@ -611,6 +671,45 @@ impl Espacio {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn perfil_lineal_con_curva_compartida_y_datos_truncados() {
+        let mut d = vec![0u8; 280];
+        d[..4].copy_from_slice(&280u32.to_be_bytes());
+        d[16..24].copy_from_slice(b"RGB XYZ ");
+        d[36..40].copy_from_slice(b"acsp");
+        d[128..132].copy_from_slice(&6u32.to_be_bytes());
+        // Primarias de sRGB adaptadas a D50, con una curva lineal para los tres canales.
+        let primarias = [[0.436075, 0.222505, 0.013932], [0.385065, 0.716879, 0.097105], [0.143080, 0.060617, 0.714173]];
+        for (i, canal) in b"rgb".iter().copied().enumerate() {
+            let t = 132 + i * 24;
+            let a = 204 + 20 * i;
+            d[t..t + 4].copy_from_slice(&[canal, b'X', b'Y', b'Z']);
+            d[t + 4..t + 8].copy_from_slice(&(a as u32).to_be_bytes());
+            d[t + 8..t + 12].copy_from_slice(&20u32.to_be_bytes());
+            d[t + 12..t + 16].copy_from_slice(&[canal, b'T', b'R', b'C']);
+            d[t + 16..t + 20].copy_from_slice(&264u32.to_be_bytes());
+            d[t + 20..t + 24].copy_from_slice(&14u32.to_be_bytes());
+            d[a..a + 4].copy_from_slice(b"XYZ ");
+            for (j, v) in primarias[i].iter().enumerate() {
+                let b = a + 8 + 4 * j;
+                d[b..b + 4].copy_from_slice(&((v * 65536.0) as i32).to_be_bytes());
+            }
+        }
+        d[264..268].copy_from_slice(b"curv");
+        d[275] = 1;
+        d[276] = 1;
+        let e = perfil_rgb(&d).expect("perfil lineal");
+        assert!(e.rgb(&[0.5; 3]).iter().all(|v| (v - 0.73536).abs() < 0.001));
+        for n in 0..d.len() {
+            assert!(perfil_rgb(&d[..n]).is_none());
+        }
+        d[275] = 2;
+        assert!(perfil_rgb(&d).is_none());
+        d[275] = 1;
+        d[136..140].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert!(perfil_rgb(&d).is_none());
+    }
 
     /// Los colores de una imprenta (SWOP), que es lo que enseñan los demás lectores.
     #[test]

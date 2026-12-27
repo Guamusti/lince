@@ -31,9 +31,9 @@ pruebas/      PDFs mínimos propios y contraejemplos
 El núcleo no toca el sistema de ficheros ni crea hilos: lee mediante el trait `Fuente` y reparte el trabajo
 mediante el trait `Ejecutor`. Solo `arena/` abre ficheros.
 
-Todo es Rust seguro salvo dos sitios: la interfaz C de `wasm/` y `crates/lince/src/hilos.rs`, el equipo de hilos que
-se reaprovecha durante una página (ampliar la vida de una referencia, explicado allí). Los hilos terminan antes de
-devolver la página.
+El ejecutor nativo de `crates/lince/src/hilos.rs` crea hilos bajo demanda. Cada reparto espera a que todos los
+participantes terminen antes de devolver el control, incluso si hay un pánico. El equipo queda disponible entre
+páginas y se cierra al soltar el ejecutor. El módulo documenta la vida de las referencias prestadas al equipo.
 
 ## Compilar y probar
 
@@ -55,7 +55,7 @@ RUSTFLAGS="-C target-feature=+simd128" cargo build --profile web -p lince-wasm -
   demasiado, se pinta lo que hay y se sigue.
 - **Cobertura exacta** por píxel con cualquier regla de relleno y cualquier solape: cada fila se parte en
   franjas entre vértices y cruces. Las filas con muchísimas aristas (como las del ovillo) van por muestras,
-  128 × 8 por píxel, con el número de vueltas exacto en cada una.
+  256 × 16 por píxel, agrupadas en losetas horizontales de hasta 64 píxeles.
 - **Rutas rápidas**: todas comprueban sus condiciones y, si no se cumplen, siguen por el camino normal.
   - Flate en paralelo: si no se reconocen los límites de bloque, sigue en secuencia.
   - Texto diminuto: un glifo que cabe en un píxel se pinta por su área, si nada lo recorta y no se monta con
@@ -78,18 +78,22 @@ RUSTFLAGS="-C target-feature=+simd128" cargo build --profile web -p lince-wasm -
   comparten lados se componen con 4 × 4 píxeles por cada uno de la página, y luego se promedian.
 - Las curvas aplanadas conservan su área, y los ingletes entre curvas salen de sus tangentes.
 - Lo que la página usa y no se puede dibujar sale como aviso.
+- Los perfiles ICC de tres canales con matriz XYZ y curvas de potencia se convierten a sRGB con adaptación
+  de D50 a D65. Los perfiles con LUT o curvas muestreadas siguen la ruta alternativa.
+- Las tablas GBK y JIS X 0208 se regeneran con `python bench/tablas_cjk.py` usando los códecs de Python.
 
 ## Lo que falta
 
-Funciones de transferencia (`/TR`), CMaps predefinidos de chino, japonés y coreano y letras
-de esos idiomas sin fuente incrustada, campos de formulario con valor pero sin apariencia, y BrotliDecode.
+Faltan funciones de transferencia (`/TR`), campos de formulario con valor pero sin apariencia y BrotliDecode.
+Los CMaps asiáticos y las fuentes de sustitución tienen cobertura parcial. Se admiten, entre otros, UniJIS,
+Shift-JIS, EUC-JP y GBK, pero no todas sus variantes ni todos los glifos.
 
 ## Medidas
 
-`bench/evolucion.html` guarda la historia entera, con las 16 sesiones de la arena. En el corpus de la arena:
-conformidad 56/56, hostiles 29/29 y fuzzing 150/150.
-
-Las 16 sesiones suman 4,5 s en un i5-14600KF con 20 hilos (5,4 s en F13 y 7,2 s antes).
+`bench/evolucion.html` guarda las medidas históricas de las 16 sesiones. En la ronda local F20 de Windows x86-64
+con pdf-arena en `3cfc00f7`, Lince completó 16/16 sesiones (semilla `7340211`), 99/99 pruebas de conformidad,
+142/142 casos hostiles, 150/150 entradas de fuzzing y 320/320 páginas corrientes (semilla `827125301`).
+La clasificación oficial depende de la medición del mantenedor en su Mac.
 
 Dentro de Paper Reader (Chrome, 1200 px, primera página de 1133 PDFs), el 23-12-2026: mediana de 5,1 ms frente a
 6,7 de pdf.js 4.10.38; percentil 95, 76 frente a 69. Lince gana en 686 de los 1046 que dibujan los dos.
