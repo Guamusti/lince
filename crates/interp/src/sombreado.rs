@@ -295,17 +295,17 @@ impl Continuo {
         match &self.s.clase {
             Clase::Funcion(d, _) => {
                 for fy in 0..alto {
-                    let p0 = self.inv.aplicar(Punto::new(x0 as f64 + 0.5, (y0 + fy) as f64 + 0.5));
-                    let (mut px, mut py) = (p0.x, p0.y);
+                    let y = (y0 + fy) as f64 + 0.5;
                     let base = fy * ancho;
                     for i in 0..ancho {
+                        // Una función puede amplificar hasta el último bit. El centro debe
+                        // dar lo mismo con independencia de dónde empiece la banda.
+                        let Punto { x: px, y: py } = self.inv.aplicar(Punto::new((x0 + i) as f64 + 0.5, y));
                         if px >= d[0] && px <= d[1] && py >= d[2] && py <= d[3] {
                             ent0.push(px);
                             ent1.push(py);
                             donde.push((base + i) as u32);
                         }
-                        px += dpx;
-                        py += dpy;
                     }
                 }
             }
@@ -567,6 +567,27 @@ mod pruebas {
             hechos: AtomicUsize::new(0),
             tabla: OnceLock::new(),
         })
+    }
+
+    #[test]
+    fn funcion_discontinua_independiente_del_inicio_de_banda() {
+        let mut s = sombreado_prueba(Clase::Funcion([0.0, 2.0, 0.0, 1.0], Matriz::IDENTIDAD));
+        let dominio = vec![(0.0, 2.0), (0.0, 1.0)];
+        let programa = funciones::Programa::new(b"{ pop 1.05 ge { 1 } { 0 } ifelse dup dup }", &dominio, 3)
+            .expect("función de escalón");
+        Arc::get_mut(&mut s).expect("sombreado único").funcion = Some(Arc::new(Funcion {
+            dominio,
+            rango: vec![(0.0, 1.0); 3],
+            clase: ClaseFuncion::PostScript(programa),
+        }));
+        let cont = Continuo { s, inv: Matriz::escala(0.1), fondo: None, capa: None };
+        let mut fila = [[0.0; 4]; 12];
+        let mut tramo = [[0.0; 4]; 2];
+        cont.fila(0, 0, &mut fila);
+        cont.fila(10, 0, &mut tramo);
+        assert_eq!(fila[9], [0.0, 0.0, 0.0, 1.0]);
+        assert_eq!(tramo[0], [1.0; 4]);
+        assert_eq!(fila[10..], tramo);
     }
 
     #[test]
