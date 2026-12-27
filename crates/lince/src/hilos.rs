@@ -53,7 +53,7 @@ struct Equipo {
     hay: Condvar,
     libre: Condvar,
     siguiente: AtomicUsize,
-    /// Obreros ya creados y vivos.
+    /// Obreros vivos o con el cupo reservado durante su creación.
     lanzados: AtomicUsize,
     /// Hilos del equipo; vive aquí para que los propios obreros puedan escalar el equipo en árbol.
     obreros: Mutex<Vec<JoinHandle<()>>>,
@@ -77,31 +77,33 @@ impl Equipo {
     }
 
     /// Crea hasta `tope_lote` obreros nuevos si aún faltan hasta `necesarios` y quedan al menos dos tareas
-    /// sin reclamar en `n` (una para el hilo actual y otra para el nuevo obrero).
+    /// sin reclamar en `n` (una para el hilo actual y otra para el nuevo obrero). Reserva primero el cupo
+    /// en `lanzados` para no mantener bloqueado `obreros` durante la llamada al SO.
     fn crecer(self: &Arc<Self>, tope_lote: usize, necesarios: usize, n: usize) {
         if self.lanzados.load(Ordering::Acquire) >= necesarios {
             return;
         }
-        if self.siguiente.load(Ordering::Relaxed).saturating_add(1) >= n {
-            return;
-        }
-        let mut obreros = abrir(&self.obreros);
-        let mut creados = 0;
-        while creados < tope_lote && obreros.len() < necesarios {
+        for _ in 0..tope_lote {
             if self.siguiente.load(Ordering::Relaxed).saturating_add(1) >= n {
+                break;
+            }
+            if self
+                .lanzados
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |actual| {
+                    (actual < necesarios).then_some(actual + 1)
+                })
+                .is_err()
+            {
                 break;
             }
             let eq = Arc::clone(self);
             match std::thread::Builder::new().spawn(move || eq.esperar()) {
-                Ok(h) => {
-                    obreros.push(h);
-                    creados += 1;
+                Ok(h) => abrir(&self.obreros).push(h),
+                Err(_) => {
+                    self.lanzados.fetch_sub(1, Ordering::AcqRel);
+                    break;
                 }
-                Err(_) => break,
             }
-        }
-        if creados > 0 {
-            self.lanzados.store(obreros.len(), Ordering::Release);
         }
     }
 
@@ -139,7 +141,7 @@ impl Equipo {
             // SAFETY: este hilo está apuntado en `dentro`: quien reparte no vuelve hasta que se borre.
             let f = unsafe { &*t.f };
             let r = catch_unwind(AssertUnwindSafe(|| {
-                self.crecer(2, t.necesarios, t.n);
+                self.crecer(3, t.necesarios, t.n);
                 self.hacer(f, t.n)
             }));
             let mut e = abrir(&self.estado);
@@ -288,7 +290,9 @@ impl Ejecutor for Hilos {
         };
         std::thread::scope(|s| {
             for _ in 1..hilos {
-                s.spawn(correr);
+                if std::thread::Builder::new().spawn_scoped(s, correr).is_err() {
+                    break;
+                }
             }
             correr();
         });

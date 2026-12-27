@@ -146,3 +146,17 @@ fn arbol_de_paginas_profundo_sin_recursion() {
     assert_eq!(doc.tamano_pt(1).expect("pt"), (5.0, 5.0));
     assert_eq!(px(&doc.dibujar(1, 5).expect("dibujar"), 2, 2), [0, 0, 255]);
 }
+
+#[test]
+fn imagen_fax_con_fin_de_bloque_pegado_a_ei() {
+    // Una fila blanca (V0) y dos EOL de grupo 4, alineados a byte con siete ceros.
+    for sep in ["", " "] {
+        let mut contenido = b"q 8 0 0 1 0 0 cm BI /W 8 /H 1 /IM true /F /CCF /DP << /K -1 /Columns 8 >> ID ".to_vec();
+        contenido.extend_from_slice(&[0x80, 0x08, 0, 0x80]);
+        contenido.extend_from_slice(format!("{sep}EI Q 1 0 0 rg 0 1 8 1 re f").as_bytes());
+        let pdf = comun::una_pagina("[0 0 8 2]", "", &[&contenido], false);
+        let img = abrir(pdf).dibujar(1, 8).expect("dibujar");
+        assert_eq!(px(&img, 4, 0), [255, 0, 0]);
+        assert_eq!(px(&img, 4, 1), [255; 3]);
+    }
+}

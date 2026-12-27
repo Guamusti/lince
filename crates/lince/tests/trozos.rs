@@ -274,3 +274,14 @@ fn ajustes_que_se_acumulan() {
     }
     iguales("gs y cm", &[&s]);
 }
+
+/// La misma pluma y los mismos anillos en coordenadas de página. Con la identidad
+/// las cajas se solapan y el escáner general tiene que resolver el trazo.
+#[test]
+fn anillos_girados_con_y_sin_transformacion() {
+    let girado = "3 4 -4 3 100 30 cm 1 w 0 0 8 8 re 10 0 8 8 re S";
+    let directo = "5 w 100 30 m 124 62 l 92 86 l 68 54 l h 130 70 m 154 102 l 122 126 l 98 94 l h S";
+    let a = iguales_tal_cual("anillos girados", &[girado]);
+    let b = iguales_tal_cual("anillos en coordenadas de página", &[directo]);
+    assert!(a.iter().zip(b).all(|(u, v)| u.abs_diff(v) <= 1));
+}

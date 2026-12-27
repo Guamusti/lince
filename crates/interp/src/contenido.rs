@@ -523,6 +523,9 @@ impl<'a> Interprete<'a> {
             poli.vaciar();
             let k = trazar(t, i..f, &self.estado.ctm, &self.estado.pluma, &self.estado.visible, &mut taller, &mut poli);
             if k > 0.0 {
+                if !poli.marcado() {
+                    crate::trozos::marcar_anillos_sueltos(&mut poli, &self.estado.ctm);
+                }
                 self.pintar_color(&poli, Regla::NoNulo, true, k as f32)?;
             }
             i = f;
@@ -1030,6 +1033,9 @@ impl<'a> Interprete<'a> {
             let e = cs.cloned().and_then(|o| self.espacio_de(&o));
             exacto = imagen::Imagen::new(self.doc, &dic, e, None).map_or(0, |i| i.por_fila() * i.alto).min(TOPE_EN_LINEA);
         }
+        let fax_g4 = dic.get(b"Filter").is_some_and(|o| o.es_nombre(b"CCF") || o.es_nombre(b"CCITTFaxDecode"))
+            && dic.get(b"DecodeParms").and_then(Objeto::como_dic).and_then(|d| d.get(b"K")).and_then(Objeto::como_entero)
+                .is_some_and(|k| k < 0);
         let lx = &mut p.lexer.lector;
         lx.siguiente()?;
         let mut v = Vec::new();
@@ -1039,8 +1045,14 @@ impl<'a> Interprete<'a> {
         }
         loop {
             let Some(c) = lx.siguiente()? else { return Ok(None) };
+            if v.len() >= TOPE_EN_LINEA {
+                return Ok(None);
+            }
             let previo = v.last().copied().unwrap_or(b' ');
-            if c == b'E' && (es_blanco(previo) || v.len() == exacto) && lx.mirar()? == Some(b'I') {
+            if c == b'E'
+                && lx.mirar()? == Some(b'I')
+                && (es_blanco(previo) || v.len() == exacto || (fax_g4 && fin_fax_g4(&v)))
+            {
                 lx.avanzar();
                 if lx.mirar()?.is_none_or(es_blanco) {
                     break;
@@ -1062,6 +1074,16 @@ impl<'a> Interprete<'a> {
         while i < tope {
             match v[i] {
                 b' ' | b'\n' | b'\r' | b'\t' => i += 1,
+                b'%' => {
+                    let ini = i;
+                    i += 1;
+                    while i < tope && v[i] != b'\n' && v[i] != b'\r' {
+                        i += 1;
+                    }
+                    if i >= tope {
+                        return Ok(ini);
+                    }
+                }
                 b'0'..=b'9' | b'-' | b'+' | b'.' => {
                     let Some((x, n)) = numero(&v[i..i + 40]) else { return Ok(i) };
                     if self.ops.nums.len() >= TOPE_OPERANDOS {
@@ -1341,6 +1363,15 @@ pub fn numero(v: &[u8]) -> Option<(f64, usize)> {
         x /= POTENCIAS[frac];
     }
     Some((if neg { -x } else { x }, i))
+}
+
+/// Algunas imágenes CCITT G4 no dejan un blanco antes de EI. Exigir el fin
+/// de bloque (dos códigos EOL de 12 bits) y solo el relleno hasta el byte.
+fn fin_fax_g4(datos: &[u8]) -> bool {
+    let n = datos.len().min(4);
+    let cola = datos[datos.len() - n..].iter().fold(0u32, |v, &b| (v << 8) | u32::from(b));
+    let ceros = cola.trailing_zeros();
+    ceros < 8 && n * 8 >= 24 + ceros as usize && (cola >> ceros) & 0xff_ffff == 0x001001
 }
 
 /// Qué se dibuja de una página. Por defecto, lo que se ve al abrirla.

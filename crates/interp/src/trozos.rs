@@ -342,7 +342,7 @@ fn recorrer(v: &[u8], ini: &Corte, fin: usize) -> Option<Resumen> {
                             return None;
                         }
                         nums += 1;
-                        while i < fin && (v[i] == b' ' || v[i] == b'\n') {
+                        while i < fin && matches!(v[i], b' ' | b'\n' | b'\r' | b'\t') {
                             i += 1;
                         }
                         if i >= fin {
@@ -402,10 +402,31 @@ fn recorrer(v: &[u8], ini: &Corte, fin: usize) -> Option<Resumen> {
                             };
                             if ok {
                                 i += 1;
-                                while i < fin && (v[i] == b' ' || v[i] == b'\n') {
+                                while i < fin && matches!(v[i], b' ' | b'\n' | b'\r' | b'\t') {
                                     i += 1;
                                 }
                                 (hay, nums) = (false, 0);
+                                // Atajo de cierre/pintado inmediato tras `c`/`l`/`v`/`y` (`c h`, `c f`, `l h f`, ...).
+                                while i < fin && (i + 1 == fin || !es_regular(v[i + 1])) {
+                                    match v[i] {
+                                        b'h' => {
+                                            if !abierto {
+                                                (abierto, path_ini) = (true, i);
+                                            }
+                                        }
+                                        b'S' | b's' | b'f' | b'F' | b'B' | b'b' | b'n' => {
+                                            if recorta {
+                                                niveles[prof].recortar((path_ini, i));
+                                            }
+                                            (abierto, antes, recorta) = (false, false, false);
+                                        }
+                                        _ => break,
+                                    }
+                                    i += 1;
+                                    while i < fin && matches!(v[i], b' ' | b'\n' | b'\r' | b'\t') {
+                                        i += 1;
+                                    }
+                                }
                                 if i < fin && matches!(v[i], b'0'..=b'9' | b'-' | b'+' | b'.') {
                                     (op_ini, hay) = (i, true);
                                     continue;
@@ -439,6 +460,14 @@ fn recorrer(v: &[u8], ini: &Corte, fin: usize) -> Option<Resumen> {
                                     n.fijos[15] = (0, 0);
                                     true
                                 }
+                                [b's', b'c'] if !abierto && !recorta && !v[op_ini..i].contains(&b'/') => {
+                                    niveles[prof].fijos[13] = (op_ini, i + 2);
+                                    true
+                                }
+                                [b'S', b'C'] if !abierto && !recorta && !v[op_ini..i].contains(&b'/') => {
+                                    niveles[prof].fijos[15] = (op_ini, i + 2);
+                                    true
+                                }
                                 [b'c', b'm'] if !abierto && !recorta && !texto => {
                                     if nums < 6 {
                                         return None;
@@ -450,7 +479,35 @@ fn recorrer(v: &[u8], ini: &Corte, fin: usize) -> Option<Resumen> {
                             };
                             if ok {
                                 i += 2;
-                                while i < fin && (v[i] == b' ' || v[i] == b'\n') {
+                                while i < fin && matches!(v[i], b' ' | b'\n' | b'\r' | b'\t') {
+                                    i += 1;
+                                }
+                                (hay, nums) = (false, 0);
+                                if i < fin && matches!(v[i], b'0'..=b'9' | b'-' | b'+' | b'.') {
+                                    (op_ini, hay) = (i, true);
+                                    continue;
+                                }
+                            }
+                        } else if i + 2 < fin
+                            && (i + 3 == fin || !es_regular(v[i + 3]))
+                            && !abierto
+                            && !recorta
+                            && !v[op_ini..i].contains(&b'/')
+                        {
+                            let ok = match [sig, v[i + 1], v[i + 2]] {
+                                [b's', b'c', b'n'] => {
+                                    niveles[prof].fijos[13] = (op_ini, i + 3);
+                                    true
+                                }
+                                [b'S', b'C', b'N'] => {
+                                    niveles[prof].fijos[15] = (op_ini, i + 3);
+                                    true
+                                }
+                                _ => false,
+                            };
+                            if ok {
+                                i += 3;
+                                while i < fin && matches!(v[i], b' ' | b'\n' | b'\r' | b'\t') {
                                     i += 1;
                                 }
                                 (hay, nums) = (false, 0);
@@ -1393,6 +1450,9 @@ impl Interprete<'_> {
                         (&junto, 0..b - a)
                     };
                     let f = trazar(t, r, &e.ctm, &e.pluma, &e.visible, &mut taller, &mut poli);
+                    if f > 0.0 && !poli.marcado() {
+                        marcar_anillos_sueltos(&mut poli, &e.ctm);
+                    }
                     if f > 0.0
                         && let Some(geo) = lista.geo(&poli, Regla::NoNulo)
                     {
@@ -1420,12 +1480,248 @@ impl Interprete<'_> {
     }
 }
 
+#[inline]
+fn giro_pts(a: Punto, b: Punto, c: Punto) -> f64 {
+    let u = (b.x - a.x) * (c.y - a.y);
+    let v = (b.y - a.y) * (c.x - a.x);
+    // Ante cancelación o desbordamiento no podemos certificar de qué lado cae.
+    let g = u - v;
+    if g.abs() > 8.0 * f64::EPSILON * (u.abs() + v.abs()) + f64::MIN_POSITIVE {
+        g
+    } else {
+        0.0
+    }
+}
+
+#[inline]
+fn lados_se_tocan(a0: Punto, a1: Punto, b0: Punto, b1: Punto) -> bool {
+    if a0.x.max(a1.x) < b0.x.min(b1.x)
+        || b0.x.max(b1.x) < a0.x.min(a1.x)
+        || a0.y.max(a1.y) < b0.y.min(b1.y)
+        || b0.y.max(b1.y) < a0.y.min(a1.y)
+    {
+        return false;
+    }
+    let (s, t) = (giro_pts(a0, a1, b0), giro_pts(a0, a1, b1));
+    let (u, v) = (giro_pts(b0, b1, a0), giro_pts(b0, b1, a1));
+    !(s * t > 0.0 || u * v > 0.0)
+}
+
+/// Comprueba si un contorno de hasta 24 puntos es simple (sin autointersecciones) y devuelve el doble
+/// de su área con signo (negativa si vueltas = +1 con y hacia abajo). Tolera vértices colineales
+/// introducidos en los lados rectos, incluso tras una rotación en coma flotante.
+fn simple_con_area(p: &[Punto]) -> Option<f64> {
+    const TOPE: usize = 24;
+    let m = p.len();
+    if !(3..=TOPE).contains(&m) {
+        return None;
+    }
+    let mut lados = [(Punto::default(), Punto::default()); TOPE];
+    let mut n = 0usize;
+    let mut a = p[m - 1];
+    let p0 = p[0];
+    let mut area = 0.0f64;
+    let mut magnitud = 0.0;
+    for &b in p {
+        if !b.es_finito() {
+            return None;
+        }
+        if a != b {
+            let u = (a.x - p0.x) * (b.y - p0.y);
+            let v = (b.x - p0.x) * (a.y - p0.y);
+            area += u - v;
+            magnitud += u.abs() + v.abs();
+            lados[n] = (a, b);
+            n += 1;
+        }
+        a = b;
+    }
+    if n < 3 || !area.is_finite() || area.abs() <= 64.0 * f64::EPSILON * magnitud + f64::MIN_POSITIVE {
+        return None;
+    }
+    let lados = &lados[..n];
+    for i in 0..n {
+        let (a0, a1) = lados[i];
+        let (b0, b1) = lados[if i + 1 == n { 0 } else { i + 1 }];
+        let avanza =
+            (a0.x < b0.x && b0.x < b1.x) || (a0.x > b0.x && b0.x > b1.x) || (a0.y < b0.y && b0.y < b1.y) || (a0.y > b0.y && b0.y > b1.y);
+        if !avanza && giro_pts(a0, a1, b1) == 0.0 {
+            return None;
+        }
+        for (j, &(c0, c1)) in lados.iter().enumerate().skip(i + 2) {
+            if i == 0 && j == n - 1 {
+                continue;
+            }
+            if lados_se_tocan(a0, a1, c0, c1) {
+                return None;
+            }
+        }
+    }
+    Some(area)
+}
+
+/// Demuestra exactamente (teorema de la curva de Jordan) que el contorno simple `dentro` queda enteramente
+/// contenido en el interior del contorno simple `fuera`: sus bordes no se tocan y un vértice de `dentro`
+/// cae dentro de `fuera`.
+fn anillo_contenido(fuera: &[Punto], dentro: &[Punto]) -> bool {
+    let nf = fuera.len();
+    let nd = dentro.len();
+    for i in 0..nf {
+        let (a0, a1) = (fuera[i], fuera[if i + 1 == nf { 0 } else { i + 1 }]);
+        if a0 == a1 {
+            continue;
+        }
+        for j in 0..nd {
+            let (b0, b1) = (dentro[j], dentro[if j + 1 == nd { 0 } else { j + 1 }]);
+            if b0 != b1 && lados_se_tocan(a0, a1, b0, b1) {
+                return false;
+            }
+        }
+    }
+    // Un vértice de `dentro` dentro de `fuera` por paridad de cruces del rayo hacia -x.
+    let v = dentro[0];
+    let mut cruces = 0i32;
+    for i in 0..nf {
+        let (a, b) = (fuera[i], fuera[if i + 1 == nf { 0 } else { i + 1 }]);
+        if (a.y <= v.y) != (b.y <= v.y) {
+            let baja = b.y > a.y;
+            let g = giro_pts(a, b, v);
+            if g == 0.0 {
+                return false;
+            }
+            if (g < 0.0) == baja {
+                cruces += if baja { 1 } else { -1 };
+            }
+        }
+    }
+    cruces != 0
+}
+
+/// En un trazo girado de anillos simples disjuntos, las cajas alineadas con los ejes del dispositivo pueden
+/// solaparse aunque los anillos no se toquen. Comprobando la separación en los ejes de `ctm` (transformación afín
+/// invertible) y la inclusión de cada anillo interior en su exterior se demuestra de forma exacta que el path entero
+/// es simple (vueltas 0 o `w` en todo el plano), evitando el escáner general con detección de cruces.
+pub(crate) fn marcar_anillos_sueltos(poli: &mut Trayecto, ctm: &Matriz) {
+    let n = poli.subs.len();
+    if n < 2 || !n.is_multiple_of(2) || (ctm.b == 0.0 && ctm.c == 0.0) {
+        return;
+    }
+    let Some(inv) = (Matriz { e: 0.0, f: 0.0, ..*ctm }).inversa() else {
+        return;
+    };
+    let mut fila = raster::Caja::VACIA;
+    let mut resto = raster::Caja::VACIA;
+    let mut por_columnas: Option<bool> = None;
+    let mut vueltas = 0i8;
+    for k in (0..n).step_by(2) {
+        let (i0, f0, _) = poli.subs[k];
+        let (i1, f1, _) = poli.subs[k + 1];
+        let p0 = &poli.puntos[i0..f0];
+        let p1 = &poli.puntos[i1..f1];
+        let (Some(a0), Some(a1)) = (simple_con_area(p0), simple_con_area(p1)) else {
+            return;
+        };
+        if a0 * a1 >= 0.0 {
+            return;
+        }
+        let (fuera, a_fuera, dentro) = if a0.abs() > a1.abs() { (p0, a0, p1) } else { (p1, a1, p0) };
+        let w = if a_fuera < 0.0 { 1i8 } else { -1i8 };
+        if vueltas == 0 {
+            vueltas = w;
+        } else if vueltas != w {
+            return;
+        }
+        if !anillo_contenido(fuera, dentro) {
+            return;
+        }
+        let mut c = raster::Caja::VACIA;
+        // Ampliar por el error de ambos productos y su suma, incluso si se cancelan.
+        let mut magnitud = 0.0_f64;
+        for &p in fuera {
+            let q = inv.vector(p);
+            if !q.es_finito() {
+                return;
+            }
+            magnitud = magnitud.max(p.x.abs()).max(p.y.abs());
+            c.meter(q);
+        }
+        let escala = inv.a.abs().max(inv.b.abs()).max(inv.c.abs()).max(inv.d.abs());
+        c = c.crecer(8.0 * f64::EPSILON * (escala * magnitud) + f64::MIN_POSITIVE);
+        if c.es_vacia() || c.toca(&resto) || c.toca(&fila) {
+            return;
+        }
+        if fila.es_vacia() {
+            fila = c;
+            continue;
+        }
+        let misma_fila = c.y0 < fila.y1 && c.y1 > fila.y0;
+        let sigue = if *por_columnas.get_or_insert(!misma_fila) {
+            c.x0 < fila.x1 && c.x1 > fila.x0
+        } else {
+            misma_fila
+        };
+        if sigue {
+            fila = fila.unir(&c);
+        } else {
+            resto = resto.unir(&fila);
+            fila = c;
+        }
+    }
+    if vueltas != 0 {
+        poli.marcar(0..n, vueltas);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn corte_cero() -> Corte {
         Corte { pos: 0, abierto: false, actual: None }
+    }
+
+    #[test]
+    fn anillos_girados_solo_si_estan_separados_y_con_hueco() {
+        let m = Matriz {
+            a: 1.0,
+            b: 1.0,
+            c: -1.0,
+            d: 1.0,
+            ..Matriz::default()
+        };
+        let anillos = |paso: f64, borde: f64, invertir: bool| {
+            let mut t = Trayecto::new();
+            for x in [0.0, paso] {
+                for (r, vuelta) in [(2.0, false), (borde, invertir)] {
+                    let mut p = [(-r, -r), (r, -r), (r, r), (-r, r)];
+                    if vuelta {
+                        p.reverse();
+                    }
+                    t.poligono(p.map(|(u, v)| m.aplicar(Punto::new(x + u, v))));
+                }
+            }
+            marcar_anillos_sueltos(&mut t, &m);
+            t
+        };
+        let t = anillos(5.0, 1.0, true);
+        assert!(t.marcado());
+        assert_eq!(t.vueltas(0), -1);
+        assert!(!anillos(4.0, 1.0, true).marcado());
+        assert!(!anillos(3.0, 1.0, true).marcado());
+        assert!(!anillos(5.0, 2.0, true).marcado());
+        assert!(!anillos(5.0, 1.0, false).marcado());
+        assert!(!anillos(5.0, f64::NAN, true).marcado());
+        assert!(simple_con_area(&[Punto::default(); 25]).is_none());
+    }
+
+    #[test]
+    fn resumen_de_color_y_cierre_respeta_delimitadores() {
+        let v = b"0.3\tscn\r0.4 SCN 1 1 m 2 2 l h f* 0.6 sc 0.7 SC";
+        let r = recorrer(v, &corte_cero(), v.len()).expect("resumen");
+        assert_eq!(r.niveles[0].0, b"0.6 sc\n0.7 SC\n");
+        for malo in [&b"1 1 m 2 2 l hola"[..], b"/P 0.5 scn", b"0.7 SCNx"] {
+            assert!(recorrer(malo, &corte_cero(), malo.len()).is_none());
+        }
     }
 
     #[test]
