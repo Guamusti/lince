@@ -93,8 +93,17 @@ fn tiras_sin_costuras() {
     let d = abrir(&tiras(2.5, |_| "0 0.2 0.4 rg".into()), "");
     let una = abrir("0.9063 0.4226 -0.4226 0.9063 30 -20 cm 0 0.2 0.4 rg 0 5 100 80 re f", "");
     let (n, f) = (dif(&normal(&d), &normal(&una)), dif(&fina(&d), &normal(&una)));
-    assert!(n.1 > 50.0, "sin pintar más fino tendrían que verse: {n:?}");
-    assert!(f.1 < 20.0 && f.0 < 0.3 * n.0, "fina {f:?}, normal {n:?}");
+    // En el mismo color basta sumar las áreas disjuntas, incluso sin sobremuestreo.
+    assert!(n.1 <= 1.0, "las tiras deben cubrir lo mismo que la pieza entera: {n:?}");
+    assert!(f.1 < 20.0 && f.0 < 0.5, "fina {f:?}, normal {n:?}");
+}
+
+#[test]
+fn tiras_de_distinto_color_conservan_el_sobremuestreo() {
+    let d = abrir(&tiras(2.5, |i| format!("0 0.2 {} rg", 0.4 + (i % 2) as f64 * 0.1)), "");
+    let v = verdad(&d);
+    let (n, f) = (dif(&normal(&d), &v), dif(&fina(&d), &v));
+    assert!(n.1 > 50.0 && f.1 < 20.0 && f.0 < 0.3 * n.0, "fina {f:?}, normal {n:?}");
 }
 
 /// Separadas no comparten lados: se pintan como siempre.

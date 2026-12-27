@@ -47,6 +47,8 @@ pub struct Taller {
     libres: Libres,
     tmp: Tmp,
     colores: Vec<Px>,
+    intervalos: Vec<(f64, f64)>,
+    tinta_tiras: Vec<f32>,
     /// Los píxeles de la banda, si no son de una capa.
     px: Vec<Px>,
     /// Los de los grupos que ya se han compuesto.
@@ -1533,9 +1535,47 @@ impl<'a> Banda<'a> {
         }
     }
 
+    /// En piezas disjuntas las áreas entintadas se suman. Componer cada pieza por
+    /// separado dejaría pasar fondo donde dos bordes reparten un mismo píxel.
+    fn pintar_tiras(&mut self, t: &mut Taller, lista: &Lista, ids: &[u32], m: Option<&Matriz>) {
+        self.asentar();
+        let n = self.ancho * self.alto;
+        t.tinta_tiras.clear();
+        t.tinta_tiras.resize(n, 0.0);
+        let mut rgb = [0.0; 3];
+        for &i in ids {
+            let Op::Pintar(g, tinta) = &lista.ops[i as usize] else { unreachable!() };
+            rgb = tinta.rgb;
+            let Some(v) = self.dentro(&self.caja_de(g, m)) else { continue };
+            self.cargar(&mut t.esc, lista, g, m, v, false);
+            t.esc.rellenar(v.2 - v.0, v.3 - v.1, g.regla, true, |f, x, c| {
+                let ini = (v.1 + f) * self.ancho + v.0 + x;
+                let sal = &mut t.tinta_tiras[ini..];
+                match c {
+                    Trecho::Varios(c) => {
+                        for (a, b) in sal.iter_mut().zip(c) {
+                            *a += b * tinta.alfa;
+                        }
+                    }
+                    Trecho::Liso(n, c) => {
+                        for a in &mut sal[..n] {
+                            *a += c * tinta.alfa;
+                        }
+                    }
+                }
+            });
+        }
+        for (y, fila) in t.tinta_tiras.chunks_exact_mut(self.ancho).enumerate() {
+            for a in fila.iter_mut() {
+                *a = a.min(1.0);
+            }
+            self.fila_lisa(y, 0, fila, rgb, 1.0);
+        }
+    }
+
     /// Ejecuta las operaciones `cuales` (o todas) con una transformación opcional.
     fn ejecutar(&mut self, t: &mut Taller, lista: &Lista, cuales: Option<&[u32]>, m: Option<&Matriz>) {
-        let mut una = |b: &mut Self, op: &Op| {
+        let una = |b: &mut Self, t: &mut Taller, op: &Op| {
             if !matches!(op, Op::Guardar | Op::Recortar(_) | Op::Pintar(..)) {
                 b.asentar();
             }
@@ -1555,8 +1595,26 @@ impl<'a> Banda<'a> {
             }
         };
         match cuales {
-            Some(v) => v.iter().for_each(|&i| una(self, &lista.ops[i as usize])),
-            None => lista.ops.iter().for_each(|o| una(self, o)),
+            // Con índice, la única transformación posible es la escala del sobremuestreo.
+            Some(mut v) if self.modo == Modo::Normal && self.ancho != 0 => {
+                while !v.is_empty() {
+                    let (n, sumar) = if v.len() >= 2 {
+                        crate::costuras::tiras(lista, v, self.ancho / self.escala_fina, &mut t.intervalos)
+                    } else {
+                        (1, false)
+                    };
+                    if sumar {
+                        self.pintar_tiras(t, lista, &v[..n], m);
+                    } else {
+                        for &i in &v[..n] {
+                            una(self, t, &lista.ops[i as usize]);
+                        }
+                    }
+                    v = &v[n..];
+                }
+            }
+            Some(v) => v.iter().for_each(|&i| una(self, t, &lista.ops[i as usize])),
+            None => lista.ops.iter().for_each(|o| una(self, t, o)),
         }
     }
 
@@ -2630,4 +2688,34 @@ pub fn cobertura_de(t: &crate::Trayecto, ancho: usize, alto: usize, regla: Regla
         });
     }
     v
+}
+
+#[cfg(test)]
+mod pruebas_tiras {
+    use super::*;
+
+    fn pintar(inicio: f64) -> f32 {
+        let mut lista = Lista::default();
+        for (y0, y1, alfa) in [(inicio, 1.0, 0.75), (0.0, 0.5, 0.25)] {
+            let p = [Punto::new(0.0, y0), Punto::new(8.0, y0), Punto::new(8.0, y1), Punto::new(0.0, y1)];
+            let g = lista.geo_cuadrilatero(p, Regla::NoNulo);
+            lista.ops.push(Op::Pintar(g, Tinta::lisa([0.0; 3], alfa)));
+        }
+        let mut px = [[1.0; 4]; 8];
+        let mut b = Banda::new(0, 0, 8, 1, &mut px);
+        let mut t = Taller::default();
+        b.ejecutar(&mut t, &lista, Some(&[0, 1]), None);
+        b.terminar(&mut t);
+        px[3][0]
+    }
+
+    #[test]
+    fn tiras_adyacentes_suman_areas_con_distinta_opacidad() {
+        assert_eq!(pintar(0.5), 0.5);
+    }
+
+    #[test]
+    fn tiras_solapadas_conservan_la_composicion_normal() {
+        assert_eq!(pintar(0.0), (1.0 - 0.75) * (1.0 - 0.5 * 0.25));
+    }
 }

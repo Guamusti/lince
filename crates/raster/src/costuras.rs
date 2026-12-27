@@ -128,3 +128,61 @@ pub(crate) fn plan_costuras(
     };
     Some((fino, bandas))
 }
+
+/// Tiras consecutivas de igual color, aunque cambie la opacidad. Proyectadas sobre la
+/// normal del primer lado largo, sus intervalos deben ser disjuntos en cualquier orden.
+/// Devuelve también cuántas se comprobaron si falló, para no volver a ordenar cada sufijo.
+pub(crate) fn tiras(l: &Lista, ids: &[u32], ancho: usize, intervalos: &mut Vec<(f64, f64)>) -> (usize, bool) {
+    let pieza = |i: u32| {
+        let Op::Pintar(g, t) = &l.ops[i as usize] else { return None };
+        if t.extra.is_some() || g.forma == crate::lista::Forma::General || g.sub1 != g.sub0 + 1 {
+            return None;
+        }
+        let p = l.subs(g).next()?;
+        (p.len() == 4).then_some((p, t.rgb))
+    };
+    let Some((p, rgb)) = pieza(ids[0]) else { return (1, false) };
+    let lado = |q: Punto| (q.x - p[0].x, q.y - p[0].y);
+    let (a, b) = (lado(p[1]), lado(p[3]));
+    let (dx, dy) = if a.0.hypot(a.1) > b.0.hypot(b.1) { a } else { b };
+    let largo = dx.hypot(dy);
+    // Evitar barrer la banda entera por cada par de figuras pequeñas.
+    if largo < (ancho as f64 * 0.5).max(2.0) || !largo.is_finite() {
+        return (1, false);
+    }
+    let (nx, ny) = (-dy / largo, dx / largo);
+    intervalos.clear();
+    for &i in ids.iter().take(4096) {
+        let Some((pts, color)) = pieza(i) else { break };
+        if color != rgb {
+            break;
+        }
+        let mut min = f64::INFINITY;
+        let mut max = f64::NEG_INFINITY;
+        for q in pts {
+            let d = (q.x - p[0].x) * nx + (q.y - p[0].y) * ny;
+            min = min.min(d);
+            max = max.max(d);
+        }
+        if !(max - min >= 0.01 && max - min < largo && min.is_finite() && max.is_finite()) {
+            break;
+        }
+        intervalos.push((min, max));
+    }
+    let n = intervalos.len();
+    if n < 2 {
+        return (1, false);
+    }
+    intervalos.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    // Las coordenadas y el grosor se redondean por separado en el PDF. Admitir
+    // una junta de hasta una cienmilésima de píxel limita el error de área por lado.
+    let mut vecinas = false;
+    for par in intervalos.windows(2) {
+        let hueco = par[1].0 - par[0].1;
+        if hueco < -1e-5 {
+            return (n, false);
+        }
+        vecinas |= hueco < std::f64::consts::SQRT_2;
+    }
+    (n, vecinas)
+}
