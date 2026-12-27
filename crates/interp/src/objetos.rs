@@ -1415,8 +1415,8 @@ impl Pintor for Repetida {
                 }
             }
             *s = if c[3] > 0.0 {
-                let k = 1.0 / c[3];
-                [c[0] * k, c[1] * k, c[2] * k, c[3] / 16.0]
+                let [r, g, b] = raster::desmultiplicar(c);
+                [r, g, b, c[3] / 16.0]
             } else {
                 [0.0; 4]
             };

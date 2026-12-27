@@ -201,6 +201,14 @@ impl Grafo {
                 (_, Some((c, d))) => Some((Op::Resta, d, c)),
                 _ => None,
             },
+            // |c − d| y |d − c| dan los mismos bits en IEEE-754: se deja siempre el orden menor primero.
+            Op::Abs => {
+                let (c, d) = resta(a)?;
+                (c > d).then(|| {
+                    let r = self.nodo(Op::Resta, d, c);
+                    (Op::Abs, r, r)
+                })
+            }
             Op::Mul if self.constante_de(b) == Some(-1.0) => Some((Op::Neg, a, a)),
             Op::Mul if self.constante_de(a) == Some(-1.0) => Some((Op::Neg, b, b)),
             // El inverso de una potencia de dos es exacto.
@@ -708,4 +716,14 @@ impl Compilado {
             }
         }
     }
+}
+
+#[test]
+fn distancia_comparte_nodo_sin_cambiar_la_resta_con_signo() {
+    let mut g = Grafo::new(&[(-2.0, 2.0); 2]);
+    let (x, y) = (g.entrada(0), g.entrada(1));
+    let xy = g.nodo(Op::Resta, x, y);
+    let yx = g.nodo(Op::Resta, y, x);
+    assert_ne!(xy, yx);
+    assert_eq!(g.nodo(Op::Abs, xy, xy), g.nodo(Op::Abs, yx, yx));
 }

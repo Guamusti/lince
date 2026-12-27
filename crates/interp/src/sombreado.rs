@@ -114,10 +114,53 @@ impl Sombreado {
             Clase::Malla(d) => Some(d.pintar(m, marco, &self.espacio, self.funcion.as_deref(), fino, reparto)?),
             _ => None,
         };
-        let m = if let Clase::Funcion(_, n) = &self.clase { m.tras(n) } else { *m };
-        let inv = m.inversa()?;
+        let pasos_funcion = match &self.clase {
+            Clase::Funcion(_, n) => InversaAfin::de(m).zip(InversaAfin::de(n)),
+            _ => None,
+        };
+        let m_tot = if let Clase::Funcion(_, n) = &self.clase { m.tras(n) } else { *m };
+        let inv = m_tot.inversa()?;
         let fondo = self.fondo.filter(|_| con_fondo);
-        Some(Arc::new(Continuo { s: self.clone(), inv, fondo, capa }))
+        Some(Arc::new(Continuo { s: self.clone(), inv, pasos_funcion, fondo, capa }))
+    }
+}
+
+/// Inversa afín `p ↦ A⁻¹·(p − t)` evaluada restando primero la traslación y dividiendo directamente
+/// para evitar cancelación catastrófica y el doble redondeo de multiplicar por `1/det`.
+#[derive(Clone, Copy)]
+enum InversaAfin {
+    Diagonal { e: f64, f: f64, a: f64, d: f64 },
+    AntiDiagonal { e: f64, f: f64, b: f64, c: f64 },
+}
+
+impl InversaAfin {
+    fn de(m: &Matriz) -> Option<Self> {
+        let det = m.det();
+        if det == 0.0 || !det.is_finite() || !m.es_finita() {
+            return None;
+        }
+        if m.b == 0.0 && m.c == 0.0 {
+            if !(1.0 / m.a).is_finite() || !(1.0 / m.d).is_finite() {
+                return None;
+            }
+            Some(Self::Diagonal { e: m.e, f: m.f, a: m.a, d: m.d })
+        } else if m.a == 0.0 && m.d == 0.0 {
+            if !(1.0 / m.b).is_finite() || !(1.0 / m.c).is_finite() {
+                return None;
+            }
+            Some(Self::AntiDiagonal { e: m.e, f: m.f, b: m.b, c: m.c })
+        } else {
+            // Con cizalla o rotación arbitraria se usa la inversa compuesta.
+            None
+        }
+    }
+
+    #[inline(always)]
+    fn aplicar(&self, p: Punto) -> Punto {
+        match *self {
+            Self::Diagonal { e, f, a, d } => Punto::new((p.x - e) / a, (p.y - f) / d),
+            Self::AntiDiagonal { e, f, b, c } => Punto::new((p.y - f) / b, (p.x - e) / c),
+        }
     }
 }
 
@@ -125,6 +168,8 @@ struct Continuo {
     s: Arc<Sombreado>,
     /// De píxeles al espacio del sombreado.
     inv: Matriz,
+    /// Inversas separadas (`ctm⁻¹` y `Matrix⁻¹`) para sombreados tipo 1 sin cancelación numérica.
+    pasos_funcion: Option<(InversaAfin, InversaAfin)>,
     fondo: Option<[f32; 3]>,
     capa: Option<Capa>,
 }
@@ -238,8 +283,8 @@ pub fn de_capa(c: &Capa, x0: usize, y: usize, sal: &mut [Px]) {
         if x >= c.x0 && y >= c.y0 && x - c.x0 < c.ancho && y - c.y0 < c.alto {
             let q = c.px[(y - c.y0) * c.ancho + x - c.x0];
             if q[3] > 0.0 {
-                let k = 1.0 / q[3];
-                *p = [q[0] * k, q[1] * k, q[2] * k, q[3]];
+                let [r, g, b] = raster::desmultiplicar(q);
+                *p = [r, g, b, q[3]];
             }
         }
     }
@@ -298,12 +343,15 @@ impl Continuo {
                     let y = (y0 + fy) as f64 + 0.5;
                     let base = fy * ancho;
                     for i in 0..ancho {
-                        // Una función puede amplificar hasta el último bit. El centro debe
-                        // dar lo mismo con independencia de dónde empiece la banda.
-                        let Punto { x: px, y: py } = self.inv.aplicar(Punto::new((x0 + i) as f64 + 0.5, y));
-                        if px >= d[0] && px <= d[1] && py >= d[2] && py <= d[3] {
-                            ent0.push(px);
-                            ent1.push(py);
+                        // Una función discontinua puede amplificar hasta el último bit del centro.
+                        let centro = Punto::new((x0 + i) as f64 + 0.5, y);
+                        let p = match self.pasos_funcion {
+                            Some((ctm, matriz)) => matriz.aplicar(ctm.aplicar(centro)),
+                            None => self.inv.aplicar(centro),
+                        };
+                        if p.x >= d[0] && p.x <= d[1] && p.y >= d[2] && p.y <= d[3] {
+                            ent0.push(p.x);
+                            ent1.push(p.y);
                             donde.push((base + i) as u32);
                         }
                     }
@@ -570,23 +618,37 @@ mod pruebas {
     }
 
     #[test]
+    fn inversa_por_ejes_y_retorno_a_la_compuesta() {
+        let giro = Matriz::new(0.0, -3.0, 5.0, 0.0, 7.0, 9.0);
+        let p = InversaAfin::de(&giro).expect("giro").aplicar(Punto::new(17.0, 6.0));
+        assert_eq!((p.x, p.y), (1.0, 2.0));
+        let cizalla = Matriz::new(1.0, 0.0, 0.5, 1.0, 0.0, 0.0);
+        assert!(InversaAfin::de(&cizalla).is_none());
+        assert!(InversaAfin::de(&Matriz::escala(0.0)).is_none());
+    }
+
+    #[test]
     fn funcion_discontinua_independiente_del_inicio_de_banda() {
         let mut s = sombreado_prueba(Clase::Funcion([0.0, 2.0, 0.0, 1.0], Matriz::IDENTIDAD));
         let dominio = vec![(0.0, 2.0), (0.0, 1.0)];
         let programa = funciones::Programa::new(b"{ pop 1.05 ge { 1 } { 0 } ifelse dup dup }", &dominio, 3)
             .expect("función de escalón");
-        Arc::get_mut(&mut s).expect("sombreado único").funcion = Some(Arc::new(Funcion {
-            dominio,
-            rango: vec![(0.0, 1.0); 3],
-            clase: ClaseFuncion::PostScript(programa),
-        }));
-        let cont = Continuo { s, inv: Matriz::escala(0.1), fondo: None, capa: None };
+        Arc::get_mut(&mut s).expect("sombreado único").funcion =
+            Some(Arc::new(Funcion { dominio, rango: vec![(0.0, 1.0); 3], clase: ClaseFuncion::PostScript(programa) }));
+        let cont =
+            s.pintor(&Matriz::escala(10.0), (0, 0, 12, 1), false, 1, &|n, f| (0..n).for_each(f)).expect("pintor");
         let mut fila = [[0.0; 4]; 12];
         let mut tramo = [[0.0; 4]; 2];
         cont.fila(0, 0, &mut fila);
         cont.fila(10, 0, &mut tramo);
         assert_eq!(fila[9], [0.0, 0.0, 0.0, 1.0]);
         assert_eq!(tramo[0], [1.0; 4]);
+        assert_eq!(fila[10..], tramo);
+
+        // En y = 0,5 la cizalla y la traslación se compensan.
+        let m = Matriz::new(10.0, 0.0, 5.0, 10.0, -0.25, 0.0);
+        let general = s.pintor(&m, (0, 0, 12, 1), false, 1, &|n, f| (0..n).for_each(f)).expect("cizalla");
+        general.fila(0, 0, &mut fila);
         assert_eq!(fila[10..], tramo);
     }
 
@@ -598,7 +660,7 @@ mod pruebas {
             Clase::Radial([20.0, 20.0, 5.0, 50.0, 20.0, 35.0], [0.0, 1.0], [true, true]),
         ] {
             let s = sombreado_prueba(clase);
-            let cont = Continuo { s: s.clone(), inv: Matriz::IDENTIDAD, fondo: None, capa: None };
+            let cont = Continuo { s: s.clone(), inv: Matriz::IDENTIDAD, pasos_funcion: None, fondo: None, capa: None };
             // Primero sin tabla (total < MINIMO_TABLA).
             let (w, h) = (64, 32);
             let mut sin_t = vec![[0.0; 4]; w * h];

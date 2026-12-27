@@ -28,7 +28,7 @@ pub use cobertura::Regla;
 pub use geom::{Caja, Matriz, Punto};
 pub use lista::{Capa, Celda, Estampa, Extra, Forma, Geo, GlifoRaster, Grupo, Lista, Mascara, Mota, Op, Pintor, RellenoPatron, Tinta};
 pub use menudo::Menudo;
-pub use mezcla::{Mezcla, Px, lum};
+pub use mezcla::{Mezcla, Px, desmultiplicar, lum};
 pub use simple::vueltas_de;
 pub use trayecto::Trayecto;
 pub use trazo::{Pluma, Remate, Taller, Union, trazar};

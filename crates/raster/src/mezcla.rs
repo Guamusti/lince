@@ -129,6 +129,21 @@ fn con_sat(c: [f32; 3], s: f32) -> [f32; 3] {
     if x > n { c.map(|v| (v - n) * s / (x - n)) } else { [0.0; 3] }
 }
 
+/// Recupera el color de un píxel premultiplicado o de una suma de muestras.
+/// Con alfa subnormal, calcular primero el recíproco puede producir infinito
+/// y luego NaN incluso cuando el color está entre cero y uno.
+#[inline]
+pub fn desmultiplicar([r, g, b, a]: Px) -> [f32; 3] {
+    if a >= f32::MIN_POSITIVE {
+        let k = 1.0 / a;
+        [r * k, g * k, b * k]
+    } else if a > 0.0 {
+        [r / a, g / a, b / a]
+    } else {
+        [0.0; 3]
+    }
+}
+
 /// Compone color `c` con alfa `a` en modo Normal.
 #[inline(always)]
 pub fn normal(p: &mut Px, c: [f32; 3], a: f32) {
@@ -158,4 +173,15 @@ pub fn componer(p: &mut Px, c: [f32; 3], a: f32, m: Mezcla, fondo: Option<Px>) {
         c
     };
     normal(p, cs, a);
+}
+
+#[test]
+fn alfa_subnormal_no_contamina_el_fondo() {
+    let a = f32::from_bits(4);
+    let rgb = desmultiplicar([a, a / 2.0, 0.0, a]);
+    assert_eq!(rgb, [1.0, 0.5, 0.0]);
+    assert_eq!(desmultiplicar([0.0; 4]), [0.0; 3]);
+    let mut blanco = [1.0; 4];
+    normal(&mut blanco, rgb, a);
+    assert_eq!(blanco, [1.0; 4]);
 }

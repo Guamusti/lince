@@ -171,8 +171,8 @@ fn suelto(s: Px, peso: f32) -> Px {
     if s[3] <= 0.0 || peso <= 0.0 {
         return [0.0; 4];
     }
-    let k = 1.0 / s[3];
-    [s[0] * k, s[1] * k, s[2] * k, (s[3] / peso).min(1.0)]
+    let [r, g, b] = raster::desmultiplicar(s);
+    [r, g, b, (s[3] / peso).min(1.0)]
 }
 
 /// Texeles que toca un intervalo, con lo que pisa de cada uno.
@@ -390,12 +390,7 @@ impl Colocada {
                     c[2] += t[2];
                     c[3] += t[3];
                 }
-                *s = if c[3] <= 0.0 {
-                    [0.0; 4]
-                } else {
-                    let inv = 1.0 / c[3];
-                    [c[0] * inv, c[1] * inv, c[2] * inv, (c[3] * (1.0 / 16.0)).min(1.0)]
-                };
+                *s = suelto(c, 16.0);
                 px += idpx;
                 py += idpy;
             }
@@ -962,6 +957,13 @@ impl Calada {
 #[cfg(test)]
 mod pruebas {
     use super::*;
+
+    #[test]
+    fn alfa_subnormal_no_contamina_el_grupo() {
+        let a = f32::from_bits(1);
+        assert_eq!(suelto([a, 0.0, a, a], 1.0), [1.0, 0.0, 1.0, a]);
+        assert_eq!(suelto([a, 0.0, a, a], a), [1.0, 0.0, 1.0, 1.0]);
+    }
 
     #[test]
     fn transponer_con_ultima_franja_parcial() {

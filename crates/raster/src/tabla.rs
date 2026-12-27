@@ -119,8 +119,8 @@ impl Pintor for Tabulado {
         let p = self.m.aplicar(Punto::new(x0 as f64 + 0.5, y as f64 + 0.5));
         for (i, s) in sal.iter_mut().enumerate() {
             let q = self.tabla.en(p.x + self.m.a * i as f64, p.y + self.m.b * i as f64);
-            let k = if q[3] > 0.0 { 1.0 / q[3] } else { 0.0 };
-            *s = [q[0] * k, q[1] * k, q[2] * k, q[3].min(1.0)];
+            let [r, g, b] = crate::desmultiplicar(q);
+            *s = [r, g, b, q[3].min(1.0)];
         }
     }
 }

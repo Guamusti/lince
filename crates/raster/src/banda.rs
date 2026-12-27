@@ -6,7 +6,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use crate::cobertura::{Escaner, Trecho};
 use crate::costuras::{descarta, plan_costuras};
 use crate::lista::{Mota, Capa, Celda, EnTabla, Extra, Forma, Geo, Grupo, Lista, Op, RellenoPatron, Tinta};
-use crate::mezcla::{Mezcla, Px, componer, normal};
+use crate::mezcla::{Mezcla, Px, componer, desmultiplicar, normal};
 use crate::recorte::{Corte, Libres, Nivel, Tmp};
 use crate::tabla::{Rejilla, Tabla, Tabulado};
 use crate::{Caja, Matriz, Punto, Regla};
@@ -51,6 +51,8 @@ pub struct Taller {
     tinta_tiras: Vec<f32>,
     /// Los píxeles de la banda, si no son de una capa.
     px: Vec<Px>,
+    /// Tramos pendientes reutilizados entre bandas para evitar reservas por banda.
+    pend: Vec<Option<Pend>>,
     /// Los de los grupos que ya se han compuesto.
     sueltos: Vec<Vec<Px>>,
     /// No dibujar celdas anidadas: solo su color medio.
@@ -123,6 +125,30 @@ struct Banda<'a> {
 
 impl<'a> Banda<'a> {
     fn new(x0: usize, y0: usize, ancho: usize, alto: usize, px: &'a mut [Px]) -> Self {
+        Self::con_pendientes(x0, y0, ancho, alto, px, vec![None; alto])
+    }
+
+    /// Vacía, sin que haga falta que `px` lo esté.
+    fn vacia(x0: usize, y0: usize, ancho: usize, alto: usize, px: &'a mut [Px]) -> Self {
+        Self::vacia_con(x0, y0, ancho, alto, px, Vec::new())
+    }
+
+    /// Vacía reutilizando la memoria de `pend`.
+    fn vacia_con(
+        x0: usize,
+        y0: usize,
+        ancho: usize,
+        alto: usize,
+        px: &'a mut [Px],
+        mut pend: Vec<Option<Pend>>,
+    ) -> Self {
+        let vacio = Some(Pend { c: [0.0; 4], ..Pend::new(0, ancho, [0.0; 3]) });
+        pend.clear();
+        pend.resize(alto, vacio);
+        Self::con_pendientes(x0, y0, ancho, alto, px, pend)
+    }
+
+    fn con_pendientes(x0: usize, y0: usize, ancho: usize, alto: usize, px: &'a mut [Px], pend: Vec<Option<Pend>>) -> Self {
         let mut loseta = LOSETA;
         while ancho > 64 << loseta {
             loseta += 1;
@@ -134,7 +160,7 @@ impl<'a> Banda<'a> {
             alto,
             px,
             fondo: None,
-            pend: vec![None; alto],
+            pend,
             loseta,
             lleno: None,
             niveles: vec![],
@@ -143,13 +169,6 @@ impl<'a> Banda<'a> {
             fina: false,
             escala_fina: 1,
         }
-    }
-
-    /// Vacía, sin que haga falta que `px` lo esté.
-    fn vacia(x0: usize, y0: usize, ancho: usize, alto: usize, px: &'a mut [Px]) -> Self {
-        let mut b = Self::new(x0, y0, ancho, alto, px);
-        b.pend.fill(Some(Pend { c: [0.0; 4], ..Pend::new(0, ancho, [0.0; 3]) }));
-        b
     }
 
     /// Ventana en la que se puede pintar.
@@ -1193,15 +1212,15 @@ impl<'a> Banda<'a> {
                         a *= m.en(self.x0 + x, self.y0 + y0 + y);
                     }
                     let i = (y0 + y) * self.ancho + x;
-                    let k = 1.0 / q[3];
+                    let rgb = desmultiplicar(q);
                     if self.modo != Modo::Normal {
                         let f = forma.get(y * w + x - x0).map_or(q[3], |f| f[3]).max(q[3]).min(1.0);
-                        self.especial(i, [q[0] * k, q[1] * k, q[2] * k], f, (q[3] / f).min(1.0) * a, g.mezcla);
+                        self.especial(i, rgb, f, (q[3] / f).min(1.0) * a, g.mezcla);
                         continue;
                     }
                     componer(
                         &mut self.px[i],
-                        [q[0] * k, q[1] * k, q[2] * k],
+                        rgb,
                         q[3] * a,
                         g.mezcla,
                         self.fondo.as_ref().map(|f| f[i]),
@@ -1237,8 +1256,8 @@ impl<'a> Banda<'a> {
             _ => {
                 let c = media(t, &p.celda);
                 if c[3] > 0.0 {
-                    let k = 1.0 / c[3];
-                    let ti = Tinta::lisa([c[0] * k, c[1] * k, c[2] * k], c[3].min(1.0) * p.alfa);
+                    let rgb = desmultiplicar(c);
+                    let ti = Tinta::lisa(rgb, c[3].min(1.0) * p.alfa);
                     self.pintar(t, lista, &p.geo, m, &ti);
                 }
                 return;
@@ -1282,15 +1301,15 @@ impl<'a> Banda<'a> {
                         }
                     }
                     if s[3] > 0.0 {
-                        let k = 1.0 / s[3];
+                        let rgb = desmultiplicar(s);
                         let f = s[3] / (SS * SS) as f32;
                         if self.modo != Modo::Normal {
                             let i = (v.1 + y) * self.ancho + x;
-                            self.especial(i, [s[0] * k, s[1] * k, s[2] * k], f, p.alfa, Mezcla::Normal);
+                            self.especial(i, rgb, f, p.alfa, Mezcla::Normal);
                             continue;
                         }
                         let a = f * p.alfa;
-                        normal(&mut self.px[(v.1 + y) * self.ancho + x], [s[0] * k, s[1] * k, s[2] * k], a);
+                        normal(&mut self.px[(v.1 + y) * self.ancho + x], rgb, a);
                     }
                 }
             }
@@ -1359,8 +1378,8 @@ impl<'a> Banda<'a> {
             for x in e0.max(v.0)..e1.min(v.2) {
                 let s = suma[(y - v.1) * w + x - v.0];
                 if s[3] > 0.0 {
-                    let k = 1.0 / s[3];
-                    normal(&mut self.px[y * self.ancho + x], [s[0] * k, s[1] * k, s[2] * k], s[3].min(1.0));
+                    let rgb = desmultiplicar(s);
+                    normal(&mut self.px[y * self.ancho + x], rgb, s[3].min(1.0));
                 }
             }
         }
@@ -1627,15 +1646,24 @@ impl<'a> Banda<'a> {
 
     /// Lo mismo, y pasa la banda a bytes: lo que sigue pendiente, sin escribirlo antes.
     fn terminar_en<const N: usize>(&mut self, t: &mut Taller, sal: &mut [u8]) {
+        if self.niveles.is_empty()
+            && let Some(c) = self.lleno.take()
+        {
+            return lisos::<N>(a_byte([c[0], c[1], c[2], 1.0]), sal);
+        }
         self.cerrar(t);
         let (ancho, lado) = (self.ancho, 1 << self.loseta);
         for (y, sal) in sal.chunks_exact_mut(ancho * N).enumerate() {
-            let fila = &self.px[y * ancho..][..ancho];
             let Some(p) = &self.pend[y] else {
-                a_bytes::<N>(fila, sal);
+                a_bytes::<N>(&self.px[y * ancho..][..ancho], sal);
                 continue;
             };
             let (a, b) = (p.a as usize, p.b as usize);
+            if p.hechas == 0 && a == 0 && b == ancho {
+                lisos::<N>(a_byte(p.c), sal);
+                continue;
+            }
+            let fila = &self.px[y * ancho..][..ancho];
             let mut x = 0;
             while x < ancho {
                 let ini = x;
@@ -2222,11 +2250,14 @@ fn a_byte(p: Px) -> u32 {
 /// Muchos píxeles del mismo color, dado por [`a_byte`].
 #[inline]
 fn lisos<const N: usize>(c: u32, s: &mut [u8]) {
-    let c = (c | 255 << 24).to_le_bytes();
+    let bytes = (c | 255 << 24).to_le_bytes();
     if N == 4 {
-        return s.as_chunks_mut::<4>().0.iter_mut().for_each(|s| *s = c);
+        return s.as_chunks_mut::<4>().0.iter_mut().for_each(|s| *s = bytes);
     }
-    let doce: [u8; 12] = std::array::from_fn(|i| c[i % 3]);
+    if bytes[0] == bytes[1] && bytes[1] == bytes[2] {
+        return s.fill(bytes[0]);
+    }
+    let doce: [u8; 12] = std::array::from_fn(|i| bytes[i % 3]);
     let (g, r) = s.as_chunks_mut::<12>();
     g.iter_mut().for_each(|s| *s = doce);
     r.iter_mut().zip(doce).for_each(|(s, c)| *s = c);
@@ -2543,6 +2574,7 @@ pub fn pintar_en_bytes<const N: usize>(
             .unwrap_or(1);
         talleres.con(|t| {
             let mut px = std::mem::take(&mut t.px);
+            let mut pend = std::mem::take(&mut t.pend);
             if fino > 1 {
                 let paso = (FILAS / fino).max(1);
                 let m = Matriz::escala(fino as f64);
@@ -2553,21 +2585,24 @@ pub fn pintar_en_bytes<const N: usize>(
                     if px.len() < n_sub {
                         px.resize(n_sub, [0.0; 4]);
                     }
-                    let mut b = Banda::vacia(x0 * fino, y, ancho * fino, n_sub / (ancho * fino), &mut px[..n_sub]);
+                    let mut b = Banda::vacia_con(x0 * fino, y, ancho * fino, n_sub / (ancho * fino), &mut px[..n_sub], pend);
                     b.escala_fina = fino;
                     b.ejecutar_banda(t, listas, i, Some(&m));
                     b.terminar(t);
+                    pend = b.pend;
                     reducir_slice(&mut px[..n_sub], ancho * fino, fino);
                     a_bytes::<N>(&px[..n_out], sal);
                 }
                 t.px = px;
+                t.pend = pend;
                 return;
             }
             let (y, alto) = (y0 + i * FILAS, n / ancho);
             px.resize(px.len().max(n), [0.0; 4]);
-            let mut b = Banda::vacia(x0, y, ancho, alto, &mut px[..n]);
+            let mut b = Banda::vacia_con(x0, y, ancho, alto, &mut px[..n], pend);
             b.ejecutar_banda(t, listas, i, None);
             b.terminar_en::<N>(t, &mut sal);
+            t.pend = b.pend;
             t.px = px;
         });
     });
