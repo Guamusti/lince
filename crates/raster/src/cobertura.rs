@@ -61,10 +61,24 @@ const TOPE_FILA: usize = 1 << 15;
 /// Cortes por cruces que se resuelven exactos en una franja.
 const TOPE_CRUCES: usize = 256;
 /// Rejilla de las filas densas.
-const SUB_X: usize = 128;
-const LINEAS: usize = 8;
-/// Dónde cae dentro de su casilla la muestra de cada línea. Repartidas, un lado vertical se resuelve a 1/1024 de píxel.
-const FASES: [f32; LINEAS] = [0.0625, 0.5625, 0.3125, 0.8125, 0.1875, 0.6875, 0.4375, 0.9375];
+const SUB_X: usize = 256;
+const LINEAS: usize = 16;
+/// Píxeles por loseta horizontal en las filas densas: mantiene `delta` en caché L2.
+const LOSETA_X: usize = 64;
+/// Dónde cae dentro de su casilla la muestra de cada línea (secuencia de van der Corput centrada).
+/// Repartidas así, un lado vertical se resuelve a `1 / (SUB_X * LINEAS)` de píxel.
+const FASES: [f32; LINEAS] = {
+    let mut f = [0.0; LINEAS];
+    let bits = LINEAS.trailing_zeros();
+    let inv = 1.0 / (2 * LINEAS) as f32;
+    let mut l = 0;
+    while l < LINEAS {
+        let rev = (l as u32).reverse_bits() >> (32 - bits);
+        f[l] = (2 * rev + 1) as f32 * inv;
+        l += 1;
+    }
+    f
+};
 /// Dos alturas más cercanas que esto son la misma.
 const EPS: f64 = 1e-7;
 /// Píxeles seguidos con la misma cobertura a partir de los que se dan juntos.
@@ -97,6 +111,18 @@ struct Trozo {
     i: u32,
 }
 
+/// Trozo de arista en una fila y loseta concretas, ya recortado a sus líneas de muestreo `a..b`.
+#[derive(Clone, Copy)]
+struct Compacta {
+    /// Posición x en casillas respecto al origen de la loseta en la línea `a`.
+    x: f32,
+    /// Avance de x en casillas por línea de muestreo.
+    m: f32,
+    a: u8,
+    b: u8,
+    dir: i8,
+}
+
 #[derive(Default)]
 pub struct Escaner {
     pub aristas: Vec<Arista>,
@@ -115,8 +141,16 @@ pub struct Escaner {
     trozos: Vec<Trozo>,
     grupos: Vec<(usize, usize)>,
     delta: Vec<[i16; LINEAS]>,
-    compactas: [Vec<[f32; 4]>; 2],
-    enteras: [Vec<[f32; 2]>; 2],
+    /// Aristas por fila y loseta horizontal (`f * nt + t`).
+    compactas: Vec<Vec<Compacta>>,
+    /// Aristas que cruzan toda la banda y tocan 1 o 2 losetas, separadas por dirección (`+1`, `-1`) y loseta.
+    enteras: [Vec<Vec<[f32; 2]>>; 2],
+    /// Vueltas acumuladas a la izquierda de cada loseta por aristas en `enteras`.
+    enteras_v0: Vec<i16>,
+    /// Vueltas acumuladas a la izquierda de cada `(fila, loseta)` por aristas en `compactas`.
+    fila_v0: Vec<[i16; LINEAS]>,
+    /// Número de losetas horizontales del último `compactar`.
+    losetas_x: usize,
 }
 
 /// Suma a `acc` el área que deja a su derecha un tramo de recta de (`xa`) a (`xb`) que baja `d`
@@ -192,7 +226,9 @@ impl Escaner {
         de(&self.aristas) + de(&self.simples) + de(&self.planas) + de(&self.acc) + de(&self.cob) + de(&self.rango)
             + de(&self.por_fila) + self.por_fila.iter().map(de).sum::<usize>()
             + de(&self.cortes) + de(&self.activas) + de(&self.trozos) + de(&self.grupos) + de(&self.delta)
-            + self.compactas.iter().map(de).sum::<usize>() + self.enteras.iter().map(de).sum::<usize>()
+            + de(&self.compactas) + self.compactas.iter().map(de).sum::<usize>()
+            + self.enteras.iter().map(|v| de(v) + v.iter().map(de).sum::<usize>()).sum::<usize>()
+            + de(&self.enteras_v0) + de(&self.fila_v0)
     }
 
     pub fn limpiar(&mut self) {
@@ -245,8 +281,6 @@ impl Escaner {
             return;
         }
         let fila = ancho + 3;
-        self.compactas.iter_mut().for_each(Vec::clear);
-        self.enteras.iter_mut().for_each(Vec::clear);
         let mut compactadas = false;
         if self.cob.len() < fila {
             self.cob.resize(fila, 0.0);
@@ -287,7 +321,7 @@ impl Escaner {
         }
         if self.aristas.len() > TOPE_FILA / 4 {
             // Tantas aristas que casi todas las filas serán densas: sin listas por fila.
-            self.compactar(alto);
+            self.compactar(alto, ancho);
             for f in 0..alto {
                 self.fila_densa(f, regla, ancho);
                 if mixta {
@@ -330,7 +364,7 @@ impl Escaner {
                 emitir(&mut self.acc[k * fila..][..fila], &mut self.cob, r, ancho, |x, c| salida(f, x, c));
             } else {
                 if !std::mem::replace(&mut compactadas, true) {
-                    self.compactar(alto);
+                    self.compactar(alto, ancho);
                 }
                 self.fila_densa(f, regla, ancho);
                 if mixta {
@@ -459,85 +493,238 @@ impl Escaner {
         true
     }
 
-    /// Aristas para las filas densas, en poca memoria: x (en casillas) en `y0`, avance de x por línea
-    /// de muestreo, `y0` e `y1`, ya cortadas a la banda. Primero las que bajan y luego las que suben. Las que
-    /// cruzan la banda entera van aparte, y de ellas solo hace falta la x en lo alto y el avance.
-    fn compactar(&mut self, alto: usize) {
+    /// Clasifica las aristas para las filas densas en losetas horizontales de [`LOSETA_X`] píxeles.
+    /// Así el acumulador `delta` cabe en caché L2 y cada fila solo recorre las aristas que la cruzan.
+    fn compactar(&mut self, alto: usize, w: usize) {
+        let nt = w.div_ceil(LOSETA_X);
+        self.losetas_x = nt;
+        let total = alto * nt;
+        if self.compactas.len() < total {
+            self.compactas.resize_with(total, Vec::new);
+        }
+        for v in &mut self.compactas[..total] {
+            v.clear();
+        }
+        for lista in &mut self.enteras {
+            if lista.len() < nt {
+                lista.resize_with(nt, Vec::new);
+            }
+            for v in &mut lista[..nt] {
+                v.clear();
+            }
+        }
+        self.enteras_v0.clear();
+        self.enteras_v0.resize(nt, 0);
+        self.fila_v0.clear();
+        self.fila_v0.resize(total, [0; LINEAS]);
+
         let k = SUB_X as f64;
         let inv_l = k / LINEAS as f64;
+        let paso_y = 1.0 / LINEAS as f64;
+        let margen = 1.0 / k;
         let h = alto as f64;
+        let wf = w as f64;
+        let ult = (LINEAS - 1) as f64;
+
         for e in &self.aristas {
-            let i = (e.dir < 0) as usize;
+            let dir16 = e.dir as i16;
             if e.y0 <= 0.0 && e.y1 >= h {
-                self.enteras[i].push([(e.x(0.0) * k) as f32, (e.m * inv_l) as f32]);
-                continue;
+                let xa = e.x(0.0);
+                let xb = e.x(h);
+                let xmin = xa.min(xb) - margen;
+                let xmax = xa.max(xb) + margen;
+                if xmax <= 0.0 {
+                    self.enteras_v0[0] = self.enteras_v0[0].wrapping_add(dir16);
+                    continue;
+                }
+                if xmin >= wf {
+                    continue;
+                }
+                let t0 = ((xmin.max(0.0) as usize) / LOSETA_X).min(nt - 1);
+                let t1 = ((xmax.min(wf) as usize) / LOSETA_X).min(nt - 1);
+                if t1 - t0 <= 1 {
+                    let idx_dir = (e.dir < 0) as usize;
+                    let m = (e.m * inv_l) as f32;
+                    for (t, lista) in self.enteras[idx_dir].iter_mut().enumerate().take(t1 + 1).skip(t0) {
+                        let tx0 = (t * LOSETA_X) as f64;
+                        lista.push([((xa - tx0) * k) as f32, m]);
+                    }
+                    if t1 + 1 < nt {
+                        self.enteras_v0[t1 + 1] = self.enteras_v0[t1 + 1].wrapping_add(dir16);
+                    }
+                    continue;
+                }
             }
             let y0 = e.y0.max(0.0);
             let y1 = e.y1.min(h);
-            self.compactas[i].push([e.x(y0) * k, e.m * inv_l, y0, y1].map(|v| v as f32));
+            let fa = (y0 as usize).min(alto);
+            let fb = (y1.ceil() as usize).min(alto);
+            let m = (e.m * inv_l) as f32;
+            let dir8 = e.dir as i8;
+            for f in fa..fb {
+                let yl = f as f64;
+                let ra = y0.max(yl);
+                let rb = y1.min(yl + 1.0);
+                let s0 = (ra - yl) * LINEAS as f64 - 0.5;
+                let s1 = (rb - yl) * LINEAS as f64 - 0.5;
+                if s1 <= 0.0 || s0 > ult {
+                    continue;
+                }
+                let a = s0.ceil().max(0.0) as usize;
+                let b = (s1.ceil() as usize).min(LINEAS);
+                if a >= b {
+                    continue;
+                }
+                let ya_s = yl + (a as f64 + 0.5) * paso_y;
+                let xa = e.x(ya_s);
+                let xb = if b - a > 1 { e.x(yl + ((b - 1) as f64 + 0.5) * paso_y) } else { xa };
+                let xmin = xa.min(xb) - margen;
+                let xmax = xa.max(xb) + margen;
+                let base_f = f * nt;
+                if xmax <= 0.0 {
+                    let v = &mut self.fila_v0[base_f];
+                    for vl in &mut v[a..b] {
+                        *vl = vl.wrapping_add(dir16);
+                    }
+                    continue;
+                }
+                if xmin >= wf {
+                    continue;
+                }
+                let t0 = ((xmin.max(0.0) as usize) / LOSETA_X).min(nt - 1);
+                let t1 = ((xmax.min(wf) as usize) / LOSETA_X).min(nt - 1);
+                if t1 - t0 > 1 {
+                    // Una arista casi horizontal puede abarcar miles de losetas. Guardar solo la
+                    // intersección de cada línea, con coste independiente del ancho de la página.
+                    for l in a..b {
+                        let x = e.x(yl + (l as f64 + 0.5) * paso_y);
+                        if x >= wf {
+                            continue;
+                        }
+                        let t = (x.max(0.0) as usize / LOSETA_X).min(nt - 1);
+                        self.compactas[base_f + t].push(Compacta {
+                            x: ((x - (t * LOSETA_X) as f64) * k) as f32,
+                            m: 0.0,
+                            a: l as u8,
+                            b: (l + 1) as u8,
+                            dir: dir8,
+                        });
+                        if t + 1 < nt {
+                            let v = &mut self.fila_v0[base_f + t + 1][l];
+                            *v = v.wrapping_add(dir16);
+                        }
+                    }
+                    continue;
+                }
+                if t1 + 1 < nt {
+                    let v = &mut self.fila_v0[base_f + t1 + 1];
+                    for vl in &mut v[a..b] {
+                        *vl = vl.wrapping_add(dir16);
+                    }
+                }
+                for t in t0..=t1 {
+                    let tx0 = (t * LOSETA_X) as f64;
+                    self.compactas[base_f + t].push(Compacta {
+                        x: ((xa - tx0) * k) as f32,
+                        m,
+                        a: a as u8,
+                        b: b as u8,
+                        dir: dir8,
+                    });
+                }
+            }
         }
     }
 
     fn fila_densa(&mut self, f: usize, regla: Regla, w: usize) {
-        // Por cada casilla, los cruces de todas las líneas de muestreo juntos: una arista los suele tener cerca, y
-        // al recorrer la fila se llevan las cuentas de todas a la vez.
-        let n = w * SUB_X;
-        if self.delta.len() < n + 1 {
-            self.delta.resize(n + 1, [0; LINEAS]);
+        let max_n = LOSETA_X.min(w) * SUB_X;
+        if self.delta.len() < max_n + 1 {
+            self.delta.resize(max_n + 1, [0; LINEAS]);
         }
-        let delta = &mut self.delta[..n + 1];
         // Sumar 2^23 deja en los bits bajos el entero más cercano.
         const DOS23: f32 = 8388608.0;
-        let tope = n as f32;
-        let casilla = |x: f32| {
-            let x = if x > 0.0 { x } else { 0.0 };
-            let x = if x < tope { x } else { tope };
-            ((x + DOS23).to_bits() & 0x7f_ffff) as usize
-        };
         let fase: [f32; LINEAS] = std::array::from_fn(|l| FASES[l] - 0.5);
         let linea: [f32; LINEAS] = std::array::from_fn(|l| l as f32 + 0.5);
         let ini = (f * LINEAS) as f32;
-        for (lista, dir) in self.enteras.iter().zip([1i16, -1]) {
-            for &[x0, m] in lista {
-                let x = x0 + m * ini;
-                let mut c = [0usize; LINEAS];
-                for l in 0..LINEAS {
-                    c[l] = casilla(x + m * linea[l] + fase[l]);
-                }
-                for l in 0..LINEAS {
-                    let d = &mut delta[c[l]][l];
-                    *d = d.wrapping_add(dir);
+        let nt = self.losetas_x;
+        let base_f = f * nt;
+        let mut ve = 0i16;
+        let mut vf = [0i16; LINEAS];
+
+        for t in 0..nt {
+            ve = ve.wrapping_add(self.enteras_v0[t]);
+            let fv = self.fila_v0[base_f + t];
+            for l in 0..LINEAS {
+                vf[l] = vf[l].wrapping_add(fv[l]);
+            }
+            let v_ini: [i16; LINEAS] = std::array::from_fn(|l| vf[l].wrapping_add(ve));
+            let tx0 = t * LOSETA_X;
+            let tx1 = (tx0 + LOSETA_X).min(w);
+            let tw = tx1 - tx0;
+            let e0 = &self.enteras[0][t];
+            let e1 = &self.enteras[1][t];
+            let comp = &self.compactas[base_f + t];
+            if e0.is_empty() && e1.is_empty() && comp.is_empty() {
+                let dentro: usize = match regla {
+                    Regla::NoNulo => v_ini.iter().map(|&v| (v != 0) as usize).sum(),
+                    Regla::ParImpar => v_ini.iter().map(|&v| (v & 1) as usize).sum(),
+                };
+                self.cob[tx0..tx1].fill(dentro as f32 * (1.0 / LINEAS as f32));
+                continue;
+            }
+            let n = tw * SUB_X;
+            let delta = &mut self.delta[..n + 1];
+            let tope = n as f32;
+            let casilla = |x: f32| {
+                let x = if x > 0.0 { x } else { 0.0 };
+                let x = if x < tope { x } else { tope };
+                ((x + DOS23).to_bits() & 0x7f_ffff) as usize
+            };
+            for (lista, dir) in [(e0, 1i16), (e1, -1i16)] {
+                for &[x0, m] in lista {
+                    let x = x0 + m * ini;
+                    let mut c = [0usize; LINEAS];
+                    for l in 0..LINEAS {
+                        c[l] = casilla(x + m * linea[l] + fase[l]);
+                    }
+                    for l in 0..LINEAS {
+                        let d = &mut delta[c[l]][l];
+                        *d = d.wrapping_add(dir);
+                    }
                 }
             }
-        }
-        // La posición de una arista en unidades de línea de muestreo desde el principio de la fila.
-        let ult = (LINEAS - 1) as f32;
-        let yl = f as f32;
-        for (lista, dir) in self.compactas.iter().zip([1i16, -1]) {
-            for &[x0, m, y0, y1] in lista {
-                let y0 = (y0 - yl) * LINEAS as f32 - 0.5;
-                let y1 = (y1 - yl) * LINEAS as f32 - 0.5;
-                if y1 <= 0.0 || y0 > ult {
-                    continue;
-                }
-                let a = y0.ceil().max(0.0) as usize;
-                let b = (y1.ceil() as usize).min(LINEAS);
-                for l in a..b {
-                    let d = &mut delta[casilla(x0 + m * (l as f32 - y0) + fase[l])][l];
-                    *d = d.wrapping_add(dir);
+            for &c in comp {
+                let dir = c.dir as i16;
+                if c.a == 0 && c.b == LINEAS as u8 {
+                    let mut idx = [0usize; LINEAS];
+                    for l in 0..LINEAS {
+                        idx[l] = casilla(c.x + c.m * l as f32 + fase[l]);
+                    }
+                    for l in 0..LINEAS {
+                        let d = &mut delta[idx[l]][l];
+                        *d = d.wrapping_add(dir);
+                    }
+                } else {
+                    let a = c.a as usize;
+                    let b = c.b as usize;
+                    let mut x = c.x;
+                    for l in a..b {
+                        let d = &mut delta[casilla(x + fase[l])][l];
+                        *d = d.wrapping_add(dir);
+                        x += c.m;
+                    }
                 }
             }
-        }
-        match regla {
-            Regla::NoNulo => sumar_densa::<false>(delta, &mut self.cob[..w]),
-            Regla::ParImpar => sumar_densa::<true>(delta, &mut self.cob[..w]),
+            match regla {
+                Regla::NoNulo => sumar_densa::<false>(delta, &mut self.cob[tx0..tx1], v_ini),
+                Regla::ParImpar => sumar_densa::<true>(delta, &mut self.cob[tx0..tx1], v_ini),
+            }
         }
     }
 }
 
 /// Cuenta las muestras de dentro de cada píxel y deja las casillas a cero.
-fn sumar_densa<const PAR_IMPAR: bool>(delta: &mut [[i16; LINEAS]], cob: &mut [f32]) {
-    let mut v = [0i16; LINEAS];
+fn sumar_densa<const PAR_IMPAR: bool>(delta: &mut [[i16; LINEAS]], cob: &mut [f32], mut v: [i16; LINEAS]) {
     for (c, bloque) in cob.iter_mut().zip(delta.as_chunks_mut::<SUB_X>().0) {
         let mut m = [0i16; LINEAS];
         for d in bloque.iter() {
@@ -679,6 +866,29 @@ fn emitir(acc: &mut [f64], cob: &mut [f32], r: (usize, usize), w: usize, mut sal
 #[cfg(test)]
 mod pruebas {
     use super::*;
+
+    #[test]
+    fn las_vueltas_cruzan_losetas_y_el_ultimo_bloque_parcial() {
+        let w = LOSETA_X * 4 + 7;
+        let mut esc = Escaner::default();
+        for _ in 0..2 {
+            esc.poligono([Punto::new(-1.0, 0.0), Punto::new(w as f64 + 1.0, 1.0),
+                Punto::new(-1.0, 1.0)].into_iter(), 1.0);
+        }
+        esc.cob.resize(w, 0.0);
+        esc.compactar(1, w);
+        assert!(esc.compactas.iter().map(Vec::len).sum::<usize>() <= 2 * LINEAS);
+        for regla in [Regla::NoNulo, Regla::ParImpar] {
+            esc.fila_densa(0, regla, w);
+            for (x, &c) in esc.cob.iter().enumerate() {
+                let area = match regla {
+                    Regla::NoNulo => 1.0 - (x as f32 + 1.5) / (w + 2) as f32,
+                    Regla::ParImpar => 0.0,
+                };
+                assert!((c - area).abs() <= 1.0 / LINEAS as f32, "x={x}, c={c}");
+            }
+        }
+    }
 
     #[test]
     fn triangulos_cruzados_conservan_el_area_al_repetir_el_contorno() {

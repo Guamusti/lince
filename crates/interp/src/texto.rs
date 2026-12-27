@@ -4,7 +4,8 @@ use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 use std::sync::Arc;
 
-use raster::{Caja, Estampa, GlifoRaster, Matriz, Menudo, Mezcla, Op, RasterGlifo, Regla, Tinta, Trayecto};
+use fuentes::Seg;
+use raster::{Caja, Estampa, GlifoRaster, Matriz, Menudo, Mezcla, Op, Regla, Tinta, Trayecto};
 use sintaxis::{Nombre, Objeto, Resultado};
 
 use crate::contenido::{Interprete, es_regular, numero};
@@ -92,11 +93,11 @@ pub struct Fuentes<'a> {
     ultima: Option<(Nombre, Option<Propia>)>,
     /// Caché local de índices en `Lista::mascaras` para evitar `Mutex` y hashes por carácter.
     lista_sello: u64,
-    clave_dir: (u64, [i32; 4], u8),
+    clave_dir: (u64, [i32; 4]),
     directo: Vec<u32>,
     locales: HashMap<ClaveGlifo, u32>,
-    ras_t: Trayecto,
-    ras_g: RasterGlifo,
+    /// Búfer reutilizable de diferencias de área para rasterización analítica directa de glifos.
+    ras_acc: Vec<f32>,
 }
 
 impl<'a> Fuentes<'a> {
@@ -116,11 +117,10 @@ impl<'a> Fuentes<'a> {
             por_nombre: HashMap::new(),
             ultima: None,
             lista_sello: 0,
-            clave_dir: (0, [0; 4], 0),
+            clave_dir: (0, [0; 4]),
             directo: Vec::new(),
             locales: HashMap::new(),
-            ras_t: Trayecto::new(),
-            ras_g: RasterGlifo::default(),
+            ras_acc: Vec::new(),
         }
     }
 
@@ -131,7 +131,7 @@ impl<'a> Fuentes<'a> {
             if self.lista_sello != 0 {
                 self.locales.clear();
                 self.directo.fill(NO_CACHEADO);
-                self.clave_dir = (0, [0; 4], 0);
+                self.clave_dir = (0, [0; 4]);
             }
             self.lista_sello = sello;
         }
@@ -651,6 +651,17 @@ impl Interprete<'_> {
         if estampable {
             self.fuentes.sincronizar_lista(self.destino.lista.sello);
         }
+        let base_lin_finita = base_f.a.is_finite()
+            && base_f.b.is_finite()
+            && base_f.c.is_finite()
+            && base_f.d.is_finite()
+            && base_f.a.abs().max(base_f.b.abs()).max(base_f.c.abs()).max(base_f.d.abs()) < 1e7;
+        let base_lin_q = [
+            (base_f.a * 64.0).round() as i32,
+            (base_f.b * 64.0).round() as i32,
+            (base_f.c * 64.0).round() as i32,
+            (base_f.d * 64.0).round() as i32,
+        ];
         let fid = f.id();
         let mut r = s;
         while !r.is_empty() {
@@ -679,39 +690,50 @@ impl Interprete<'_> {
                         m.b *= k;
                     }
                     let mut estampado = false;
-                    if estampable
-                        && m.es_finita()
-                        && m.a.abs().max(m.b.abs()).max(m.c.abs()).max(m.d.abs()) < 1e7
-                        && m.e.abs().max(m.f.abs()) < 1e7
-                    {
-                        let lin = [
-                            (m.a * 64.0).round() as i32,
-                            (m.b * 64.0).round() as i32,
-                            (m.c * 64.0).round() as i32,
-                            (m.d * 64.0).round() as i32,
-                        ];
+                    let lin_ok = if k == 1.0 {
+                        base_lin_finita
+                    } else {
+                        m.a.is_finite()
+                            && m.b.is_finite()
+                            && m.c.is_finite()
+                            && m.d.is_finite()
+                            && m.a.abs().max(m.b.abs()).max(m.c.abs()).max(m.d.abs()) < 1e7
+                    };
+                    if estampable && lin_ok && m.e.is_finite() && m.f.is_finite() && m.e.abs().max(m.f.abs()) < 1e7 {
+                        let lin = if k == 1.0 {
+                            base_lin_q
+                        } else {
+                            [
+                                (m.a * 64.0).round() as i32,
+                                (m.b * 64.0).round() as i32,
+                                base_lin_q[2],
+                                base_lin_q[3],
+                            ]
+                        };
+                        // Cuantización subpíxel 4×2 en todos los tamaños (mantiene posición y masa de tinta exactas).
                         let (qx, qy) = ((m.e * 4.0).round() as i64, (m.f * 2.0).round() as i64);
                         let (px_x, fx) = (qx.div_euclid(4) as i32, qx.rem_euclid(4) as u8);
                         let (px_y, fy) = (qy.div_euclid(2) as i32, qy.rem_euclid(2) as u8);
-                        let clave_dir = (fid, lin, fy);
+                        let sub = fx | (fy << 2);
+                        let clave_dir = (fid, lin);
                         let en_directo = g < 256;
                         if en_directo && self.fuentes.clave_dir != clave_dir {
                             if self.fuentes.directo.is_empty() {
-                                self.fuentes.directo = vec![NO_CACHEADO; 256 * 4];
+                                self.fuentes.directo = vec![NO_CACHEADO; 256 * 8];
                             } else {
                                 self.fuentes.directo.fill(NO_CACHEADO);
                             }
                             self.fuentes.clave_dir = clave_dir;
                         }
-                        let slot = (g as usize) * 4 + fx as usize;
+                        let slot = (g as usize) * 8 + sub as usize;
                         let mut idx = if en_directo {
                             self.fuentes.directo[slot]
                         } else {
-                            let ck = ClaveGlifo { fuente: fid, gid: g, lin, sub: fx | (fy << 2) };
+                            let ck = ClaveGlifo { fuente: fid, gid: g, lin, sub };
                             self.fuentes.locales.get(&ck).copied().unwrap_or(NO_CACHEADO)
                         };
                         if idx == NO_CACHEADO {
-                            let ck = ClaveGlifo { fuente: fid, gid: g, lin, sub: fx | (fy << 2) };
+                            let ck = ClaveGlifo { fuente: fid, gid: g, lin, sub };
                             idx = if let Some(&prev) = self.fuentes.locales.get(&ck) {
                                 prev
                             } else {
@@ -803,6 +825,7 @@ impl Interprete<'_> {
     }
 
     /// Busca en la caché compartida o rasteriza una sola vez el glifo en cobertura analítica `0..=255`.
+    #[allow(clippy::too_many_arguments)]
     fn obtener_o_rasterizar_glifo(
         &mut self,
         f: &Arc<Fuente>,
@@ -818,8 +841,7 @@ impl Interprete<'_> {
                 None => ResGlifo::Vacio,
             };
         }
-        let mut ras_t = std::mem::take(&mut self.fuentes.ras_t);
-        let mut ras_g = std::mem::take(&mut self.fuentes.ras_g);
+        let mut ras_acc = std::mem::take(&mut self.fuentes.ras_acc);
         let res = f.con_glifo(gid, |gl| {
             if gl.c.segs.is_empty() {
                 return ResGlifo::Vacio;
@@ -836,27 +858,28 @@ impl Interprete<'_> {
             let caja = Caja::new(x0, y0, x1, y1).por(&m_rel);
             let ox = caja.x0.floor() as i64;
             let oy = caja.y0.floor() as i64;
-            let w = caja.x1.ceil() as i64 - ox;
-            let h = caja.y1.ceil() as i64 - oy;
+            let w = (caja.x1.ceil() as i64).saturating_sub(ox);
+            let h = (caja.y1.ceil() as i64).saturating_sub(oy);
             if w <= 0 || h <= 0 {
                 return ResGlifo::Vacio;
             }
-            if w > TOPE_LADO_GLIFO || h > TOPE_LADO_GLIFO || ox.abs() > 30_000 || oy.abs() > 30_000 {
+            if w > TOPE_LADO_GLIFO || h > TOPE_LADO_GLIFO || ox.unsigned_abs() > 30_000 || oy.unsigned_abs() > 30_000 {
                 return ResGlifo::Grande;
             }
-            ras_t.vaciar();
             let m_ras = Matriz::new(m_rel.a, m_rel.b, m_rel.c, m_rel.d, m_rel.e - ox as f64, m_rel.f - oy as f64);
-            contornear(&mut ras_t, gl, &m_ras);
-            ras_t.terminar();
-            let v = gl.vueltas();
-            let vueltas = if v != 0 && m_rel.a * m_rel.d - m_rel.b * m_rel.c < 0.0 { -v } else { v };
-            let Some(cob) = ras_g.rasterizar(&ras_t, w as usize, h as usize, vueltas) else {
-                return ResGlifo::Vacio;
+            let cobertura = if gl.vueltas() != 0 {
+                rasterizar_segs_f32(&mut ras_acc, &gl.c.segs, &m_ras, w as usize, h as usize)
+            } else {
+                // Si dos contornos se pisan, sumar sus áreas contaría tinta dos veces.
+                let mut t = Trayecto::new();
+                contornear(&mut t, gl, &m_ras);
+                t.terminar();
+                raster::RasterGlifo::default().rasterizar(&t, w as usize, h as usize, 0)
             };
+            let Some(cob) = cobertura else { return ResGlifo::Vacio };
             ResGlifo::Mascara(Arc::new(GlifoRaster { ox: ox as i16, oy: oy as i16, ancho: w as u16, alto: h as u16, cob }))
         });
-        self.fuentes.ras_t = ras_t;
-        self.fuentes.ras_g = ras_g;
+        self.fuentes.ras_acc = ras_acc;
         let res = res.unwrap_or(ResGlifo::Vacio);
         match &res {
             ResGlifo::Mascara(m) => self.fuentes.cache().glifos.guardar(ck, Some(m.clone())),
@@ -899,5 +922,249 @@ impl Objetivo {
     fn avanzar(&mut self, x: f64, y: f64) {
         self.tm.e += x * self.tm.a + y * self.tm.c;
         self.tm.f += x * self.tm.b + y * self.tm.d;
+    }
+}
+
+/// Acumula el área con signo en coordenadas locales de un glifo sin solapamientos.
+fn rasterizar_segs_f32(acc: &mut Vec<f32>, segs: &[Seg], m: &Matriz, w: usize, h: usize) -> Option<Box<[u8]>> {
+    let stride = w + 1;
+    let tam = stride * h;
+    if acc.len() < tam {
+        acc.resize(tam, 0.0);
+    }
+    let buf = &mut acc[..tam];
+    buf.fill(0.0);
+
+    let (ma, mb, mc, md, me, mf) = (m.a as f32, m.b as f32, m.c as f32, m.d as f32, m.e as f32, m.f as f32);
+    let pt = |x: f64, y: f64| -> (f32, f32) {
+        let (xf, yf) = (x as f32, y as f32);
+        (ma * xf + mc * yf + me, mb * xf + md * yf + mf)
+    };
+    let mut abierto = false;
+    let (mut ix, mut iy) = (0.0f32, 0.0f32);
+    let (mut cx, mut cy) = (0.0f32, 0.0f32);
+
+    for seg in segs {
+        match *seg {
+            Seg::Mover([x, y]) => {
+                if abierto {
+                    arista_glifo(buf, w, h, cx, cy, ix, iy);
+                }
+                (ix, iy) = pt(x, y);
+                (cx, cy) = (ix, iy);
+                abierto = true;
+            }
+            Seg::Linea([x, y]) => {
+                let (nx, ny) = pt(x, y);
+                if abierto {
+                    arista_glifo(buf, w, h, cx, cy, nx, ny);
+                    (cx, cy) = (nx, ny);
+                } else {
+                    (ix, iy) = (nx, ny);
+                    (cx, cy) = (nx, ny);
+                    abierto = true;
+                }
+            }
+            Seg::Curva([x1, y1, x2, y2, x3, y3]) => {
+                let (p1x, p1y) = pt(x1, y1);
+                let (p2x, p2y) = pt(x2, y2);
+                let (p3x, p3y) = pt(x3, y3);
+                if !abierto {
+                    (ix, iy) = (p3x, p3y);
+                    (cx, cy) = (p3x, p3y);
+                    abierto = true;
+                    continue;
+                }
+                // Fórmula de Wang con corrección de flecha O(1/n^4), tolerancia 0,05 px en f32.
+                const TOL: f32 = 0.05;
+                const RECTA2: f32 = 0.01 * 0.01;
+                let (dx1, dy1) = (cx - 2.0 * p1x + p2x, cy - 2.0 * p1y + p2y);
+                let (dx2, dy2) = (p1x - 2.0 * p2x + p3x, p1y - 2.0 * p2y + p3y);
+                let m2 = (dx1 * dx1 + dy1 * dy1).max(dx2 * dx2 + dy2 * dy2);
+                if 0.5625 * m2 <= RECTA2 {
+                    arista_glifo(buf, w, h, cx, cy, p3x, p3y);
+                } else {
+                    let nf = (0.75 * m2.sqrt() / TOL).sqrt().ceil();
+                    let n = if nf.is_finite() { nf.clamp(2.0, 256.0) as usize } else { 1 };
+                    let inv = 1.0 / n as f32;
+                    let ax = -cx + 3.0 * (p1x - p2x) + p3x;
+                    let bx = 3.0 * (cx - 2.0 * p1x + p2x);
+                    let kx = 3.0 * (p1x - cx);
+                    let ay = -cy + 3.0 * (p1y - p2y) + p3y;
+                    let by = 3.0 * (cy - 2.0 * p1y + p2y);
+                    let ky = 3.0 * (p1y - cy);
+                    let k = 0.5 * inv * inv;
+                    let bx3 = bx * (1.0 / 3.0);
+                    let by3 = by * (1.0 / 3.0);
+                    let (mut qx, mut qy) = (cx, cy);
+                    for i in 1..n {
+                        let t = i as f32 * inv;
+                        let nx = ((ax * t + bx) * t + kx) * t + cx - (ax * t + bx3) * k;
+                        let ny = ((ay * t + by) * t + ky) * t + cy - (ay * t + by3) * k;
+                        arista_glifo(buf, w, h, qx, qy, nx, ny);
+                        (qx, qy) = (nx, ny);
+                    }
+                    arista_glifo(buf, w, h, qx, qy, p3x, p3y);
+                }
+                (cx, cy) = (p3x, p3y);
+            }
+        }
+    }
+    if abierto {
+        arista_glifo(buf, w, h, cx, cy, ix, iy);
+    }
+
+    let mut cob = vec![0u8; w * h];
+    let mut algun = 0u8;
+    for f in 0..h {
+        let fila = &buf[f * stride..f * stride + w];
+        let dst = &mut cob[f * w..(f + 1) * w];
+        let mut s = 0.0f32;
+        let mut or = 0u8;
+        for (&a, px) in fila.iter().zip(dst.iter_mut()) {
+            s += a;
+            let b = (s.abs().min(1.0) * 255.0 + 0.5) as u8;
+            *px = b;
+            or |= b;
+        }
+        algun |= or;
+    }
+    (algun != 0).then(|| cob.into_boxed_slice())
+}
+
+/// Acumula en `buf` (stride `w + 1`) el área con signo a la derecha del segmento `(x0, y0) -> (x1, y1)`.
+#[inline]
+fn arista_glifo(buf: &mut [f32], w: usize, h: usize, x0: f32, y0: f32, x1: f32, y1: f32) {
+    let (wf, hf) = (w as f32, h as f32);
+    let (mut x0, mut y0, mut x1, mut y1, dir) = if y0 < y1 {
+        (x0, y0, x1, y1, 1.0f32)
+    } else if y1 < y0 {
+        (x1, y1, x0, y0, -1.0f32)
+    } else {
+        return;
+    };
+    if y1 <= 0.0 || y0 >= hf {
+        return;
+    }
+    let stride = w + 1;
+    // Camino rápido sin división: el segmento cae entero dentro de una sola fila (muy frecuente en curvas aplanadas).
+    if y0 >= 0.0 && y1 <= hf {
+        let f = y0 as usize;
+        if y1 <= (f + 1) as f32 && f < h {
+            sumar_fila_glifo(&mut buf[f * stride..(f + 1) * stride], w, wf, x0, x1, (y1 - y0) * dir);
+            return;
+        }
+    }
+    let dx_dy = (x1 - x0) / (y1 - y0);
+    if y0 < 0.0 {
+        x0 -= y0 * dx_dy;
+        y0 = 0.0;
+    }
+    if y1 > hf {
+        x1 -= (y1 - hf) * dx_dy;
+        y1 = hf;
+    }
+    let ya = y0 as usize;
+    let yb = (y1.ceil() as usize).min(h);
+    let mut y = y0;
+    let mut x = x0;
+    for f in ya..yb {
+        let y_sig = y1.min((f + 1) as f32);
+        let x_sig = if y_sig == y1 { x1 } else { x0 + (y_sig - y0) * dx_dy };
+        let d = (y_sig - y) * dir;
+        sumar_fila_glifo(&mut buf[f * stride..(f + 1) * stride], w, wf, x, x_sig, d);
+        x = x_sig;
+        y = y_sig;
+    }
+}
+
+/// Igual que `raster::cobertura::sumar`, en `f32` y sin vector de rangos.
+#[inline]
+fn sumar_fila_glifo(fila: &mut [f32], w: usize, wf: f32, xa: f32, xb: f32, d: f32) {
+    let (mut l, mut h) = if xa <= xb { (xa, xb) } else { (xb, xa) };
+    if l >= wf {
+        return;
+    }
+    if h <= 0.0 {
+        fila[0] += d;
+        return;
+    }
+    let mut d = d;
+    if l < 0.0 {
+        let t = -l / (h - l);
+        fila[0] += d * t;
+        d *= 1.0 - t;
+        l = 0.0;
+    }
+    if h > wf {
+        d *= (wf - l) / (h - l);
+        h = wf;
+    }
+    let i = l as usize;
+    let j = h as usize;
+    if j <= i {
+        if i < w {
+            let frac = 0.5 * (l + h) - i as f32;
+            fila[i] += d * (1.0 - frac);
+            fila[i + 1] += d * frac;
+        }
+        return;
+    }
+    let s = d / (h - l);
+    let mut previo = 0.0f32;
+    let mut x = l;
+    let fin_c = j.min(w - 1);
+    for c in i..=fin_c {
+        let fin = h.min((c + 1) as f32);
+        if fin <= x && c > i {
+            break;
+        }
+        let t = (fin - x) * s;
+        let ya = (x - l) * s;
+        let area = ya + t * ((c + 1) as f32 - 0.5 * (x + fin));
+        fila[c] += area - previo;
+        previo = area;
+        x = fin;
+        if fin >= h {
+            fila[c + 1] += d - previo;
+            return;
+        }
+    }
+    fila[(fin_c + 1).min(w)] += d - previo;
+}
+
+#[cfg(test)]
+mod pruebas_glifo {
+    use super::*;
+    use raster::{Punto, RasterGlifo};
+
+    #[test]
+    fn raster_directo_coincide_con_escaner() {
+        let segs = vec![
+            Seg::Mover([0.1, 0.1]),
+            Seg::Curva([0.3, 0.9, 0.7, 0.9, 0.9, 0.1]),
+            Seg::Curva([0.7, 0.0, 0.3, 0.0, 0.1, 0.1]),
+        ];
+        for escala in [12.0, 48.0] {
+            let m = Matriz::new(escala, 0.0, 0.0, -escala, 1.25, escala + 1.5);
+            let w = (escala as usize) + 4;
+            let h = (escala as usize) + 4;
+            let mut acc = Vec::new();
+            let a = rasterizar_segs_f32(&mut acc, &segs, &m, w, h).expect("directo");
+            let mut t = Trayecto::new();
+            let p = |x: f64, y: f64| m.aplicar(Punto::new(x, y));
+            t.mover(p(0.1, 0.1));
+            t.curva(p(0.3, 0.9), p(0.7, 0.9), p(0.9, 0.1));
+            t.curva(p(0.7, 0.0), p(0.3, 0.0), p(0.1, 0.1));
+            t.cerrar();
+            t.terminar();
+            let mut rg = RasterGlifo::default();
+            let b = rg.rasterizar(&t, w, h, 0).expect("escaner");
+            let mut max_d = 0i32;
+            for (&x, &y) in a.iter().zip(b.iter()) {
+                max_d = max_d.max((x as i32 - y as i32).abs());
+            }
+            assert!(max_d <= 2, "escala={escala} max_d={max_d}");
+        }
     }
 }
