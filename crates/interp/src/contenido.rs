@@ -303,7 +303,7 @@ pub struct Interprete<'a> {
     /// Caché de `self.marcas.contains(&true)` para no recorrer `marcas` en cada operador.
     pub oculta: bool,
     pub avisos: Avisos,
-    /// Para parar detrás del próximo `Do` del contenido de la página.
+    /// Para reanudar el reparto después de una operación que requiere el intérprete completo.
     pub pausa: Pausa,
 }
 
@@ -311,6 +311,8 @@ pub struct Interprete<'a> {
 pub enum Pausa {
     No,
     Pedida,
+    /// Se ha elegido un patrón. Esperar a que se restaure el estado gráfico.
+    Patron,
     Ya,
 }
 
@@ -676,6 +678,9 @@ impl<'a> Interprete<'a> {
             let rgb = c.espacio.rgb(n);
             let p = p.clone();
             self.poner_patron(p.bytes(), rgb, trazo);
+            if self.pausa == Pausa::Pedida && self.nivel == 0 {
+                self.pausa = Pausa::Patron;
+            }
             return;
         }
         let k = c.espacio.componentes();
@@ -825,7 +830,7 @@ impl<'a> Interprete<'a> {
             b"W*" => self.recorte = Some(Regla::ParImpar),
             // Estado gráfico
             b"q" => self.guardar(),
-            b"Q" => self.restaurar()?,
+            b"Q" => self.cerrar_estado()?,
             b"cm" => {
                 if let Some([a, b, c, d, e, f]) = self.ops.ultimos() {
                     self.estado.ctm = self.estado.ctm.tras(&Matriz::new(a, b, c, d, e, f));
@@ -862,7 +867,7 @@ impl<'a> Interprete<'a> {
             b"SC" | b"SCN" => self.color_vigente(true),
             b"Do" => {
                 self.xobject()?;
-                if self.pausa == Pausa::Pedida && self.nivel == 0 {
+                if matches!(self.pausa, Pausa::Pedida | Pausa::Patron) && self.nivel == 0 {
                     self.pausa = Pausa::Ya;
                 }
             }
@@ -880,6 +885,14 @@ impl<'a> Interprete<'a> {
                 self.texto(op, !self.oculta)?;
             }
             _ => {} // BX/EX y operadores desconocidos: se ignoran
+        }
+        Ok(())
+    }
+
+    fn cerrar_estado(&mut self) -> Resultado<()> {
+        self.restaurar()?;
+        if self.pausa == Pausa::Patron && self.nivel == 0 && self.estado.relleno.patron.is_none() && self.estado.trazo.patron.is_none() {
+            self.pausa = Pausa::Ya;
         }
         Ok(())
     }
@@ -906,11 +919,11 @@ impl<'a> Interprete<'a> {
 
     /// Ejecuta un content stream hasta el final o hasta el primer error de sintaxis.
     pub fn ejecutar_lector<O: Origen>(&mut self, lector: Lector<O>) -> Resultado<O> {
-        self.ejecutar_hasta(lector).map(|r| r.0)
+        self.ejecutar_hasta(lector).map(Lector::soltar_origen)
     }
 
-    /// Lo mismo, y dice dónde ha parado si se había pedido una [`Pausa`].
-    pub fn ejecutar_hasta<O: Origen>(&mut self, lector: Lector<O>) -> Resultado<(O, u64)> {
+    /// Conserva la lectura adelantada para poder reanudar el reparto tras una [`Pausa`].
+    pub fn ejecutar_hasta<O: Origen>(&mut self, lector: Lector<O>) -> Resultado<Lector<O>> {
         let mut p = Parser::new(Lexer::new(lector), false);
         loop {
             if !p.hay_vista() {
@@ -970,8 +983,7 @@ impl<'a> Interprete<'a> {
             }
         }
         self.ops.limpiar();
-        let fin = p.lexer.lector.posicion();
-        Ok((p.lexer.lector.soltar_origen(), fin))
+        Ok(p.lexer.lector)
     }
 
     /// Una imagen en línea: su diccionario y sus datos crudos.
@@ -1184,7 +1196,13 @@ impl<'a> Interprete<'a> {
                             b'n' => self.pintar(None, false)?,
                             b'W' => self.recorte = Some(Regla::NoNulo),
                             b'q' => self.guardar(),
-                            b'Q' => self.restaurar()?,
+                            b'Q' => {
+                                self.cerrar_estado()?;
+                                if self.pausa == Pausa::Ya {
+                                    self.ops.limpiar();
+                                    return Ok(i + 1);
+                                }
+                            }
                             _ => self.ejecutar(&v[i..i + 1])?,
                         }
                     } else if n == 2 && !self.oculta {

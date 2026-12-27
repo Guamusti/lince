@@ -1032,22 +1032,32 @@ impl Interprete<'_> {
                 break;
             }
             if !self.ejecutar_trozos(&buf[..n], &mut corte, &mut path)? {
-                if !acabado || vueltas == 0 {
+                if vueltas == 0 {
                     break;
                 }
-                // Lo que ha parado los trozos suele ser un `Do`: en secuencia hasta el siguiente, y otra vez a trozos.
+                // Un formulario o un patrón al inicio no obliga a interpretar en serie el resto.
+                // Un operando puede cruzar el final de buf: el lector ha de ver también el origen.
                 vueltas -= 1;
                 self.unir(&mut path);
                 self.pausa = Pausa::Pedida;
-                let v = &buf[corte.pos..n];
-                let lector = Lector::con_capacidad(EnMemoria::new(v), corte.pos as u64, v.len() + 16);
-                let fin = self.ejecutar_hasta(lector)?.1;
+                let previo = Previo { datos: &buf[corte.pos..n], resto: &mut origen };
+                let lector = self.ejecutar_hasta(Lector::new(previo, corte.pos as u64))?;
                 let parado = std::mem::replace(&mut self.pausa, Pausa::No) == Pausa::Ya;
-                corte = Corte { pos: (fin as usize).min(n), abierto: false, actual: None };
                 if !parado {
-                    corte.pos = n;
-                    break;
+                    return Ok(origen);
                 }
+                // Previo entrega primero todo el prefijo. Si ya lo agotó, la última ventana
+                // puede contener bytes del origen que aún no ha consumido el intérprete.
+                let fin = lector.posicion();
+                let pos = if fin < n as u64 {
+                    fin as usize
+                } else {
+                    let pendientes = lector.ventana().to_vec();
+                    n = pendientes.len();
+                    buf = pendientes;
+                    0
+                };
+                corte = Corte { pos, abierto: false, actual: None };
                 if !self.trayecto.is_empty() || self.recorte.is_some() {
                     break;
                 }

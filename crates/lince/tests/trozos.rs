@@ -28,10 +28,14 @@ fn pdf(contenidos: &[&str]) -> Vec<u8> {
     let pags = p.reservar();
     let f = p.obj("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>");
     let form = p.flujo(" /Type /XObject /Subtype /Form /BBox [0 0 30 30]", b"0 1 0 rg 0 0 20 10 re f");
+    let patron = p.flujo(
+        " /Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 8 8] /XStep 8 /YStep 8 /Resources << >>",
+        b"1 0 0 rg 0 0 4 8 re f",
+    );
     let c: String = contenidos.iter().map(|c| format!("{} 0 R ", p.flujo_flate(c.as_bytes()))).collect();
     let oculta = p.obj("<< /Type /OCG /Name (oculta) >>");
     let pag = p.obj(format!(
-        "<< /Type /Page /Parent {pags} 0 R /MediaBox [0 0 {LADO} {LADO}] /Contents [{c}] /Resources << /Font << /F {f} 0 R >> /XObject << /X {form} 0 R >> /ExtGState << /G << /ca 0.5 /CA 0.25 /LW 3 >> >> /Properties << /O {oculta} 0 R >> >> >>"
+        "<< /Type /Page /Parent {pags} 0 R /MediaBox [0 0 {LADO} {LADO}] /Contents [{c}] /Resources << /Font << /F {f} 0 R >> /XObject << /X {form} 0 R >> /Pattern << /P1 {patron} 0 R >> /ExtGState << /G << /ca 0.5 /CA 0.25 /LW 3 >> >> /Properties << /O {oculta} 0 R >> >> >>"
     ));
     p.poner(pags, format!("<< /Type /Pages /Kids [{pag} 0 R] /Count 1 >>"));
     p.poner(
@@ -170,6 +174,19 @@ fn partido_entre_varios_contenidos() {
     let por = |c: char, n: usize| s[n..].find(c).map_or(n, |k| n + k + 1);
     let (a, b) = (por(' ', 400_000), por('\n', 1_100_000));
     iguales("tres trozos", &[&s[..a], &s[a..b], &s[b..]]);
+}
+
+#[test]
+fn reanudar_despues_de_patron_y_formulario() {
+    let inicio = "q 0 0 180 180 re W n q /Pattern cs /P1 scn 10 10 40 40 re f ";
+    let resto = "Q 0 0 1 rg 100 100 20 20 re f /X Do 50 50 20 20 re f Q\n";
+    let cola = "0.5 g 160 160 5 5 re f\n".repeat(4_000);
+    let esperado = iguales_tal_cual("patrón y formulario", &[inicio, resto, &cola]);
+    // El Q cae más allá del primer lote de 16 MiB. El lector secuencial ya habrá
+    // pedido al origen parte del dibujo que se va a repartir a continuación.
+    let largo = format!("{inicio}%{}\n{resto}", "a".repeat(17 << 20));
+    let obtenido = iguales_tal_cual("pausa tras leer del origen", &[&largo, &cola]);
+    assert_eq!(obtenido, esperado);
 }
 
 /// Una tubería que se para antes de pintar nada, porque lo que le llega no hay por dónde cortarlo, no puede perder lo
