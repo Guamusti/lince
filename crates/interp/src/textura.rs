@@ -76,30 +76,31 @@ impl Textura {
     }
 
     /// Transpone una textura de un solo nivel (para imágenes giradas 90°/270° ya reducidas a la rejilla de la página).
-    pub fn transponer(self) -> Textura {
+    pub fn transponer(self, reparto: Reparto) -> Textura {
+        // Cada tarea escribe filas completas de la salida y lee segmentos contiguos de la entrada.
+        // Limitar las filas abiertas a la vez evita saltar por toda la imagen en cada columna.
+        fn girar<T: Copy + Default + Send + Sync>(v: &[T], w: usize, h: usize, reparto: Reparto) -> Vec<T> {
+            const FILAS: usize = 32;
+            let mut sal = vec![T::default(); v.len()];
+            if w == 0 || h == 0 {
+                return sal;
+            }
+            por_trozos(&mut sal, FILAS * h, reparto, |k, filas| {
+                let x = k * FILAS;
+                let n = filas.len() / h;
+                for (y, src) in v.chunks_exact(w).enumerate() {
+                    for (dst, &p) in filas.chunks_exact_mut(h).zip(&src[x..x + n]) {
+                        dst[y] = p;
+                    }
+                }
+            });
+            sal
+        }
         let n = &self.niveles[0];
         let (w, h) = (n.ancho, n.alto);
         let t = match &n.t {
-            Texeles::Bytes(v) => {
-                let mut sal = vec![[0u8; 4]; w * h];
-                for y in 0..h {
-                    let src = &v[y * w..(y + 1) * w];
-                    for (x, &p) in src.iter().enumerate() {
-                        sal[x * h + y] = p;
-                    }
-                }
-                Texeles::Bytes(sal)
-            }
-            Texeles::Reales(v) => {
-                let mut sal = vec![[0.0; 4]; w * h];
-                for y in 0..h {
-                    let src = &v[y * w..(y + 1) * w];
-                    for (x, &p) in src.iter().enumerate() {
-                        sal[x * h + y] = p;
-                    }
-                }
-                Texeles::Reales(sal)
-            }
+            Texeles::Bytes(v) => Texeles::Bytes(girar(v, w, h, reparto)),
+            Texeles::Reales(v) => Texeles::Reales(girar(v, w, h, reparto)),
         };
         Textura::sola(h, w, t)
     }
@@ -961,6 +962,21 @@ impl Calada {
 #[cfg(test)]
 mod pruebas {
     use super::*;
+
+    #[test]
+    fn transponer_con_ultima_franja_parcial() {
+        let inverso = |n: usize, f: &(dyn Fn(usize) + Sync)| (0..n).rev().for_each(f);
+        for (w, h) in [(1, 3), (64, 501), (137, 255)] {
+            let v: Vec<_> = (0..w * h).map(|i| (i as u32).to_le_bytes()).collect();
+            let t = Textura::sola(w, h, Texeles::Bytes(v)).transponer(&inverso);
+            let n = &t.niveles[0];
+            assert_eq!((n.ancho, n.alto), (h, w));
+            let Texeles::Bytes(v) = &n.t else { panic!("esperaba bytes") };
+            for (i, &p) in v.iter().enumerate() {
+                assert_eq!(u32::from_le_bytes(p) as usize, (i % h) * w + i / h);
+            }
+        }
+    }
 
     #[test]
     fn bloque_recto_y_girado_coinciden_con_fila() {

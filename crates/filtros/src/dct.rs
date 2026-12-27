@@ -1135,16 +1135,17 @@ impl<O: Origen> Dct<O> {
         true
     }
 
-    /// Decodifica la siguiente fila (o tira paralela de filas) de MCU y la deja en `sal`.
-    fn siguiente(&mut self) {
+    /// Pinta una fila o tira de MCU directamente en el destino si cabe y devuelve los bytes escritos.
+    /// Si el lector pide menos, deja la tira completa en `sal` y la entrega por partes.
+    fn siguiente(&mut self, destino: &mut [u8]) -> usize {
         self.sal.clear();
         self.pos = 0;
-        let Some(j) = &mut self.j else { return };
+        let Some(j) = &mut self.j else { return 0 };
         let red = self.reduccion;
         let lado = 8usize >> red;
         let (mw, mh) = (j.ancho.div_ceil(8 * j.hmax), j.alto.div_ceil(8 * j.vmax));
         if self.fila >= mh {
-            return;
+            return 0;
         }
         let n = j.comps.len();
         let ycc = es_ycc(j, self.transforma);
@@ -1196,12 +1197,19 @@ impl<O: Origen> Dct<O> {
             let py_ini = (f_ini * fila_px).min(alto_sal);
             let py_fin = (f_fin * fila_px).min(alto_sal);
             let total_filas_px = py_fin - py_ini;
-            self.sal.resize(total_filas_px * paso_px, 0);
+            let total = total_filas_px * paso_px;
+            let directa = destino.len() >= total;
+            let salida = if directa {
+                &mut destino[..total]
+            } else {
+                self.sal.resize(total, 0);
+                &mut self.sal[..]
+            };
             if total_filas_px > 0 {
                 if num_filas >= 2 {
                     let por_grupo = num_filas.div_ceil(32).max(1);
                     let mut lotes: Vec<(usize, usize, Mutex<&mut [u8]>)> = Vec::new();
-                    let mut resto = self.sal.as_mut_slice();
+                    let mut resto = salida;
                     let mut df_ini = 0;
                     while df_ini < num_filas {
                         let df_fin = (df_ini + por_grupo).min(num_filas);
@@ -1233,11 +1241,11 @@ impl<O: Origen> Dct<O> {
                     if self.planos.len() != n {
                         self.planos = (0..n).map(|_| (Vec::new(), 0)).collect();
                     }
-                    pintar_fila_mcu(j, red, ycc, total_filas_px, &[], 0, &mut self.planos, &mut self.sal);
+                    pintar_fila_mcu(j, red, ycc, total_filas_px, &[], 0, &mut self.planos, salida);
                 }
             }
             self.fila = f_fin;
-            return;
+            return if directa { total } else { 0 };
         }
         if !j.progresivo {
             let d = std::mem::take(&mut j.d);
@@ -1278,10 +1286,17 @@ impl<O: Origen> Dct<O> {
         }
         let filas = fila_px.min(alto_sal.saturating_sub(self.fila * fila_px));
         let total = filas * paso_px;
-        self.sal.resize(total, 0);
+        let directa = destino.len() >= total;
+        let salida = if directa {
+            &mut destino[..total]
+        } else {
+            self.sal.resize(total, 0);
+            &mut self.sal[..]
+        };
         let fila_coef = if j.progresivo { self.fila } else { 0 };
-        pintar_fila_mcu(j, red, ycc, filas, &[], fila_coef, &mut self.planos, &mut self.sal);
+        pintar_fila_mcu(j, red, ycc, filas, &[], fila_coef, &mut self.planos, salida);
         self.fila += 1;
+        if directa { total } else { 0 }
     }
 }
 
@@ -1494,7 +1509,10 @@ impl<O: Origen> Origen for Dct<O> {
             self.abrir(o)?;
         }
         if self.pos == self.sal.len() {
-            self.siguiente();
+            let escritos = self.siguiente(buf);
+            if escritos != 0 {
+                return Ok(escritos);
+            }
         }
         let r = &self.sal[self.pos..];
         let n = r.len().min(buf.len());
@@ -1797,6 +1815,23 @@ mod tests {
             let mut dct_par = Dct::con_reparto(crate::EnMemoria::new(&d), None, red, Some(rep.clone()));
             let par = leer_todo(&mut dct_par, 1 << 22).expect("par");
             assert_eq!(seq, par, "sin DRI reduccion {red}");
+            // Un lector que ofrece la imagen completa evita la copia. Con lecturas diminutas
+            // la tira se conserva entre llamadas y debe producir exactamente los mismos bytes.
+            for tam in [37, seq.len()] {
+                let mut lector = Dct::con_reparto(crate::EnMemoria::new(&d), None, red, Some(rep.clone()));
+                let mut buf = vec![0x5a; tam + 1];
+                let mut n = 0;
+                loop {
+                    let k = lector.leer(&mut buf[..tam]).expect("leer JPEG");
+                    if k == 0 {
+                        break;
+                    }
+                    assert_eq!(&buf[..k], &seq[n..n + k]);
+                    assert_eq!(buf[tam], 0x5a);
+                    n += k;
+                }
+                assert_eq!(n, seq.len());
+            }
             if red <= 1 {
                 assert!(dct_par.reparte(), "esperaba tiras paralelas en reduccion {red}");
             }

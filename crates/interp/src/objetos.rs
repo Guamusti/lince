@@ -1168,7 +1168,7 @@ impl<'a> Interprete<'a> {
             };
             let Some(o) = abrir(self)? else { return Ok(None) };
             let t = en_alfa(info.reducir(o, &ex, &ey, self.reparto)?);
-            let t = if girado { t.transponer() } else { t };
+            let t = if girado { t.transponer(self.reparto) } else { t };
             return Ok(Some(Arc::new(Colocada::directa(Arc::new(t), Matriz::mover(-x, -y)))));
         }
         // Entera si es pequeña; si no (>= 512 Kpx), a unos dos texeles por píxel (y cacheable si se repite).

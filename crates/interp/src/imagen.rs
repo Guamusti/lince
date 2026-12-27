@@ -469,15 +469,17 @@ impl Imagen {
         let sin = || Error::new("sin memoria para la imagen");
         let celdas = ex.n.checked_mul(ey.n).filter(|&n| n <= TOPE_ENTERA).ok_or_else(sin)?;
         let por = self.por_fila();
-        let filas = (BLOQUE / por).clamp(1, self.alto);
-        let reservar_u8 = |n: usize| -> Resultado<Vec<u8>> {
-            let mut v = Vec::new();
-            v.try_reserve_exact(n).map_err(|_| sin())?;
-            v.resize(n, 0);
-            Ok(v)
+        // Si un RGB cabe en los dos bloques de la tubería, pedirlo entero. Así se puede
+        // repartir por filas de salida sin reservar además el acumulador de toda la página.
+        let filas = if self.clave.is_none() && matches!(self.conv, Conversion::Directa) && self.alto <= 2 * BLOQUE / por {
+            self.alto
+        } else {
+            (BLOQUE / por).clamp(1, self.alto)
         };
-        // Se pide sitio por adelantado para saber si lo hay; luego crece lo que pida cada lectura.
-        let (mut actual, otro) = (reservar_u8(filas * por)?, Vec::new());
+        let largo = filas * por;
+        let (mut actual, otro) = (Vec::new(), Vec::new());
+        actual.try_reserve_exact(largo).map_err(|_| sin())?;
+        actual.resize(largo, 0);
         // Lee detrás de lo que ya hay hasta tener una fila entera. Da cuánto queda, y si se ha acabado.
         let lee = |o: &mut Box<dyn Origen + Send>, b: &mut Vec<u8>, mut hay: usize| -> (usize, bool) {
             while hay < por {
@@ -1531,6 +1533,48 @@ mod pruebas {
         for (a, b) in got.iter().zip(&esp) {
             for k in 0..4 {
                 assert!((a[k] as i16 - b[k] as i16).abs() <= 1, "dif {a:?} vs {b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn rgb_entre_uno_y_dos_bloques_coincide_con_lecturas_parciales() {
+        struct PorPartes(Propio);
+        impl Origen for PorPartes {
+            fn leer(&mut self, buf: &mut [u8]) -> Result<usize, filtros::ErrorFiltro> {
+                self.0.leer(buf)
+            }
+            fn anexar(&mut self, buf: &mut Vec<u8>, n: usize, quiere: usize) -> Result<usize, filtros::ErrorFiltro> {
+                // Cortar dentro de una fila obliga a conservar su extremo para la siguiente lectura.
+                self.0.anexar(buf, n, quiere.min(65537))
+            }
+        }
+        let (w, h) = (1700, 1700);
+        let img = Imagen {
+            ancho: w,
+            alto: h,
+            bits: 8,
+            nc: 3,
+            espacio: Arc::new(Espacio::Rgb),
+            conv: Conversion::Directa,
+            clave: None,
+        };
+        let ex = Eje { n: 170, a: 0.1, b: 0.0 };
+        let ey = Eje { n: 170, a: -0.1, b: 170.0 };
+        let datos: Vec<_> = (0..w * h * 3).map(|i| (i / 51 + i % 3 * 73) as u8).collect();
+        let entero = img.reducir(Box::new(Propio::new(datos.clone())), &ex, &ey, &uno).expect("entero");
+        let parcial = img.reducir(Box::new(PorPartes(Propio::new(datos))), &ex, &ey, &uno).expect("parcial");
+        let (Texeles::Bytes(a), Texeles::Bytes(b)) = (&entero.niveles[0].t, &parcial.niveles[0].t) else {
+            panic!("esperaba bytes");
+        };
+        assert_eq!(a.len(), ex.n * ey.n);
+        assert_eq!(b.len(), a.len());
+        // Al sumar los pesos por partes cambia la agrupación de las operaciones en f32.
+        // Admitir el mismo redondeo que al comparar con la referencia por área.
+        for (i, (p, q)) in a.iter().zip(b).enumerate() {
+            assert_eq!((p[3], q[3]), (255, 255));
+            for k in 0..3 {
+                assert!(p[k].abs_diff(q[k]) <= 1, "píxel {i}: {p:?} frente a {q:?}");
             }
         }
     }
