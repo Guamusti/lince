@@ -649,7 +649,15 @@ impl Pieza {
 }
 
 /// Lee un paquete; `cab` son las cabeceras si van aparte. Da `false` si se acabaron los datos.
-fn paquete(n: &mut Nivel, p: usize, modo: u32, d: &[u8], pos: &mut usize, cab: &mut Option<(&[u8], usize)>) -> bool {
+fn paquete(
+    n: &mut Nivel,
+    p: usize,
+    modo: u32,
+    d: &[u8],
+    pos: &mut usize,
+    cab: &mut Option<(&[u8], usize)>,
+    trae: &mut Vec<(usize, usize, usize, usize)>,
+) -> bool {
     let capa = n.capas[p];
     n.capas[p] += 1;
     if d[*pos..].starts_with(&[0xff, 0x91]) {
@@ -664,7 +672,7 @@ fn paquete(n: &mut Nivel, p: usize, modo: u32, d: &[u8], pos: &mut usize, cab: &
     }
     let mut b = Bits { d: fuente, p: ini, b: 0, n: 0 };
     // Qué trozos trae: banda, bloque, segmento y bytes.
-    let mut trae = Vec::new();
+    trae.clear();
     if b.bit() == 1 {
         for (ib, banda) in n.bandas.iter_mut().enumerate() {
             let q = &mut banda.precintos[p];
@@ -740,7 +748,7 @@ fn paquete(n: &mut Nivel, p: usize, modo: u32, d: &[u8], pos: &mut usize, cab: &
     if cortado {
         return false;
     }
-    for (ib, ic, is, largo) in trae {
+    for &(ib, ic, is, largo) in trae.iter() {
         let hasta = pos.saturating_add(largo).min(d.len());
         if hasta > *pos {
             n.bandas[ib].precintos[p].bloques[ic].segmentos[is].datos.push((*pos, hasta));
@@ -751,17 +759,24 @@ fn paquete(n: &mut Nivel, p: usize, modo: u32, d: &[u8], pos: &mut usize, cab: &
 }
 
 /// Lee todos los paquetes de una tesela en el orden que toque.
-fn paquetes(ps: &mut [Pieza], t: &Tamano, a: &Ajustes, d: &[u8], cab: Option<&[u8]>, caja: [u32; 4]) {
+fn paquetes(ps: &mut [Pieza], t: &Tamano, a: &Ajustes, d: &[u8], cab: Option<&[u8]>, caja: [u32; 4], red: u32) {
     let todo = [Tramo { r0: 0, c0: 0, capas: a.capas, r1: 33, c1: u32::MAX, orden: a.orden }];
     let tramos = if a.tramos.is_empty() { &todo[..] } else { &a.tramos };
+    // En RLCP sin POC los niveles de resolución van de menor a mayor: basta leer hasta el último necesario.
+    let tope_r = if a.tramos.is_empty() && a.orden == 1 && red > 0 {
+        ps.iter().map(|p| p.niveles.len().saturating_sub(red as usize)).max().unwrap_or(0)
+    } else {
+        usize::MAX
+    };
     let mut pos = 0;
     let mut cab = cab.map(|c| (c, 0));
+    let mut trae = Vec::new();
     for tr in tramos {
         // Todos los precintos del tramo, ordenados por su clave: (clave, componente, nivel, precinto).
         let mut v: Vec<([u64; 5], usize, usize, usize)> = Vec::new();
         for (ic, p) in ps.iter().enumerate().take(tr.c1 as usize).skip(tr.c0 as usize) {
             let (c, e) = (&t.comps[ic], &a.estilos[ic].0);
-            for (ir, n) in p.niveles.iter().enumerate().take(tr.r1 as usize).skip(tr.r0 as usize) {
+            for (ir, n) in p.niveles.iter().enumerate().take((tr.r1 as usize).min(tope_r)).skip(tr.r0 as usize) {
                 let k = e.niveles - ir as u32;
                 let (px, py) = e.precintos[ir];
                 for q in 0..n.npx * n.npy {
@@ -790,7 +805,7 @@ fn paquetes(ps: &mut [Pieza], t: &Tamano, a: &Ajustes, d: &[u8], cab: Option<&[u
                 g.iter().all(|&(_, ic, ir, q)| {
                     let n = &mut ps[ic].niveles[ir];
                     // Puede haber salido ya en un tramo anterior.
-                    n.capas[q] > l || paquete(n, q, a.estilos[ic].0.modo, d, &mut pos, &mut cab)
+                    n.capas[q] > l || paquete(n, q, a.estilos[ic].0.modo, d, &mut pos, &mut cab, &mut trae)
                 })
             })
         };
@@ -898,7 +913,7 @@ enum Entropia<'a> {
     Cruda(Bits<'a>),
 }
 
-/// Memoria de trabajo para un bloque.
+/// Memoria de trabajo para un bloque y buffers temporales de síntesis reutilizados entre teselas.
 #[derive(Default)]
 struct Trabajo {
     w: usize,
@@ -908,6 +923,8 @@ struct Trabajo {
     /// El doble del valor absoluto, con la mitad del paso que falta por saber; el signo, arriba.
     v: Vec<u32>,
     datos: Vec<u8>,
+    tmp_i32: Vec<i32>,
+    tmp_f32: Vec<f32>,
 }
 
 const CTX_INICIO: [Ctx; 19] = {
@@ -919,9 +936,12 @@ const CTX_INICIO: [Ctx; 19] = {
 };
 
 impl Trabajo {
-    #[inline]
+    #[inline(always)]
     fn enciende(&mut self, i: usize, k: usize, neg: u32, uno: u32) {
         let (p, f) = (self.paso, &mut self.f);
+        if i < p + 1 || i + p + 1 >= f.len() {
+            return;
+        }
         let s = 1 + ((neg as u16) << SIGNO);
         f[i] |= SIG;
         f[i - 1] |= E * s;
@@ -935,65 +955,61 @@ impl Trabajo {
         self.v[k] = uno | uno >> 1 | neg << 31;
     }
 
-    #[inline]
+    #[inline(always)]
     fn signo(m: &mut Mq, cx: &mut [Ctx; 19], f: u16) -> u32 {
         let (c, x) = signo_de(f);
         m.bit(&mut cx[c]) as u32 ^ x
     }
 
-    fn significacion(&mut self, e: &mut Entropia, cx: &mut [Ctx; 19], tabla: &[u8; 256], uno: u32, causal: bool) {
-        let p = self.paso;
-        for y0 in (0..self.h).step_by(4) {
-            if y0 + 4 <= self.h {
+    fn significacion_mq<const CAUSAL: bool>(
+        &mut self,
+        m: &mut Mq,
+        cx: &mut [Ctx; 19],
+        tabla: &[u8; 256],
+        uno: u32,
+    ) {
+        let (w, h, p) = (self.w, self.h, self.paso);
+        for y0 in (0..h).step_by(4) {
+            if y0 + 4 <= h {
                 let base = (y0 + 1) * p + 1;
-                for x in 0..self.w {
+                let (i1_off, i2_off, i3_off) = (p, 2 * p, 3 * p);
+                for x in 0..w {
                     let i0 = base + x;
-                    let abajo = if causal { self.f[i0 + 3 * p] & !SUR } else { self.f[i0 + 3 * p] };
-                    // Si ningún píxel de la columna de 4 tiene vecinos significativos, ninguno se codifica aquí.
-                    if (self.f[i0] | self.f[i0 + p] | self.f[i0 + 2 * p] | abajo) & VECINOS == 0 {
+                    let f0 = self.f[i0];
+                    let f1 = self.f[i0 + i1_off];
+                    let f2 = self.f[i0 + i2_off];
+                    let f3 = if CAUSAL { self.f[i0 + i3_off] & !SUR } else { self.f[i0 + i3_off] };
+                    // Si ningún píxel de la columna tiene vecinos significativos o los 4 ya son significativos, se salta.
+                    if (f0 | f1 | f2 | f3) & VECINOS == 0 || (f0 & f1 & f2 & f3) & SIG != 0 {
                         continue;
                     }
                     for k in 0..4 {
-                        let y = y0 + k;
                         let i = i0 + k * p;
                         let mut f = self.f[i];
-                        if causal && k == 3 {
+                        if CAUSAL && k == 3 {
                             f &= !SUR;
                         }
                         if f & SIG != 0 || f & VECINOS == 0 {
                             continue;
                         }
-                        let neg = match e {
-                            Entropia::Mq(m) => {
-                                (m.bit(&mut cx[tabla[(f & VECINOS) as usize] as usize]) == 1).then(|| Self::signo(m, cx, f))
-                            }
-                            Entropia::Cruda(b) => (b.bit() == 1).then(|| b.bit()),
-                        };
-                        if let Some(neg) = neg {
-                            self.enciende(i, y * self.w + x, neg, uno);
+                        if m.bit(&mut cx[tabla[(f & VECINOS) as usize] as usize]) == 1 {
+                            let neg = Self::signo(m, cx, f);
+                            self.enciende(i, (y0 + k) * w + x, neg, uno);
                         }
                         self.f[i] |= VISTO;
                     }
                 }
             } else {
-                for x in 0..self.w {
-                    for y in y0..self.h {
+                for x in 0..w {
+                    for y in y0..h {
                         let i = (y + 1) * p + x + 1;
-                        let mut f = self.f[i];
-                        if causal && y == y0 + 3 {
-                            f &= !SUR;
-                        }
+                        let f = self.f[i];
                         if f & SIG != 0 || f & VECINOS == 0 {
                             continue;
                         }
-                        let neg = match e {
-                            Entropia::Mq(m) => {
-                                (m.bit(&mut cx[tabla[(f & VECINOS) as usize] as usize]) == 1).then(|| Self::signo(m, cx, f))
-                            }
-                            Entropia::Cruda(b) => (b.bit() == 1).then(|| b.bit()),
-                        };
-                        if let Some(neg) = neg {
-                            self.enciende(i, y * self.w + x, neg, uno);
+                        if m.bit(&mut cx[tabla[(f & VECINOS) as usize] as usize]) == 1 {
+                            let neg = Self::signo(m, cx, f);
+                            self.enciende(i, y * w + x, neg, uno);
                         }
                         self.f[i] |= VISTO;
                     }
@@ -1002,110 +1018,200 @@ impl Trabajo {
         }
     }
 
-    fn refinamiento(&mut self, e: &mut Entropia, cx: &mut [Ctx; 19], uno: u32, causal: bool) {
-        let p = self.paso;
-        for y0 in (0..self.h).step_by(4) {
-            if y0 + 4 <= self.h {
-                let base = (y0 + 1) * p + 1;
-                for x in 0..self.w {
-                    let i0 = base + x;
-                    if (self.f[i0] | self.f[i0 + p] | self.f[i0 + 2 * p] | self.f[i0 + 3 * p]) & SIG == 0 {
-                        continue;
-                    }
-                    for k in 0..4 {
-                        let y = y0 + k;
-                        let i = i0 + k * p;
-                        let mut f = self.f[i];
-                        if f & (SIG | VISTO) != SIG {
-                            continue;
-                        }
-                        if causal && k == 3 {
-                            f &= !SUR;
-                        }
-                        let b = match e {
-                            Entropia::Mq(m) => {
-                                let c = if f & REFINADO != 0 { 16 } else { 14 + (f & VECINOS != 0) as usize };
-                                m.bit(&mut cx[c]) as u32
-                            }
-                            Entropia::Cruda(b) => b.bit(),
-                        };
-                        let v = &mut self.v[y * self.w + x];
-                        *v = if b == 1 { *v + (uno >> 1) } else { *v - (uno >> 1) };
-                        self.f[i] |= REFINADO;
-                    }
-                }
-            } else {
-                for x in 0..self.w {
-                    for y in y0..self.h {
-                        let i = (y + 1) * p + x + 1;
-                        let mut f = self.f[i];
-                        if f & (SIG | VISTO) != SIG {
-                            continue;
-                        }
-                        if causal && y == y0 + 3 {
-                            f &= !SUR;
-                        }
-                        let b = match e {
-                            Entropia::Mq(m) => {
-                                let c = if f & REFINADO != 0 { 16 } else { 14 + (f & VECINOS != 0) as usize };
-                                m.bit(&mut cx[c]) as u32
-                            }
-                            Entropia::Cruda(b) => b.bit(),
-                        };
-                        let v = &mut self.v[y * self.w + x];
-                        *v = if b == 1 { *v + (uno >> 1) } else { *v - (uno >> 1) };
-                        self.f[i] |= REFINADO;
-                    }
-                }
-            }
-        }
-    }
-
-    fn limpieza(&mut self, m: &mut Mq, cx: &mut [Ctx; 19], tabla: &[u8; 256], uno: u32, causal: bool) {
-        for y0 in (0..self.h).step_by(4) {
-            for x in 0..self.w {
-                let mut y = y0;
-                let mut ya = false;
-                if y0 + 4 <= self.h {
-                    let i = (y0 + 1) * self.paso + x + 1;
-                    let p = self.paso;
-                    let abajo = if causal { self.f[i + 3 * p] & !SUR } else { self.f[i + 3 * p] };
-                    if (self.f[i] | self.f[i + p] | self.f[i + 2 * p] | abajo) & (VECINOS | SIG | VISTO) == 0 {
-                        // Los cuatro sin nada alrededor: van juntos.
-                        if m.bit(&mut cx[17]) == 0 {
-                            continue;
-                        }
-                        y += (m.bit(&mut cx[18]) as usize) << 1;
-                        y += m.bit(&mut cx[18]) as usize;
-                        ya = true;
-                    }
-                }
-                while y < (y0 + 4).min(self.h) {
-                    let i = (y + 1) * self.paso + x + 1;
+    fn significacion_cruda(&mut self, b: &mut Bits, uno: u32, causal: bool) {
+        let (w, h, p) = (self.w, self.h, self.paso);
+        for y0 in (0..h).step_by(4) {
+            for x in 0..w {
+                for y in y0..(y0 + 4).min(h) {
+                    let i = (y + 1) * p + x + 1;
                     let mut f = self.f[i];
                     if causal && y == y0 + 3 {
                         f &= !SUR;
                     }
-                    if f & (SIG | VISTO) == 0
-                        && (std::mem::take(&mut ya) || m.bit(&mut cx[tabla[(f & VECINOS) as usize] as usize]) == 1)
-                    {
-                        let neg = Self::signo(m, cx, f);
-                        self.enciende(i, y * self.w + x, neg, uno);
+                    if f & SIG != 0 || f & VECINOS == 0 {
+                        continue;
                     }
-                    y += 1;
+                    if b.bit() == 1 {
+                        let neg = b.bit();
+                        self.enciende(i, y * w + x, neg, uno);
+                    }
+                    self.f[i] |= VISTO;
                 }
             }
         }
-        self.f.iter_mut().for_each(|f| *f &= !VISTO);
+    }
+
+    fn refinamiento_mq<const CAUSAL: bool>(&mut self, m: &mut Mq, cx: &mut [Ctx; 19], uno: u32) {
+        let (w, h, p) = (self.w, self.h, self.paso);
+        let medio = uno >> 1;
+        for y0 in (0..h).step_by(4) {
+            if y0 + 4 <= h {
+                let base = (y0 + 1) * p + 1;
+                let (i1_off, i2_off, i3_off) = (p, 2 * p, 3 * p);
+                for x in 0..w {
+                    let i0 = base + x;
+                    if (self.f[i0] | self.f[i0 + i1_off] | self.f[i0 + i2_off] | self.f[i0 + i3_off]) & SIG == 0 {
+                        continue;
+                    }
+                    for k in 0..4 {
+                        let i = i0 + k * p;
+                        let mut f = self.f[i];
+                        if f & (SIG | VISTO) != SIG {
+                            continue;
+                        }
+                        if CAUSAL && k == 3 {
+                            f &= !SUR;
+                        }
+                        let c = if f & REFINADO != 0 { 16 } else { 14 + (f & VECINOS != 0) as usize };
+                        let bit = m.bit(&mut cx[c]);
+                        let v = &mut self.v[(y0 + k) * w + x];
+                        *v = if bit == 1 { *v + medio } else { *v - medio };
+                        self.f[i] |= REFINADO;
+                    }
+                }
+            } else {
+                for x in 0..w {
+                    for y in y0..h {
+                        let i = (y + 1) * p + x + 1;
+                        let f = self.f[i];
+                        if f & (SIG | VISTO) != SIG {
+                            continue;
+                        }
+                        let c = if f & REFINADO != 0 { 16 } else { 14 + (f & VECINOS != 0) as usize };
+                        let bit = m.bit(&mut cx[c]);
+                        let v = &mut self.v[y * w + x];
+                        *v = if bit == 1 { *v + medio } else { *v - medio };
+                        self.f[i] |= REFINADO;
+                    }
+                }
+            }
+        }
+    }
+
+    fn refinamiento_cruda(&mut self, b: &mut Bits, uno: u32) {
+        let (w, h, p) = (self.w, self.h, self.paso);
+        let medio = uno >> 1;
+        for y0 in (0..h).step_by(4) {
+            for x in 0..w {
+                for y in y0..(y0 + 4).min(h) {
+                    let i = (y + 1) * p + x + 1;
+                    let f = self.f[i];
+                    if f & (SIG | VISTO) != SIG {
+                        continue;
+                    }
+                    let v = &mut self.v[y * w + x];
+                    *v = if b.bit() == 1 { *v + medio } else { *v - medio };
+                    self.f[i] |= REFINADO;
+                }
+            }
+        }
+    }
+
+    fn limpieza<const CAUSAL: bool>(
+        &mut self,
+        m: &mut Mq,
+        cx: &mut [Ctx; 19],
+        tabla: &[u8; 256],
+        uno: u32,
+    ) {
+        let (w, h, p) = (self.w, self.h, self.paso);
+        let (i1_off, i2_off, i3_off) = (p, 2 * p, 3 * p);
+        for y0 in (0..h).step_by(4) {
+            if y0 + 4 <= h {
+                let base = (y0 + 1) * p + 1;
+                let mut x = 0;
+                while x < w {
+                    let i0 = base + x;
+                    let abajo = if CAUSAL { self.f[i0 + i3_off] & !SUR } else { self.f[i0 + i3_off] };
+                    if (self.f[i0] | self.f[i0 + i1_off] | self.f[i0 + i2_off] | abajo) & (VECINOS | SIG | VISTO) == 0 {
+                        // Cuenta columnas seguidas sin vecinos ni marcas y las salta en O(1) con MQ.
+                        let mut run = 1;
+                        while x + run < w {
+                            let j = base + x + run;
+                            let ab = if CAUSAL { self.f[j + i3_off] & !SUR } else { self.f[j + i3_off] };
+                            if (self.f[j] | self.f[j + i1_off] | self.f[j + i2_off] | ab) & (VECINOS | SIG | VISTO) != 0 {
+                                break;
+                            }
+                            run += 1;
+                        }
+                        let saltados = m.saltar_ceros(&mut cx[17], run);
+                        x += saltados;
+                        if saltados == run {
+                            continue;
+                        }
+                        if m.bit(&mut cx[17]) == 0 {
+                            x += 1;
+                            continue;
+                        }
+                        let mut k = ((m.bit(&mut cx[18]) as usize) << 1) | (m.bit(&mut cx[18]) as usize);
+                        let i0 = base + x;
+                        let mut ya = true;
+                        while k < 4 {
+                            let i = i0 + k * p;
+                            let mut f = self.f[i];
+                            if CAUSAL && k == 3 {
+                                f &= !SUR;
+                            }
+                            if f & (SIG | VISTO) != 0 {
+                                if f & VISTO != 0 {
+                                    self.f[i] &= !VISTO;
+                                }
+                            } else if std::mem::take(&mut ya)
+                                || m.bit(&mut cx[tabla[(f & VECINOS) as usize] as usize]) == 1
+                            {
+                                let neg = Self::signo(m, cx, f);
+                                self.enciende(i, (y0 + k) * w + x, neg, uno);
+                            }
+                            k += 1;
+                        }
+                        x += 1;
+                        continue;
+                    }
+                    for k in 0..4 {
+                        let i = i0 + k * p;
+                        let mut f = self.f[i];
+                        if CAUSAL && k == 3 {
+                            f &= !SUR;
+                        }
+                        if f & (SIG | VISTO) != 0 {
+                            if f & VISTO != 0 {
+                                self.f[i] &= !VISTO;
+                            }
+                        } else if m.bit(&mut cx[tabla[(f & VECINOS) as usize] as usize]) == 1 {
+                            let neg = Self::signo(m, cx, f);
+                            self.enciende(i, (y0 + k) * w + x, neg, uno);
+                        }
+                    }
+                    x += 1;
+                }
+            } else {
+                for x in 0..w {
+                    for y in y0..h {
+                        let i = (y + 1) * p + x + 1;
+                        let f = self.f[i];
+                        if f & (SIG | VISTO) != 0 {
+                            if f & VISTO != 0 {
+                                self.f[i] &= !VISTO;
+                            }
+                        } else if m.bit(&mut cx[tabla[(f & VECINOS) as usize] as usize]) == 1 {
+                            let neg = Self::signo(m, cx, f);
+                            self.enciende(i, y * w + x, neg, uno);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn bloque(&mut self, c: &Bloque, b: &Banda, modo: u32, d: &[u8]) {
         (self.w, self.h) = ((c.x1 - c.x0) as usize, (c.y1 - c.y0) as usize);
         self.paso = self.w + 2;
+        let nf = self.paso * (self.h + 2);
         self.f.clear();
-        self.f.resize(self.paso * (self.h + 2), 0);
+        self.f.resize(nf, 0);
+        let nv = self.w * self.h;
         self.v.clear();
-        self.v.resize(self.w * self.h, 0);
+        self.v.resize(nv, 0);
         // Un plano que no cabe en 32 bits no puede venir de una imagen de verdad.
         let Some(alto) = b.planos.checked_sub(c.ceros + 1).filter(|&p| p < 30) else { return };
         let mut cx = CTX_INICIO;
@@ -1135,10 +1241,28 @@ impl Trabajo {
                     let Some(plano) = alto.checked_sub(t.div_ceil(3)) else { break };
                     let uno = 2u32 << plano;
                     match ((t + 2) % 3, &mut e) {
-                        (0, e) => self.significacion(e, &mut cx, tabla, uno, causal),
-                        (1, e) => self.refinamiento(e, &mut cx, uno, causal),
+                        (0, Entropia::Mq(m)) => {
+                            if causal {
+                                self.significacion_mq::<true>(m, &mut cx, tabla, uno);
+                            } else {
+                                self.significacion_mq::<false>(m, &mut cx, tabla, uno);
+                            }
+                        }
+                        (0, Entropia::Cruda(b)) => self.significacion_cruda(b, uno, causal),
+                        (1, Entropia::Mq(m)) => {
+                            if causal {
+                                self.refinamiento_mq::<true>(m, &mut cx, uno);
+                            } else {
+                                self.refinamiento_mq::<false>(m, &mut cx, uno);
+                            }
+                        }
+                        (1, Entropia::Cruda(b)) => self.refinamiento_cruda(b, uno),
                         (_, Entropia::Mq(m)) => {
-                            self.limpieza(m, &mut cx, tabla, uno, causal);
+                            if causal {
+                                self.limpieza::<true>(m, &mut cx, tabla, uno);
+                            } else {
+                                self.limpieza::<false>(m, &mut cx, tabla, uno);
+                            }
                             if modo & 32 != 0 {
                                 // Símbolo de segmentación: 1010.
                                 (0..4).for_each(|_| _ = m.bit(&mut cx[18]));
@@ -1228,8 +1352,8 @@ fn vecinos(i: usize, k: usize, n: usize) -> (usize, usize) {
     (a.or(b).unwrap_or(0), b.or(a).unwrap_or(0))
 }
 
-/// Columnas que se tratan a la vez en vertical, para no salir de la caché.
-const COLUMNAS: usize = 64;
+/// Columnas que se tratan a la vez en vertical, para no salir de la caché L1.
+const COLUMNAS: usize = 32;
 
 /// Deshace un nivel: el plano trae juntas las bajas y las altas, y queda con las muestras en su sitio.
 fn sintesis<T: Muestra + Send + Sync>(v: &mut [T], ancho: usize, n: &Nivel, tmp: &mut Vec<T>, repartir: Option<&Repartir>) {
@@ -1239,7 +1363,7 @@ fn sintesis<T: Muestra + Send + Sync>(v: &mut [T], ancho: usize, n: &Nivel, tmp:
     }
     let (ix, iy) = ((n.x0 & 1) as usize, (n.y0 & 1) as usize);
     let bajas = (w + 1 - ix) / 2;
-    let horiz_fila = |f: &mut [T], tmp: &mut Vec<T>| {
+    let horiz_fila = |f: &mut [T], tmp: &mut [T]| {
         let f = &mut f[..w];
         if w == 1 {
             if ix == 1 {
@@ -1267,8 +1391,12 @@ fn sintesis<T: Muestra + Send + Sync>(v: &mut [T], ancho: usize, n: &Nivel, tmp:
                 T::elevar(&mut d[ini..fin], &o[x..x + m], &o[x + 1..x + 1 + m], k);
             }
         }
-        l.iter().enumerate().for_each(|(i, &x)| tmp[2 * i + ix] = x);
-        a.iter().enumerate().for_each(|(i, &x)| tmp[2 * i + 1 - ix] = x);
+        for (i, &x) in l.iter().enumerate() {
+            tmp[2 * i + ix] = x;
+        }
+        for (i, &x) in a.iter().enumerate() {
+            tmp[2 * i + 1 - ix] = x;
+        }
         f.copy_from_slice(&tmp[..w]);
     };
     let paralelo = repartir.filter(|_| w.saturating_mul(h) >= 256 * 1024 && h >= 64);
@@ -1283,8 +1411,9 @@ fn sintesis<T: Muestra + Send + Sync>(v: &mut [T], ancho: usize, n: &Nivel, tmp:
             }
         });
     } else {
-        tmp.clear();
-        tmp.resize(w.max(h * w.min(COLUMNAS)), T::default());
+        if tmp.len() < w {
+            tmp.resize(w, T::default());
+        }
         for f in v.chunks_mut(ancho).take(h) {
             horiz_fila(f, tmp);
         }
@@ -1306,7 +1435,7 @@ fn sintesis<T: Muestra + Send + Sync>(v: &mut [T], ancho: usize, n: &Nivel, tmp:
             for y in ((altas as usize ^ iy)..h).step_by(2) {
                 let (antes, r) = t.split_at_mut(y * c);
                 let (d, despues) = r.split_at_mut(c);
-                let a = y.checked_sub(1).map(|y| &antes[y * c..]);
+                let a = y.checked_sub(1).map(|y| &antes[y * c..][..c]);
                 let b = (y + 1 < h).then(|| &despues[..c]);
                 if let (Some(a), Some(b)) = (a.or(b), b.or(a)) {
                     T::elevar(d, a, b, k);
@@ -1341,8 +1470,10 @@ fn sintesis<T: Muestra + Send + Sync>(v: &mut [T], ancho: usize, n: &Nivel, tmp:
         }
         return;
     }
-    tmp.clear();
-    tmp.resize(h * w.min(COLUMNAS), T::default());
+    let necesario = h * w.min(COLUMNAS);
+    if tmp.len() < necesario {
+        tmp.resize(necesario, T::default());
+    }
     for x0 in (0..w).step_by(COLUMNAS) {
         let c = COLUMNAS.min(w - x0);
         // Cada fila a su sitio definitivo.
@@ -1359,20 +1490,28 @@ fn sintesis<T: Muestra + Send + Sync>(v: &mut [T], ancho: usize, n: &Nivel, tmp:
 }
 
 /// Un componente de una tesela, reconstruido con los niveles que se dan.
+/// Devuelve `None` si ningún bloque tiene pasadas (el plano es entero cero).
 fn plano<T: Muestra + Send + Sync>(
     niveles: &[Nivel],
     e: &Estilo,
     roi: u32,
     d: &[u8],
     tr: &mut Trabajo,
+    tmp: &mut Vec<T>,
     repartir: Option<&Repartir>,
-) -> Vec<T> {
+) -> Option<Vec<T>> {
     let (w, h) = niveles.last().map_or((0, 0), |n| ((n.x1 - n.x0) as usize, (n.y1 - n.y0) as usize));
-    let mut v = vec![T::default(); w * h];
-    if v.is_empty() {
-        return v;
+    if w == 0 || h == 0 {
+        return None;
     }
-    let mut tmp = Vec::new();
+    let alguno = niveles
+        .iter()
+        .any(|n| n.bandas.iter().any(|b| b.precintos.iter().any(|q| q.bloques.iter().any(|c| c.pasadas > 0))));
+    if !alguno {
+        return None;
+    }
+    let mut v = vec![T::default(); w * h];
+    let mut hay_datos = false;
     for (r, n) in niveles.iter().enumerate() {
         if let Some(rep) = repartir {
             let lista: Vec<(&Banda, &Bloque)> = n
@@ -1380,7 +1519,12 @@ fn plano<T: Muestra + Send + Sync>(
                 .iter()
                 .flat_map(|b| b.precintos.iter().flat_map(move |q| q.bloques.iter().filter(|c| c.pasadas > 0).map(move |c| (b, c))))
                 .collect();
-            if lista.len() >= 4 {
+            let trabajo_cb: usize = lista
+                .iter()
+                .map(|(_, c)| (c.x1 - c.x0) as usize * (c.y1 - c.y0) as usize * c.pasadas as usize)
+                .sum();
+            if lista.len() >= 4 && trabajo_cb >= 256 * 1024 {
+                hay_datos = true;
                 let bolsa: Mutex<Vec<Trabajo>> = Mutex::new(Vec::new());
                 let salidas: Vec<Mutex<Vec<u32>>> = (0..lista.len()).map(|_| Mutex::new(Vec::new())).collect();
                 rep(lista.len(), &|k| {
@@ -1412,13 +1556,14 @@ fn plano<T: Muestra + Send + Sync>(
                     res.clear();
                 }
                 if r > 0 {
-                    sintesis(&mut v, w, n, &mut tmp, repartir);
+                    sintesis(&mut v, w, n, tmp, repartir);
                 }
                 continue;
             }
         }
         for b in &n.bandas {
             for c in b.precintos.iter().flat_map(|q| &q.bloques).filter(|c| c.pasadas > 0) {
+                hay_datos = true;
                 tr.bloque(c, b, e.modo, d);
                 let x = b.ox + (c.x0 - b.x0) as usize;
                 let y = b.oy + (c.y0 - b.y0) as usize;
@@ -1433,14 +1578,15 @@ fn plano<T: Muestra + Send + Sync>(
                 }
             }
         }
-        if r > 0 {
-            sintesis(&mut v, w, n, &mut tmp, repartir);
+        if r > 0 && hay_datos {
+            sintesis(&mut v, w, n, tmp, repartir);
         }
     }
-    v
+    Some(v)
 }
 
 enum Plano {
+    Cero(usize),
     Entero(Vec<i32>),
     Real(Vec<f32>),
 }
@@ -1456,12 +1602,23 @@ struct Tesela<'a> {
     aparte: bool,
 }
 
+enum Planos {
+    U8(Vec<Vec<u8>>),
+    U16(Vec<Vec<u16>>),
+}
+
 struct Imagen {
     t: Tamano,
     /// Niveles de resolución que se dejan sin decodificar.
     red: u32,
-    /// Muestras de cada componente, sin signo y con 16 bits como mucho.
-    planos: Vec<Vec<u16>>,
+    /// Muestras de cada componente, sin signo (u8 si todos los componentes caben en 8 bits).
+    planos: Planos,
+}
+
+enum DatosTesela {
+    Constante(u16),
+    U8(Vec<u8>),
+    U16(Vec<u16>),
 }
 
 struct SalidaTesela {
@@ -1470,7 +1627,7 @@ struct SalidaTesela {
     y0: usize,
     ancho: usize,
     alto: usize,
-    datos: Vec<u16>,
+    datos: DatosTesela,
 }
 
 fn lado_de(t: &Tamano, red: u32, c: usize) -> (u32, u32, usize, usize) {
@@ -1483,11 +1640,11 @@ fn lado_de(t: &Tamano, red: u32, c: usize) -> (u32, u32, usize, usize) {
 fn decodificar_tesela(
     t: &Tamano,
     red: u32,
-    i: u32,
-    j: u32,
+    (i, j): (u32, u32),
     te: &Tesela,
     tr: &mut Trabajo,
     rep_bloques: Option<&Repartir>,
+    en_u8: bool,
 ) -> R<Vec<SalidaTesela>> {
     let corte = |o: u32, l: u32, i: u32, a: u32, b: u32| {
         let ini = o as u64 + l as u64 * i as u64;
@@ -1512,21 +1669,41 @@ fn decodificar_tesela(
         unido = te.datos.concat();
         &unido
     };
-    paquetes(&mut ps, t, a, datos, te.aparte.then_some(&te.cabeceras), caja);
-    let mut v: Vec<Plano> = Vec::new();
+    paquetes(&mut ps, t, a, datos, te.aparte.then_some(&te.cabeceras), caja, red);
+    let mut v: Vec<Plano> = Vec::with_capacity(ps.len());
     for (c, p) in ps.iter().enumerate() {
         let e = &a.estilos[c].0;
         // Con menos niveles que los demás se queda en lo mínimo, y el hueco sin pintar.
         let n = &p.niveles[..p.niveles.len().saturating_sub(red as usize)];
-        v.push(if e.reversible {
-            Plano::Entero(plano(n, e, a.roi[c], datos, tr, rep_bloques))
+        let muestras = n.last().map_or(0, |n| (n.x1 - n.x0) as usize * (n.y1 - n.y0) as usize);
+        if e.reversible {
+            let mut tmp = std::mem::take(&mut tr.tmp_i32);
+            let res = plano(n, e, a.roi[c], datos, tr, &mut tmp, rep_bloques);
+            tr.tmp_i32 = tmp;
+            v.push(match res {
+                Some(b) => Plano::Entero(b),
+                None => Plano::Cero(muestras),
+            });
         } else {
-            Plano::Real(plano(n, e, a.roi[c], datos, tr, rep_bloques))
-        });
+            let mut tmp = std::mem::take(&mut tr.tmp_f32);
+            let res = plano(n, e, a.roi[c], datos, tr, &mut tmp, rep_bloques);
+            tr.tmp_f32 = tmp;
+            v.push(match res {
+                Some(b) => Plano::Real(b),
+                None => Plano::Cero(muestras),
+            });
+        }
     }
     if a.mezcla
         && let [x, y, z, ..] = &mut v[..]
+        && !matches!((&*x, &*y, &*z), (Plano::Cero(_), Plano::Cero(_), Plano::Cero(_)))
     {
+        let rev = a.estilos[0].0.reversible;
+        for p in [&mut *x, &mut *y, &mut *z] {
+            if let Plano::Cero(m) = *p {
+                *p = if rev { Plano::Entero(vec![0; m]) } else { Plano::Real(vec![0.0; m]) };
+            }
+        }
         desmezclar(x, y, z, rep_bloques);
     }
     let mut salidas = Vec::with_capacity(ps.len());
@@ -1542,26 +1719,47 @@ fn decodificar_tesela(
         if alto == 0 {
             continue;
         }
-        let mut out = vec![0u16; ancho * alto];
-        match &v {
-            Plano::Entero(v) => out
-                .iter_mut()
-                .zip(v)
-                .for_each(|(d, &v)| *d = ((v as i64 + medio).clamp(0, max) >> baja) as u16),
+        let datos = match &v {
+            Plano::Cero(_) => DatosTesela::Constante((medio.clamp(0, max) >> baja) as u16),
+            Plano::Entero(v) if en_u8 => {
+                let (medio, max) = (medio as i32, max as i32);
+                let mut out = vec![0u8; ancho * alto];
+                out.iter_mut()
+                    .zip(v)
+                    .for_each(|(d, &v)| *d = (v.saturating_add(medio).clamp(0, max)) as u8);
+                DatosTesela::U8(out)
+            }
+            Plano::Real(v) if en_u8 => {
+                let (medio, max) = (medio as f32 + 0.5, max as f32);
+                let mut out = vec![0u8; ancho * alto];
+                out.iter_mut()
+                    .zip(v)
+                    .for_each(|(d, &v)| *d = (v + medio).clamp(0.0, max) as u8);
+                DatosTesela::U8(out)
+            }
+            Plano::Entero(v) => {
+                let mut out = vec![0u16; ancho * alto];
+                out.iter_mut()
+                    .zip(v)
+                    .for_each(|(d, &v)| *d = ((v as i64 + medio).clamp(0, max) >> baja) as u16);
+                DatosTesela::U16(out)
+            }
             Plano::Real(v) => {
                 let (medio, max) = (medio as f32 + 0.5, max as f32);
+                let mut out = vec![0u16; ancho * alto];
                 out.iter_mut()
                     .zip(v)
                     .for_each(|(d, &v)| *d = ((v + medio).clamp(0.0, max) as i64 >> baja) as u16);
+                DatosTesela::U16(out)
             }
-        }
+        };
         salidas.push(SalidaTesela {
             comp: c,
             x0: (p.x0 - cx) as usize,
             y0: (p.y0 - cy) as usize,
             ancho,
             alto,
-            datos: out,
+            datos,
         });
     }
     Ok(salidas)
@@ -1576,9 +1774,41 @@ impl Imagen {
     fn volcar(&mut self, bloques: Vec<SalidaTesela>) {
         for s in bloques {
             let (_, _, w, _) = self.lado(s.comp);
-            let plano = &mut self.planos[s.comp];
-            for y in 0..s.alto {
-                plano[(s.y0 + y) * w + s.x0..][..s.ancho].copy_from_slice(&s.datos[y * s.ancho..][..s.ancho]);
+            match (&mut self.planos, s.datos) {
+                (Planos::U8(planos), DatosTesela::Constante(val)) => {
+                    let plano = &mut planos[s.comp];
+                    let v = val as u8;
+                    if s.x0 == 0 && s.ancho == w {
+                        plano[s.y0 * w..(s.y0 + s.alto) * w].fill(v);
+                    } else {
+                        for y in 0..s.alto {
+                            plano[(s.y0 + y) * w + s.x0..][..s.ancho].fill(v);
+                        }
+                    }
+                }
+                (Planos::U8(planos), DatosTesela::U8(datos)) => {
+                    let plano = &mut planos[s.comp];
+                    if s.x0 == 0 && s.ancho == w {
+                        plano[s.y0 * w..(s.y0 + s.alto) * w].copy_from_slice(&datos);
+                    } else {
+                        for y in 0..s.alto {
+                            plano[(s.y0 + y) * w + s.x0..][..s.ancho].copy_from_slice(&datos[y * s.ancho..][..s.ancho]);
+                        }
+                    }
+                }
+                (Planos::U16(planos), DatosTesela::Constante(val)) => {
+                    let plano = &mut planos[s.comp];
+                    for y in 0..s.alto {
+                        plano[(s.y0 + y) * w + s.x0..][..s.ancho].fill(val);
+                    }
+                }
+                (Planos::U16(planos), DatosTesela::U16(datos)) => {
+                    let plano = &mut planos[s.comp];
+                    for y in 0..s.alto {
+                        plano[(s.y0 + y) * w + s.x0..][..s.ancho].copy_from_slice(&datos[y * s.ancho..][..s.ancho]);
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -1636,18 +1866,32 @@ impl Imagen {
                 break;
             }
         }
-        let mut im = Imagen { t, red, planos: vec![] };
-        for c in 0..im.t.comps.len() {
-            let (_, _, w, h) = im.lado(c);
-            im.planos.push(vec![0; w * h]);
-        }
+        let en_u8 = t.comps.iter().all(|c| c.bits <= 8);
+        let planos = if en_u8 {
+            let mut v = Vec::with_capacity(t.comps.len());
+            for c in 0..t.comps.len() {
+                let (_, _, cw, ch) = lado_de(&t, red, c);
+                v.push(vec![0u8; cw * ch]);
+            }
+            Planos::U8(v)
+        } else {
+            let mut v = Vec::with_capacity(t.comps.len());
+            for c in 0..t.comps.len() {
+                let (_, _, cw, ch) = lado_de(&t, red, c);
+                v.push(vec![0u16; cw * ch]);
+            }
+            Planos::U16(v)
+        };
+        let mut im = Imagen { t, red, planos };
         let activas: Vec<(u32, u32, Tesela)> = teselas
             .into_iter()
             .enumerate()
             .filter(|t| !t.1.datos.is_empty())
             .map(|(i, te)| ((i % nx) as u32, (i / nx) as u32, te))
             .collect();
+        let muestras_totales = w.saturating_mul(h).saturating_mul(im.t.comps.len());
         if activas.len() >= 2
+            && muestras_totales >= 128 * 1024
             && let Some(rep) = repartir
         {
             let bolsa: Mutex<Vec<Trabajo>> = Mutex::new(Vec::new());
@@ -1656,7 +1900,7 @@ impl Imagen {
             rep(activas.len(), &|k| {
                 let (i, j, ref te) = activas[k];
                 let mut tr = bolsa.lock().ok().and_then(|mut g| g.pop()).unwrap_or_default();
-                let res = decodificar_tesela(t_ref, red, i, j, te, &mut tr, None);
+                let res = decodificar_tesela(t_ref, red, (i, j), te, &mut tr, None, en_u8);
                 if let Ok(mut s) = resultados[k].lock() {
                     *s = Some(res);
                 }
@@ -1665,14 +1909,15 @@ impl Imagen {
                 }
             });
             for r in resultados {
-                if let Some(res) = r.into_inner().ok().flatten() {
-                    im.volcar(res?);
-                }
+                let Some(res) = r.into_inner().ok().flatten() else {
+                    return error("tesela sin decodificar");
+                };
+                im.volcar(res?);
             }
         } else {
             let mut tr = Trabajo::default();
             for (i, j, te) in &activas {
-                let bloques = decodificar_tesela(&im.t, red, *i, *j, te, &mut tr, repartir)?;
+                let bloques = decodificar_tesela(&im.t, red, (*i, *j), te, &mut tr, repartir, en_u8)?;
                 im.volcar(bloques);
             }
         }
@@ -1680,13 +1925,40 @@ impl Imagen {
     }
 
     /// Los canales pedidos, a 8 bits y entrelazados.
-    fn entrelazar(&self, canales: &[Canal], e: &Envoltorio, repartir: Option<&Repartir>) -> Vec<u8> {
+    fn entrelazar(mut self, canales: &[Canal], e: &Envoltorio, repartir: Option<&Repartir>) -> Vec<u8> {
         let ((w, h), n) = (self.t.lados(self.red), canales.len());
+        if w == 0 || h == 0 || n == 0 {
+            return vec![0u8; w * h * n];
+        }
+        // Ruta directa sin copia ni tabla para planos u8 de 8 bits, 1:1 y sin paleta.
+        if let Planos::U8(ref mut planos) = self.planos
+            && canales.iter().all(|&(c, col)| {
+                let k = self.t.comps[c];
+                let (cx, cy, cw, ch) = lado_de(&self.t, self.red, c);
+                col.is_none()
+                    && k.bits == 8
+                    && k.dx == 1
+                    && k.dy == 1
+                    && cx == techo(self.t.x0, self.red)
+                    && cy == techo(self.t.y0, self.red)
+                    && cw == w
+                    && ch == h
+            })
+        {
+            if let &[(c, None)] = canales {
+                return std::mem::take(&mut planos[c]);
+            }
+            if let &[(c0, None), (c1, None), (c2, None)] = canales {
+                let (p0, p1, p2) = (&planos[c0], &planos[c1], &planos[c2]);
+                let mut sal = vec![0u8; w * h * 3];
+                for (((dst, &r), &g), &b) in sal.as_chunks_mut::<3>().0.iter_mut().zip(p0).zip(p1).zip(p2) {
+                    *dst = [r, g, b];
+                }
+                return sal;
+            }
+        }
         let (x0, y0) = (techo(self.t.x0, self.red), techo(self.t.y0, self.red));
         let mut sal = vec![0u8; w * h * n];
-        if w == 0 || h == 0 || n == 0 {
-            return sal;
-        }
         struct CanalTabla {
             c: usize,
             cx: u32,
@@ -1719,17 +1991,37 @@ impl Imagen {
         let llenar = |y_ini: usize, y_fin: usize, dst: &mut [u8]| {
             for (i, info) in tablas.iter().enumerate() {
                 let Some(t) = info else { continue };
-                let plano = &self.planos[t.c];
-                for y in y_ini..y_fin {
-                    let fy = ((y0 + y as u32) / t.dy).saturating_sub(t.cy) as usize;
-                    let f = &plano[fy.min(t.ch - 1) * t.cw..][..t.cw];
-                    let d = dst[(y - y_ini) * w * n..][..w * n].iter_mut().skip(i).step_by(n);
-                    if t.dx == 1 {
-                        d.zip(f).for_each(|(d, &v)| *d = t.tabla[v as usize]);
-                    } else {
-                        for (x, d) in d.enumerate() {
-                            let fx = ((x0 + x as u32) / t.dx).saturating_sub(t.cx) as usize;
-                            *d = t.tabla[f[fx.min(t.cw - 1)] as usize];
+                match &self.planos {
+                    Planos::U8(planos) => {
+                        let plano = &planos[t.c];
+                        for y in y_ini..y_fin {
+                            let fy = ((y0 + y as u32) / t.dy).saturating_sub(t.cy) as usize;
+                            let f = &plano[fy.min(t.ch - 1) * t.cw..][..t.cw];
+                            let d = dst[(y - y_ini) * w * n..][..w * n].iter_mut().skip(i).step_by(n);
+                            if t.dx == 1 {
+                                d.zip(f).for_each(|(d, &v)| *d = t.tabla[v as usize]);
+                            } else {
+                                for (x, d) in d.enumerate() {
+                                    let fx = ((x0 + x as u32) / t.dx).saturating_sub(t.cx) as usize;
+                                    *d = t.tabla[f[fx.min(t.cw - 1)] as usize];
+                                }
+                            }
+                        }
+                    }
+                    Planos::U16(planos) => {
+                        let plano = &planos[t.c];
+                        for y in y_ini..y_fin {
+                            let fy = ((y0 + y as u32) / t.dy).saturating_sub(t.cy) as usize;
+                            let f = &plano[fy.min(t.ch - 1) * t.cw..][..t.cw];
+                            let d = dst[(y - y_ini) * w * n..][..w * n].iter_mut().skip(i).step_by(n);
+                            if t.dx == 1 {
+                                d.zip(f).for_each(|(d, &v)| *d = t.tabla[v as usize]);
+                            } else {
+                                for (x, d) in d.enumerate() {
+                                    let fx = ((x0 + x as u32) / t.dx).saturating_sub(t.cx) as usize;
+                                    *d = t.tabla[f[fx.min(t.cw - 1)] as usize];
+                                }
+                            }
                         }
                     }
                 }
@@ -1841,7 +2133,10 @@ fn decodificar(d: &[u8], q: ParametrosJpx, repartir: Option<&Repartir>) -> R<Vec
         });
     }
     if q.indices {
-        return Ok(im.planos[0].iter().map(|&v| v.min(255) as u8).collect());
+        return Ok(match im.planos {
+            Planos::U8(mut p) => std::mem::take(&mut p[0]),
+            Planos::U16(p) => p[0].iter().map(|&v| v.min(255) as u8).collect(),
+        });
     }
     let mut sal = im.entrelazar(&color, &e, repartir);
     if e.espacio == 18 && color.len() == 3 {

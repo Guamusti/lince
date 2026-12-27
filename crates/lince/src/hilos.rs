@@ -27,6 +27,8 @@ const VUELTAS: usize = 3000;
 struct Trabajo {
     f: *const (dyn Fn(usize) + Sync),
     n: usize,
+    /// Obreros que pueden hacer falta para este trabajo (`<= Hilos::n - 1`).
+    necesarios: usize,
 }
 
 // SAFETY: lo apuntado es `Sync` y sigue vivo mientras alguien lo pueda usar (véase `Hilos::repartir`).
@@ -53,6 +55,8 @@ struct Equipo {
     siguiente: AtomicUsize,
     /// Obreros ya creados y vivos.
     lanzados: AtomicUsize,
+    /// Hilos del equipo; vive aquí para que los propios obreros puedan escalar el equipo en árbol.
+    obreros: Mutex<Vec<JoinHandle<()>>>,
     /// Lo tiene quien reparte: los demás se buscan otros hilos.
     turno: Mutex<()>,
 }
@@ -72,8 +76,37 @@ impl Equipo {
         }
     }
 
+    /// Crea hasta `tope_lote` obreros nuevos si aún faltan hasta `necesarios` y quedan al menos dos tareas
+    /// sin reclamar en `n` (una para el hilo actual y otra para el nuevo obrero).
+    fn crecer(self: &Arc<Self>, tope_lote: usize, necesarios: usize, n: usize) {
+        if self.lanzados.load(Ordering::Acquire) >= necesarios {
+            return;
+        }
+        if self.siguiente.load(Ordering::Relaxed).saturating_add(1) >= n {
+            return;
+        }
+        let mut obreros = abrir(&self.obreros);
+        let mut creados = 0;
+        while creados < tope_lote && obreros.len() < necesarios {
+            if self.siguiente.load(Ordering::Relaxed).saturating_add(1) >= n {
+                break;
+            }
+            let eq = Arc::clone(self);
+            match std::thread::Builder::new().spawn(move || eq.esperar()) {
+                Ok(h) => {
+                    obreros.push(h);
+                    creados += 1;
+                }
+                Err(_) => break,
+            }
+        }
+        if creados > 0 {
+            self.lanzados.store(obreros.len(), Ordering::Release);
+        }
+    }
+
     /// Lo que hace cada hilo obrero hasta que el equipo se cierra al soltar [`Hilos`].
-    fn esperar(&self) {
+    fn esperar(self: Arc<Self>) {
         let mut vista = 0;
         loop {
             for _ in 0..VUELTAS {
@@ -105,12 +138,20 @@ impl Equipo {
             };
             // SAFETY: este hilo está apuntado en `dentro`: quien reparte no vuelve hasta que se borre.
             let f = unsafe { &*t.f };
-            let r = catch_unwind(AssertUnwindSafe(|| self.hacer(f, t.n)));
+            let r = catch_unwind(AssertUnwindSafe(|| {
+                self.crecer(2, t.necesarios, t.n);
+                self.hacer(f, t.n)
+            }));
             let mut e = abrir(&self.estado);
             if let Err(p) = r {
                 // Que nadie empiece más tareas de este trabajo.
                 self.siguiente.store(usize::MAX / 2, Ordering::Relaxed);
-                e.panico.get_or_insert(p);
+                if e.panico.is_none() {
+                    e.panico = Some(p);
+                } else {
+                    // Un destructor que vuelva a entrar en pánico impediría descontar a este obrero.
+                    std::mem::forget(p);
+                }
             }
             e.dentro -= 1;
             if e.dentro == 0 {
@@ -126,7 +167,6 @@ impl Equipo {
 pub struct Hilos {
     n: usize,
     equipo: Arc<Equipo>,
-    obreros: Mutex<Vec<JoinHandle<()>>>,
 }
 
 impl Hilos {
@@ -134,29 +174,12 @@ impl Hilos {
         Hilos {
             n: n.max(1),
             equipo: Arc::new(Equipo::default()),
-            obreros: Mutex::new(Vec::new()),
         }
     }
 
     /// Tantos hilos como núcleos tenga la máquina.
     pub fn todos() -> Self {
         Self::new(std::thread::available_parallelism().map_or(1, |n| n.get()))
-    }
-
-    /// Crea los obreros que falten hasta `necesarios`, solo mientras queden tareas sin reclamar en `n`.
-    fn asegurar_obreros(&self, necesarios: usize, n: usize) {
-        let mut obreros = abrir(&self.obreros);
-        while obreros.len() < necesarios {
-            if self.equipo.siguiente.load(Ordering::Relaxed) >= n {
-                break;
-            }
-            let eq = Arc::clone(&self.equipo);
-            match std::thread::Builder::new().spawn(move || eq.esperar()) {
-                Ok(h) => obreros.push(h),
-                Err(_) => break,
-            }
-        }
-        self.equipo.lanzados.store(obreros.len(), Ordering::Release);
     }
 
     /// `false` si otro hilo (o un reparto exterior) ya está repartiendo en el equipo.
@@ -174,7 +197,7 @@ impl Hilos {
         let dormidos = {
             let mut e = abrir(&self.equipo.estado);
             self.equipo.siguiente.store(0, Ordering::Relaxed);
-            e.trabajo = Some(Trabajo { f: largo, n });
+            e.trabajo = Some(Trabajo { f: largo, n, necesarios });
             self.equipo.vez.fetch_add(1, Ordering::Release);
             e.dormidos
         };
@@ -187,11 +210,12 @@ impl Hilos {
                 }
             }
         }
-        let actuales = self.equipo.lanzados.load(Ordering::Acquire);
-        if actuales < necesarios {
-            self.asegurar_obreros(necesarios, n);
-        }
-        let mio = catch_unwind(AssertUnwindSafe(|| self.equipo.hacer(f, n)));
+        // Lanza solo un primer lote pequeño para que el hilo principal empiece a trabajar enseguida;
+        // los obreros escalarán el equipo en árbol si todavía queda trabajo pendiente.
+        let mio = catch_unwind(AssertUnwindSafe(|| {
+            self.equipo.crecer(2, necesarios, n);
+            self.equipo.hacer(f, n)
+        }));
         if mio.is_err() {
             // Que los obreros no empiecen más tareas si el hilo principal ha entrado en pánico.
             self.equipo.siguiente.store(usize::MAX / 2, Ordering::Relaxed);
@@ -221,7 +245,7 @@ impl Hilos {
 
 impl Drop for Hilos {
     fn drop(&mut self) {
-        let obreros = std::mem::take(self.obreros.get_mut().unwrap_or_else(|e| e.into_inner()));
+        let obreros = std::mem::take(&mut *abrir(&self.equipo.obreros));
         if obreros.is_empty() {
             return;
         }
