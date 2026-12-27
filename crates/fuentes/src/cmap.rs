@@ -11,6 +11,25 @@ struct Rango {
     cid: u32,
 }
 
+/// Mapas predefinidos con reglas propias (ISO 32000-1, tabla 118).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Predefinido {
+    #[default]
+    Ninguno,
+    /// Dos bytes por código y el CID es el código.
+    Identidad,
+    /// Colección Adobe-Japan1 con claves UTF-16BE / UCS-2 (`UniJIS-UTF16-H/V`, `UniJIS-UCS2-*`).
+    UniJis { media: bool },
+    /// Shift-JIS (`90ms-RKSJ-H/V`, `90msp-RKSJ-H/V`, `83pv-RKSJ-H`, etc.).
+    ShiftJis { prop: bool },
+    /// EUC-JP (`EUC-H`, `EUC-V`).
+    EucJp,
+    /// JIS X 0208 en crudo (`H`, `V`).
+    Jis,
+    /// GBK / GB2312 (`GBK-EUC-H/V`, `GBKp-EUC-H/V`, `GB-EUC-H/V`, `GBpc-EUC-H/V`, `GBK2K-H/V`).
+    Gbk { prop: bool },
+}
+
 /// Un CMap.
 #[derive(Debug, Clone, Default)]
 pub struct CMap {
@@ -20,10 +39,7 @@ pub struct CMap {
     cids: Vec<Rango>,
     /// Códigos a texto (`bfchar` y `bfrange`): (a, b, texto del primero en UTF-16).
     textos: Vec<(u32, u32, Vec<u16>)>,
-    /// Dos bytes por código y el CID es el código.
-    identidad: bool,
-    /// Tabla compartida de la colección Adobe-Japan1, con claves UTF-16BE.
-    japon: bool,
+    pre: Predefinido,
 }
 
 #[derive(Debug, PartialEq)]
@@ -117,20 +133,71 @@ fn utf16(v: &[u8]) -> Vec<u16> {
     }
 }
 
+/// Busca (ku, ten) en 0..94 × 0..94 en la tabla JIS X 0208 / CP932.
+fn jis0208(ku: usize, ten: usize) -> Option<u32> {
+    const TABLA: &[u8] = include_bytes!("../datos/jis0208.bin");
+    if ku >= 94 || ten >= 94 {
+        return None;
+    }
+    let idx = (ku * 94 + ten) * 2;
+    let u = u16::from_le_bytes([*TABLA.get(idx)?, *TABLA.get(idx + 1)?]) as u32;
+    (u != 0).then_some(u)
+}
+
+/// Convierte un par de bytes Shift-JIS a Unicode vía JIS X 0208 / CP932.
+fn shift_jis_a_unicode(b1: u8, b2: u8) -> Option<u32> {
+    if !matches!(b1, 0x81..=0x9f | 0xe0..=0xfc) || !matches!(b2, 0x40..=0x7e | 0x80..=0xfc) {
+        return None;
+    }
+    let s1 = if b1 <= 0x9f { b1 - 0x71 } else { b1 - 0xb1 };
+    let (j1, j2) = if b2 >= 0x9f {
+        (2 * s1 + 2, b2 - 0x7e)
+    } else {
+        (2 * s1 + 1, b2 - if b2 >= 0x80 { 0x20 } else { 0x1f })
+    };
+    let ku = j1.checked_sub(0x21)? as usize;
+    let ten = j2.checked_sub(0x21)? as usize;
+    jis0208(ku, ten)
+}
+
+/// Convierte un par de bytes GBK / GB2312 a Unicode.
+fn gbk_a_unicode(b1: u8, b2: u8) -> Option<u32> {
+    const TABLA: &[u8] = include_bytes!("../datos/gbk.bin");
+    if !(0x81..=0xfe).contains(&b1) || !(0x40..=0xfe).contains(&b2) || b2 == 0x7f {
+        return None;
+    }
+    let col = (b2 - 0x40 - u8::from(b2 > 0x7f)) as usize;
+    let idx = ((b1 - 0x81) as usize * 190 + col) * 2;
+    let u = u16::from_le_bytes([*TABLA.get(idx)?, *TABLA.get(idx + 1)?]) as u32;
+    (u != 0).then_some(u)
+}
+
 impl CMap {
     pub fn identidad(vertical: bool) -> CMap {
-        CMap { vertical, identidad: true, ..Default::default() }
+        CMap { vertical, pre: Predefinido::Identidad, ..Default::default() }
     }
 
     /// Uno predefinido por su nombre, si se admite. El segundo valor dice si sus
     /// códigos son Unicode (UCS-2 o UTF-16) en vez de CIDs.
     pub fn predefinido(n: &str) -> Option<(CMap, bool)> {
-        let vertical = n.ends_with("-V");
+        let vertical = n.ends_with("-V") || n == "V";
         if matches!(n, "Identity-H" | "Identity-V") {
             return Some((CMap::identidad(vertical), false));
         }
-        if n == "UniJIS-UTF16-H" {
-            return Some((CMap { japon: true, ..Default::default() }, true));
+        if n.starts_with("UniJIS") && (n.contains("UTF16") || n.contains("UCS2")) {
+            return Some((CMap { vertical, pre: Predefinido::UniJis { media: n.contains("-HW-") }, ..Default::default() }, true));
+        }
+        if n.contains("RKSJ") {
+            return Some((CMap { vertical, pre: Predefinido::ShiftJis { prop: n.contains("msp") }, ..Default::default() }, false));
+        }
+        if matches!(n, "EUC-H" | "EUC-V") {
+            return Some((CMap { vertical, pre: Predefinido::EucJp, ..Default::default() }, false));
+        }
+        if matches!(n, "H" | "V") {
+            return Some((CMap { vertical, pre: Predefinido::Jis, ..Default::default() }, false));
+        }
+        if n.starts_with("GB") && (n.contains("EUC") || n.starts_with("GBK2K")) {
+            return Some((CMap { vertical, pre: Predefinido::Gbk { prop: n.starts_with("GBKp") }, ..Default::default() }, false));
         }
         (n.contains("UCS2") || n.contains("UTF16")).then(|| (CMap::identidad(vertical), true))
     }
@@ -156,7 +223,9 @@ impl CMap {
             }
             anterior = x;
         }
-        m.identidad &= m.cids.is_empty();
+        if m.pre == Predefinido::Identidad && !m.cids.is_empty() {
+            m.pre = Predefinido::Ninguno;
+        }
         m.cids.sort_by_key(|r| (r.bytes, r.a));
         m.textos.sort_by_key(|r| r.0);
         m
@@ -217,12 +286,59 @@ impl CMap {
 
     /// El siguiente código de una cadena: (código, bytes que ocupa).
     pub fn siguiente(&self, s: &[u8]) -> (u32, usize) {
-        if self.japon && self.espacios.is_empty() {
-            return Self::unijis().siguiente(s);
+        if s.is_empty() {
+            return (0, 0);
         }
         if self.espacios.is_empty() {
-            let n = s.len().min(2);
-            return (valor(&s[..n]), n);
+            return match self.pre {
+                Predefinido::UniJis { .. } => Self::unijis().siguiente(s),
+                Predefinido::ShiftJis { .. } => {
+                    let b0 = s[0];
+                    if s.len() >= 2
+                        && matches!(b0, 0x81..=0x9f | 0xe0..=0xfc)
+                        && matches!(s[1], 0x40..=0x7e | 0x80..=0xfc)
+                    {
+                        ((b0 as u32) << 8 | s[1] as u32, 2)
+                    } else {
+                        (b0 as u32, 1)
+                    }
+                }
+                Predefinido::EucJp => {
+                    let b0 = s[0];
+                    if b0 == 0x8e && s.len() >= 2 && (0xa1..=0xdf).contains(&s[1]) {
+                        ((b0 as u32) << 8 | s[1] as u32, 2)
+                    } else if b0 == 0x8f
+                        && s.len() >= 3
+                        && (0xa1..=0xfe).contains(&s[1])
+                        && (0xa1..=0xfe).contains(&s[2])
+                    {
+                        ((b0 as u32) << 16 | (s[1] as u32) << 8 | s[2] as u32, 3)
+                    } else if (0xa1..=0xfe).contains(&b0) && s.len() >= 2 && (0xa1..=0xfe).contains(&s[1]) {
+                        ((b0 as u32) << 8 | s[1] as u32, 2)
+                    } else {
+                        (b0 as u32, 1)
+                    }
+                }
+                Predefinido::Jis => {
+                    if s.len() >= 2 && (0x21..=0x7e).contains(&s[0]) && (0x21..=0x7e).contains(&s[1]) {
+                        ((s[0] as u32) << 8 | s[1] as u32, 2)
+                    } else {
+                        (s[0] as u32, 1)
+                    }
+                }
+                Predefinido::Gbk { .. } => {
+                    let b0 = s[0];
+                    if s.len() >= 2 && (0x81..=0xfe).contains(&b0) && (0x40..=0xfe).contains(&s[1]) && s[1] != 0x7f {
+                        ((b0 as u32) << 8 | s[1] as u32, 2)
+                    } else {
+                        (b0 as u32, 1)
+                    }
+                }
+                Predefinido::Identidad | Predefinido::Ninguno => {
+                    let n = s.len().min(2);
+                    (valor(&s[..n]), n)
+                }
+            };
         }
         let mut c = 0;
         for n in 1..=s.len().min(4) {
@@ -246,21 +362,90 @@ impl CMap {
         TABLA.get_or_init(|| Self::leer(include_bytes!("../datos/UniJIS-UTF16-H"), None))
     }
 
+    /// Si este CMap predefinido sabe traducir sus códigos directamente a Unicode.
+    pub fn tiene_unicode(&self) -> bool {
+        matches!(
+            self.pre,
+            Predefinido::ShiftJis { .. } | Predefinido::EucJp | Predefinido::Jis | Predefinido::Gbk { .. }
+        )
+    }
+
+    /// Traduce un código de un CMap CJK heredado (Shift-JIS, EUC-JP, JIS, GBK) a su carácter Unicode.
+    pub fn unicode_predefinido(&self, codigo: u32, bytes: usize) -> Option<u32> {
+        match (self.pre, bytes) {
+            (Predefinido::ShiftJis { .. }, 1) => match codigo {
+                0x20..=0x7e => Some(codigo),
+                0xa1..=0xdf => Some(0xff61 + (codigo - 0xa1)),
+                _ => None,
+            },
+            (Predefinido::ShiftJis { .. }, 2) => shift_jis_a_unicode((codigo >> 8) as u8, codigo as u8),
+            (Predefinido::EucJp, 1) => (0x20..=0x7e).contains(&codigo).then_some(codigo),
+            (Predefinido::EucJp, 2) => {
+                let (b1, b2) = ((codigo >> 8) as u8, codigo as u8);
+                if b1 == 0x8e && (0xa1..=0xdf).contains(&b2) {
+                    Some(0xff61 + (b2 - 0xa1) as u32)
+                } else if (0xa1..=0xfe).contains(&b1) && (0xa1..=0xfe).contains(&b2) {
+                    jis0208((b1 - 0xa1) as usize, (b2 - 0xa1) as usize)
+                } else {
+                    None
+                }
+            }
+            (Predefinido::Jis, 2) => {
+                let (b1, b2) = ((codigo >> 8) as u8, codigo as u8);
+                if (0x21..=0x7e).contains(&b1) && (0x21..=0x7e).contains(&b2) {
+                    jis0208((b1 - 0x21) as usize, (b2 - 0x21) as usize)
+                } else {
+                    None
+                }
+            }
+            (Predefinido::Gbk { .. }, 1) => (0x20..=0x7e).contains(&codigo).then_some(codigo),
+            (Predefinido::Gbk { .. }, 2) => gbk_a_unicode((codigo >> 8) as u8, codigo as u8),
+            _ => None,
+        }
+    }
+
     /// En estos mapas los CID sirven también para buscar métricas y glifos incrustados.
     pub fn tiene_tabla_cid(&self) -> bool {
-        self.japon || !self.cids.is_empty()
+        matches!(
+            self.pre,
+            Predefinido::UniJis { .. } | Predefinido::ShiftJis { .. } | Predefinido::EucJp | Predefinido::Jis
+        ) || !self.cids.is_empty()
     }
 
     pub fn cid(&self, codigo: u32, bytes: usize) -> u32 {
-        if self.identidad {
+        if self.pre == Predefinido::Identidad {
             return codigo;
         }
         let i = self.cids.partition_point(|r| (r.bytes as usize, r.a) <= (bytes, codigo));
-        match i.checked_sub(1).map(|i| self.cids[i]) {
-            Some(r) if r.bytes as usize == bytes && codigo <= r.b => r.cid.wrapping_add(codigo - r.a),
-            _ if self.japon => Self::unijis().cid(codigo, bytes),
-            // Hay quien escribe los CIDs con `bfchar`.
-            None if self.cids.is_empty() => {
+        if let Some(r) = i.checked_sub(1).map(|i| self.cids[i])
+            && r.bytes as usize == bytes
+            && codigo <= r.b
+        {
+            return r.cid.wrapping_add(codigo - r.a);
+        }
+        match self.pre {
+            Predefinido::UniJis { media: true } if bytes == 2 && (0x20..=0x7e).contains(&codigo) => 231 + (codigo - 0x20),
+            Predefinido::UniJis { .. } => Self::unijis().cid(codigo, bytes),
+            Predefinido::ShiftJis { prop } => match bytes {
+                1 if (0x20..=0x7e).contains(&codigo) => (if prop { 1 } else { 231 }) + (codigo - 0x20),
+                1 if (0xa1..=0xdf).contains(&codigo) => 326 + (codigo - 0xa1),
+                2 => self.unicode_predefinido(codigo, 2).map_or(0, |u| Self::unijis().cid(u, 2)),
+                _ => 0,
+            },
+            Predefinido::EucJp => match bytes {
+                1 if (0x20..=0x7e).contains(&codigo) => 231 + (codigo - 0x20),
+                2 if (codigo >> 8) == 0x8e && (0xa1..=0xdf).contains(&(codigo & 0xff)) => 326 + ((codigo & 0xff) - 0xa1),
+                2 => self.unicode_predefinido(codigo, 2).map_or(0, |u| Self::unijis().cid(u, 2)),
+                _ => 0,
+            },
+            Predefinido::Jis => self.unicode_predefinido(codigo, bytes).map_or(0, |u| Self::unijis().cid(u, 2)),
+            Predefinido::Gbk { prop } => match bytes {
+                1 if codigo == 0x20 => if prop { 1 } else { 7716 },
+                1 if (0x21..=0x7e).contains(&codigo) => if prop { 1 + (codigo - 0x20) } else { 814 + (codigo - 0x21) },
+                _ => codigo,
+            },
+            Predefinido::Ninguno if self.cids.is_empty() => {
+                // Hay quien escribe los CIDs con `bfchar`.
                 let i = self.textos.partition_point(|r| r.0 <= codigo);
                 match i.checked_sub(1).map(|i| &self.textos[i]) {
                     Some((a, b, t)) if codigo <= *b => t.last().map_or(0, |&t| t as u32 + codigo - a),
@@ -322,5 +507,50 @@ mod pruebas {
         let m = CMap::identidad(false);
         assert_eq!(m.siguiente(b"\x12\x34\x56"), (0x1234, 2));
         assert_eq!(m.cid(0x1234, 2), 0x1234);
+    }
+
+    #[test]
+    fn cmaps_cjk_heredados() {
+        // Shift-JIS horizontal y vertical (`90ms-RKSJ-H` / `90ms-RKSJ-V`)
+        let (sjis, u) = CMap::predefinido("90ms-RKSJ-V").expect("Shift-JIS");
+        assert!(!u && sjis.vertical && sjis.tiene_unicode());
+        assert_eq!(sjis.siguiente(b"a\x82\xa0"), (0x61, 1));
+        assert_eq!(sjis.unicode_predefinido(0x61, 1), Some('a' as u32));
+        assert_eq!(sjis.cid(0x61, 1), 296);
+        assert_eq!(sjis.siguiente(b"\x82\xa0"), (0x82a0, 2));
+        assert_eq!(sjis.unicode_predefinido(0x82a0, 2), Some('あ' as u32));
+        assert_eq!(sjis.cid(0x82a0, 2), 843);
+        assert_eq!(sjis.siguiente(b"\xb1"), (0xb1, 1));
+        assert_eq!(sjis.unicode_predefinido(0xb1, 1), Some('ｱ' as u32));
+        assert_eq!(sjis.cid(0xb1, 1), 342);
+
+        // EUC-JP (`EUC-H`)
+        let (euc, _) = CMap::predefinido("EUC-H").expect("EUC-JP");
+        assert!(!euc.vertical && euc.tiene_unicode());
+        assert_eq!(euc.siguiente(b"\xa4\xa2\xa4\xa4"), (0xa4a2, 2));
+        assert_eq!(euc.unicode_predefinido(0xa4a2, 2), Some('あ' as u32));
+        assert_eq!(euc.cid(0xa4a2, 2), 843);
+        assert_eq!(euc.siguiente(b"\x8e\xb1"), (0x8eb1, 2));
+        assert_eq!(euc.unicode_predefinido(0x8eb1, 2), Some('ｱ' as u32));
+
+        let (media, _) = CMap::predefinido("UniJIS-UCS2-HW-H").expect("UniJIS-HW");
+        assert_eq!(media.cid(0x41, 2), 264);
+        assert_eq!(media.cid(0x3042, 2), 843);
+        assert_eq!(sjis.siguiente(&[]), (0, 0));
+
+        // UniJIS vertical
+        let (uv, uu) = CMap::predefinido("UniJIS-UTF16-V").expect("UniJIS-V");
+        assert!(uv.vertical && uu && uv.tiene_tabla_cid());
+        assert_eq!(uv.cid(0x3042, 2), 843);
+
+        // GBK / GBKp-EUC-H
+        let (gbk, _) = CMap::predefinido("GBKp-EUC-H").expect("GBKp");
+        assert!(gbk.tiene_unicode());
+        assert_eq!(gbk.siguiente(b"\xce\xd2"), (0xced2, 2));
+        assert_eq!(gbk.unicode_predefinido(0xced2, 2), Some('我' as u32));
+        assert_eq!(gbk.cid(0x20, 1), 1);
+        let (gbk_hw, _) = CMap::predefinido("GBK-EUC-H").expect("GBK");
+        assert_eq!(gbk_hw.cid(0x20, 1), 7716);
+        assert_eq!(gbk_hw.cid(0x21, 1), 814);
     }
 }

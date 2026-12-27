@@ -164,10 +164,16 @@ enum Clase {
     Tipo3(Tipo3),
 }
 
+/// Marca en el identificador de glifo para distinguir los del programa de respaldo Unicode.
+/// Bit 24 cabe en `usize * 4` incluso en wasm32 y queda muy por encima de los 65.535 glifos de sfnt/CFF.
+const GLIFO_RESPALDO: u32 = 1 << 24;
+
 pub struct Fuente {
     id: u64,
     clase: Clase,
     programa: Option<Arc<Programa>>,
+    /// Sustituta secundaria (p. ej. Liberation Sans para cirílico o latín extendido en fuentes Foxit).
+    respaldo: Option<Arc<Programa>>,
     /// Caché directa sin mutex para los primeros 256 glifos.
     rapidos: Box<[OnceLock<Glifo>]>,
     glifos: Mutex<HashMap<u32, Arc<Glifo>>>,
@@ -326,24 +332,50 @@ fn estilo(doc: &Documento, d: Option<&Dic>) -> Estilo {
     }
 }
 
+/// Sustituta secundaria con cobertura Unicode amplia (cirílico, griego, latín extendido) del mismo peso/inclinación.
+fn respaldo_unicode(nombre: &str, est: Estilo, primario: &Arc<Programa>) -> Option<Arc<Programa>> {
+    let n = nombre.to_ascii_lowercase();
+    if n.contains("dingbats") || n.starts_with("symbol") {
+        return None;
+    }
+    let hay = |v: &[&str]| v.iter().any(|s| n.contains(s));
+    let e = Estilo {
+        fija: false,
+        serifa: false,
+        negrita: est.negrita || hay(&["bold", "black", "heavy", "demi"]),
+        cursiva: est.cursiva || hay(&["italic", "oblique"]),
+    };
+    let (p, _) = estandar("Helvetica", e)?;
+    (!Arc::ptr_eq(&p, primario)).then_some(p)
+}
+
 impl Fuente {
     pub fn cargar(doc: &Documento, o: &Objeto) -> Option<Fuente> {
         let v = doc.resolver(o).ok()?;
         let d = v.como_dic()?;
-        let (clase, programa) = match nombre_de(d.get(b"Subtype"), doc)?.as_str() {
+        let (clase, programa, respaldo) = match nombre_de(d.get(b"Subtype"), doc)?.as_str() {
             "Type0" => {
-                let (c, p) = compuesta(doc, d)?;
-                (Clase::Compuesta(Box::new(c)), p)
+                let (c, p, r) = compuesta(doc, d)?;
+                (Clase::Compuesta(Box::new(c)), p, r)
             }
-            "Type3" => (Clase::Tipo3(tipo3(doc, d)?), None),
+            "Type3" => (Clase::Tipo3(tipo3(doc, d)?), None, None),
             _ => {
-                let (s, p) = simple(doc, d)?;
-                (Clase::Simple(s), Some(p))
+                let (s, p, r) = simple(doc, d)?;
+                (Clase::Simple(s), Some(p), r)
             }
         };
         let rapidos = (0..256).map(|_| OnceLock::new()).collect::<Vec<_>>().into_boxed_slice();
         let id = SIG_FUENTE.fetch_add(1, Ordering::Relaxed);
-        Some(Fuente { id, clase, programa, rapidos, glifos: Mutex::default() })
+        Some(Fuente { id, clase, programa, respaldo, rapidos, glifos: Mutex::default() })
+    }
+
+    #[inline]
+    fn programa_y_gid(&self, g: u32) -> Option<(&Arc<Programa>, u32)> {
+        if g & GLIFO_RESPALDO != 0 {
+            Some((self.respaldo.as_ref()?, g & !GLIFO_RESPALDO))
+        } else {
+            Some((self.programa.as_ref()?, g))
+        }
     }
 
     #[inline]
@@ -365,8 +397,9 @@ impl Fuente {
     /// Accede al glifo sin mutex ni `Arc` para los primeros 256; el resto va al mapa.
     #[inline]
     pub fn con_glifo<R>(&self, g: u32, f: impl FnOnce(&Glifo) -> R) -> Option<R> {
-        let p = self.programa.as_ref()?;
-        if let Some(celda) = self.rapidos.get(g as usize) {
+        if g < 256 {
+            let p = self.programa.as_ref()?;
+            let celda = &self.rapidos[g as usize];
             let gl = celda.get_or_init(|| {
                 let c = p.contorno(g);
                 let caja = c.caja().unwrap_or([0.0; 4]);
@@ -379,14 +412,14 @@ impl Fuente {
     }
 
     pub fn glifo(&self, g: u32) -> Option<Arc<Glifo>> {
-        let p = self.programa.as_ref()?;
+        let (p, gid) = self.programa_y_gid(g)?;
         let mut m = self.glifos.lock().ok()?;
-        let g = m.entry(g).or_insert_with(|| {
-            let c = p.contorno(g);
+        let gl = m.entry(g).or_insert_with(|| {
+            let c = p.contorno(gid);
             let caja = c.caja().unwrap_or([0.0; 4]);
             Arc::new(Glifo { c, caja, area: OnceLock::new(), vueltas: OnceLock::new() })
         });
-        Some(g.clone())
+        Some(gl.clone())
     }
 
     /// La siguiente letra de una cadena y los bytes que ocupa (al menos uno).
@@ -404,18 +437,18 @@ impl Fuente {
                 let (codigo, n) = f.cmap.siguiente(s);
                 let cid = f.cmap.cid(codigo, n);
                 let ancho = f.ancho(codigo, cid) / 1000.0;
-                let g = self.programa.as_ref().and_then(|p| f.glifo(p, codigo, cid));
+                let g = self.programa.as_ref().and_then(|p| f.glifo(p, self.respaldo.as_deref(), codigo, cid, n));
                 // Una sustituta más ancha que la original se estrecha (nunca llama a `avance` en fuentes incrustadas).
                 let estrecha = |g| {
                     if !f.sustituida || ancho <= 0.0 {
                         return 1.0;
                     }
-                    match self.programa.as_ref().and_then(|p| p.avance(g)) {
+                    match self.programa_y_gid(g).and_then(|(p, gid)| p.avance(gid)) {
                         Some(a) if a > ancho => ancho / a,
                         _ => 1.0,
                     }
                 };
-                let falta = f.sustituida && g.is_none() && cid > 1 && !f.unicode_invisible(codigo, cid);
+                let falta = f.sustituida && g.is_none() && cid > 1 && !f.unicode_invisible(codigo, cid, n);
                 let mut l = Letra {
                     dibujo: g.map_or(Dibujo::Nada, |g| Dibujo::Glifo(g, estrecha(g))),
                     avance: ancho,
@@ -444,19 +477,22 @@ impl Compuesta {
         cid.and_then(|c| buscar(&self.anchos, c)).unwrap_or(self.dw)
     }
 
-    fn unicode_invisible(&self, codigo: u32, cid: u32) -> bool {
+    fn unicode_invisible(&self, codigo: u32, cid: u32, bytes: usize) -> bool {
         let u = match self.textos.as_ref().and_then(|t| t.texto(codigo)) {
             Some(t) => t.chars().next().map(|c| c as u32),
-            None if self.unicode || self.orden == Orden::Unicode => Some(codigo),
-            None => Some(cid),
+            None => self
+                .cmap
+                .unicode_predefinido(codigo, bytes)
+                .or_else(|| if self.unicode || self.orden == Orden::Unicode { Some(codigo) } else { Some(cid) }),
         };
         u.is_some_and(es_invisible)
     }
 
-    fn glifo(&self, p: &Programa, codigo: u32, cid: u32) -> Option<u32> {
+    fn glifo(&self, p: &Programa, respaldo: Option<&Programa>, codigo: u32, cid: u32, bytes: usize) -> Option<u32> {
         if self.sustituida || (self.unicode && !self.cmap.tiene_tabla_cid()) {
             let u = match self.textos.as_ref().and_then(|t| t.texto(codigo)) {
                 Some(t) => t.chars().next()? as u32,
+                None if let Some(u) = self.cmap.unicode_predefinido(codigo, bytes) => u,
                 None if self.unicode && codigo > 0xffff => {
                     let par = [(codigo >> 16) as u16, codigo as u16];
                     char::decode_utf16(par).next()?.ok()? as u32
@@ -469,7 +505,7 @@ impl Compuesta {
                     _ => unicode_de_glifo(cid)?,
                 },
             };
-            return p.por_unicode(u);
+            return p.por_unicode(u).or_else(|| respaldo?.por_unicode(u).map(|g| g | GLIFO_RESPALDO));
         }
         if let Some(m) = &self.a_gid {
             let i = cid as usize * 2;
@@ -479,17 +515,19 @@ impl Compuesta {
     }
 }
 
-fn simple(doc: &Documento, d: &Dic) -> Option<(Simple, Arc<Programa>)> {
+fn simple(doc: &Documento, d: &Dic) -> Option<(Simple, Arc<Programa>, Option<Arc<Programa>>)> {
     let nombre = nombre_de(d.get(b"BaseFont"), doc).unwrap_or_default();
     let fd = d.get(b"FontDescriptor").and_then(|o| doc.resolver(o).ok());
     let fd = fd.as_ref().and_then(|v| v.como_dic());
     let (base, dif) = codificacion(doc, d);
     let propio = incrustado(doc, fd).map(Arc::new);
     let sustituida = propio.is_none();
+    let est = estilo(doc, fd);
     let (p, propia) = match propio {
         Some(p) => (p, None),
-        None => estandar(&nombre, estilo(doc, fd))?,
+        None => estandar(&nombre, est)?,
     };
+    let respaldo = if sustituida && propia.is_none() { respaldo_unicode(&nombre, est, &p) } else { None };
     let simbolica = fd.and_then(|d| entero(doc, d, b"Flags")).is_some_and(|b| b & 4 != 0 && b & 32 == 0);
     // Sin `/Encoding`, vale la de dentro del programa; una sustituta usa la estándar.
     let base = if sustituida { propia.or(base).or(Some(Codificacion::Estandar)) } else { base };
@@ -501,7 +539,10 @@ fn simple(doc: &Documento, d: &Dic) -> Option<(Simple, Arc<Programa>)> {
         let i = c as usize;
         let n = dif.get(&c).map(String::as_str).or_else(|| base.and_then(|b| b.nombre(c)));
         let por_nombre = |n: &str| {
-            p.por_nombre(n).or_else(|| p.por_unicode(unicode_de(n)?.chars().next()? as u32))
+            let u = unicode_de(n).and_then(|s| s.chars().next()).map(|c| c as u32);
+            p.por_nombre(n)
+                .or_else(|| p.por_unicode(u?))
+                .or_else(|| respaldo.as_ref()?.por_unicode(u?).map(|g| g | GLIFO_RESPALDO))
         };
         let g = if p.es_truetype() && !sustituida {
             let n = n.or_else(|| if simbolica { None } else { Codificacion::Estandar.nombre(c) });
@@ -512,10 +553,27 @@ fn simple(doc: &Documento, d: &Dic) -> Option<(Simple, Arc<Programa>)> {
                 None => p.por_codigo(c),
             }
         };
-        s.glifos[i] = g.or_else(|| if sustituida { None } else { p.por_nombre(".notdef").filter(|_| declarados[i].is_some()) });
+        s.glifos[i] = g.or_else(|| {
+            if sustituida || declarados[i].is_none() {
+                return None;
+            }
+            // En TrueType sin nombres `post`, el glifo 0 es `.notdef` (y en algunos subconjuntos simbólicos un glifo real).
+            p.por_nombre(".notdef")
+                .or_else(|| (p.es_truetype() && p.glifos() > 0 && n != Some("space")).then_some(0))
+        });
         // Solo pedimos `p.avance` si de verdad hace falta (evita ejecutar 256 charstrings en Type1/CFF incrustadas).
         let necesita_propio = (declarados[i].is_none() && !hay) || (sustituida && declarados[i].is_some_and(|w| w > 0.0));
-        let propio = if necesita_propio { s.glifos[i].and_then(|g| p.avance(g)) } else { None };
+        let propio = if necesita_propio {
+            s.glifos[i].and_then(|g| {
+                if g & GLIFO_RESPALDO != 0 {
+                    respaldo.as_ref()?.avance(g & !GLIFO_RESPALDO)
+                } else {
+                    p.avance(g)
+                }
+            })
+        } else {
+            None
+        };
         s.anchos[i] = match declarados[i] {
             Some(w) => w / 1000.0,
             None if hay => falta / 1000.0,
@@ -526,10 +584,12 @@ fn simple(doc: &Documento, d: &Dic) -> Option<(Simple, Arc<Programa>)> {
             s.estrecha[i] = w / 1000.0 / a;
         }
     }
-    Some((s, p))
+    Some((s, p, respaldo))
 }
 
-fn compuesta(doc: &Documento, d: &Dic) -> Option<(Compuesta, Option<Arc<Programa>>)> {
+type CompuestaConProgramas = (Compuesta, Option<Arc<Programa>>, Option<Arc<Programa>>);
+
+fn compuesta(doc: &Documento, d: &Dic) -> Option<CompuestaConProgramas> {
     let hijos = doc.resolver(d.get(b"DescendantFonts")?).ok()?;
     let hijo = match hijos.como_array() {
         Some(a) => doc.resolver(a.first()?).ok()?,
@@ -548,16 +608,22 @@ fn compuesta(doc: &Documento, d: &Dic) -> Option<(Compuesta, Option<Arc<Programa
         None
     };
     let nombre = nombre_de(h.get(b"BaseFont"), doc).unwrap_or_default();
+    let est = estilo(doc, fd);
     let info = h.get(b"CIDSystemInfo").and_then(|o| doc.resolver(o).ok());
     let orden = info.as_ref().and_then(|v| v.como_dic()).and_then(|d| doc.resolver(d.get(b"Ordering")?).ok());
     let cjk = matches!(orden.as_deref(), Some(Objeto::Cadena(s)) if [&b"Japan1"[..], b"GB1", b"CNS1", b"Korea1", b"KR"].contains(&s.as_slice()));
-    let japon = matches!(orden.as_deref(), Some(Objeto::Cadena(s)) if s == b"Japan1");
+    let cjk_unicode = cjk && (unicode || textos.is_some() || cmap.tiene_unicode());
     let p = propio.or_else(|| {
-        if japon && (unicode || textos.is_some()) && let Some(p) = fuentes::japonesa() {
+        if cjk_unicode && let Some(p) = fuentes::japonesa() {
             return Some(p);
         }
-        estandar(&nombre, estilo(doc, fd)).map(|e| e.0)
+        estandar(&nombre, est).map(|e| e.0)
     });
+    let respaldo = if sustituida {
+        p.as_ref().and_then(|primario| respaldo_unicode(&nombre, est, primario))
+    } else {
+        None
+    };
     let directo = nombre_de(d.get(b"ToUnicode"), doc).is_some_and(|n| n.starts_with("Identity"));
     let dw2 = numeros(doc, h.get(b"DW2"));
     // Los CMap «HW» de Japan1 llevan el ASCII a las letras de media anchura.
@@ -575,7 +641,7 @@ fn compuesta(doc: &Documento, d: &Dic) -> Option<(Compuesta, Option<Arc<Programa
         verticales: rangos::<3>(doc, h.get(b"W2")),
         dw2: dw2.try_into().unwrap_or([880.0, -1000.0]),
     };
-    Some((c, p))
+    Some((c, p, respaldo))
 }
 
 /// El `/Encoding` de una Type 0: predefinido o incrustado.
