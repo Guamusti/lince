@@ -362,6 +362,52 @@ impl CMap {
         TABLA.get_or_init(|| Self::leer(include_bytes!("../datos/UniJIS-UTF16-H"), None))
     }
 
+    /// Invierte `UniJIS-UTF16-H` para obtener el carácter Unicode canónico de un CID de Adobe-Japan1.
+    /// Cuando varios puntos comparten CID (p. ej. radicales Kangxi `U+2E80..U+2FDF` e ideogramas
+    /// unificados `U+4E00..U+9FFF`), se prefiere el ideograma o carácter BMP estándar.
+    pub fn unijis_a_unicode(cid: u32) -> Option<u32> {
+        static INV: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
+        let tabla = INV.get_or_init(|| {
+            let prioridad = |u: u32| -> u8 {
+                match u {
+                    0x0020..=0x2e7f | 0x3000..=0x9fff | 0xff00..=0xffef => 3,
+                    0x2e80..=0x2fdf | 0xf900..=0xfaff => 1,
+                    0..=0xffff => 2,
+                    _ => 1,
+                }
+            };
+            let m = Self::unijis();
+            let max_cid =
+                m.cids.iter().filter_map(|r| r.cid.checked_add(r.b.saturating_sub(r.a))).filter(|&c| c < 65536).max().unwrap_or(0) as usize;
+            let mut v = vec![0u32; max_cid + 1];
+            let mut prio = vec![0u8; max_cid + 1];
+            for r in &m.cids {
+                let n = r.b.saturating_sub(r.a);
+                for k in 0..=n {
+                    let Some(c) = r.cid.checked_add(k).map(|c| c as usize).filter(|&c| c < v.len()) else {
+                        break;
+                    };
+                    let cod = r.a + k;
+                    let u = if r.bytes == 4 {
+                        let par = [(cod >> 16) as u16, cod as u16];
+                        char::decode_utf16(par).next().and_then(Result::ok).map(|ch| ch as u32)
+                    } else {
+                        char::from_u32(cod).map(|ch| ch as u32)
+                    };
+                    if let Some(u) = u {
+                        let p = prioridad(u);
+                        if p > prio[c] {
+                            v[c] = u;
+                            prio[c] = p;
+                        }
+                    }
+                }
+            }
+            v
+        });
+        tabla.get(cid as usize).copied().filter(|&u| u != 0)
+    }
+
     /// Si este CMap predefinido sabe traducir sus códigos directamente a Unicode.
     pub fn tiene_unicode(&self) -> bool {
         matches!(
@@ -552,5 +598,21 @@ mod pruebas {
         let (gbk_hw, _) = CMap::predefinido("GBK-EUC-H").expect("GBK");
         assert_eq!(gbk_hw.cid(0x20, 1), 7716);
         assert_eq!(gbk_hw.cid(0x21, 1), 814);
+    }
+
+    #[test]
+    fn unijis_inverso_cids_a_unicode() {
+        assert_eq!(CMap::unijis_a_unicode(843), Some('あ' as u32));
+        assert_eq!(CMap::unijis_a_unicode(3467), Some('備' as u32));
+        assert_eq!(CMap::unijis_a_unicode(2015), Some('考' as u32));
+        assert_eq!(CMap::unijis_a_unicode(639), Some('：' as u32));
+        // Kanji que también tienen radical Kangxi (`U+2Fxx`) deben devolver el ideograma unificado.
+        let (m, _) = CMap::predefinido("UniJIS-UTF16-H").expect("UniJIS");
+        for kanji in ['日', '金', '行', '人', '見', '文'] {
+            let cid = m.cid(kanji as u32, 2);
+            assert_eq!(CMap::unijis_a_unicode(cid), Some(kanji as u32), "kanji {kanji} (cid {cid})");
+        }
+        assert_eq!(CMap::unijis_a_unicode(0), None);
+        assert_eq!(CMap::unijis_a_unicode(999_999), None);
     }
 }

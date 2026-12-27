@@ -147,7 +147,9 @@ enum Orden {
     Glifos,
     /// `/ToUnicode /Identity-H`: Unicode.
     Unicode,
-    /// Una colección CJK de Adobe, con el ASCII en los primeros.
+    /// Colección Adobe-Japan1 (invertible mediante `UniJIS-UTF16-H`).
+    Japan1,
+    /// Otra colección CJK de Adobe, con el ASCII en los primeros.
     Cjk,
 }
 
@@ -323,12 +325,13 @@ fn incrustado(doc: &Documento, descriptor: Option<&Dic>) -> Option<Programa> {
 
 fn estilo(doc: &Documento, d: Option<&Dic>) -> Estilo {
     let b = d.and_then(|d| entero(doc, d, b"Flags")).unwrap_or(0);
-    let peso = d.and_then(|d| doc.numero(d.get(b"FontWeight")?)).unwrap_or(400.0);
+    let peso = d.and_then(|d| doc.numero(d.get(b"FontWeight")?));
+    let tallo = d.and_then(|d| doc.numero(d.get(b"StemV")?)).unwrap_or(0.0);
     Estilo {
         fija: b & 1 != 0,
         serifa: b & 2 != 0,
         cursiva: b & 64 != 0,
-        negrita: b & (1 << 18) != 0 || peso >= 600.0,
+        negrita: b & (1 << 18) != 0 || peso.map_or(tallo >= 140.0, |p| p >= 600.0),
     }
 }
 
@@ -480,10 +483,15 @@ impl Compuesta {
     fn unicode_invisible(&self, codigo: u32, cid: u32, bytes: usize) -> bool {
         let u = match self.textos.as_ref().and_then(|t| t.texto(codigo)) {
             Some(t) => t.chars().next().map(|c| c as u32),
-            None => self
-                .cmap
-                .unicode_predefinido(codigo, bytes)
-                .or_else(|| if self.unicode || self.orden == Orden::Unicode { Some(codigo) } else { Some(cid) }),
+            None => self.cmap.unicode_predefinido(codigo, bytes).or_else(|| {
+                if self.unicode || self.orden == Orden::Unicode {
+                    Some(codigo)
+                } else if self.orden == Orden::Japan1 {
+                    CMap::unijis_a_unicode(cid)
+                } else {
+                    Some(cid)
+                }
+            }),
         };
         u.is_some_and(es_invisible)
     }
@@ -499,8 +507,9 @@ impl Compuesta {
                 }
                 None if self.unicode || self.orden == Orden::Unicode => codigo,
                 None => match (self.orden, cid) {
-                    (Orden::Cjk, 1..=95) => cid + 31,
-                    (Orden::Cjk, 231..=325) => cid - 199, // las de media anchura de Japan1
+                    (Orden::Japan1 | Orden::Cjk, 1..=95) => cid + 31,
+                    (Orden::Japan1 | Orden::Cjk, 231..=325) => cid - 199, // las de media anchura de Japan1
+                    (Orden::Japan1, _) => CMap::unijis_a_unicode(cid)?,
                     (Orden::Cjk, _) => return None,
                     _ => unicode_de_glifo(cid)?,
                 },
@@ -508,7 +517,7 @@ impl Compuesta {
             return p.por_unicode(u).or_else(|| respaldo?.por_unicode(u).map(|g| g | GLIFO_RESPALDO));
         }
         if let Some(m) = &self.a_gid {
-            let i = cid as usize * 2;
+            let i = (cid as usize).checked_mul(2)?;
             return Some((*m.get(i)? as u32) << 8 | *m.get(i + 1)? as u32);
         }
         p.por_cid(cid)
@@ -535,6 +544,10 @@ fn simple(doc: &Documento, d: &Dic) -> Option<(Simple, Arc<Programa>, Option<Arc
     let falta = fd.and_then(|d| doc.numero(d.get(b"MissingWidth")?)).unwrap_or(0.0);
     let hay = declarados.iter().any(Option::is_some);
     let mut s = Simple { glifos: vec![None; 256], anchos: vec![0.0; 256], estrecha: vec![1.0; 256] };
+    // Muchos subconjuntos carecen de glifos para códigos sin usar. Solo descomprimir
+    // el mapa si falla la búsqueda de un código que la fuente declara.
+    let textos_simple =
+        std::cell::LazyCell::new(|| d.get(b"ToUnicode").and_then(|o| bytes_de(doc, o, TOPE_CMAP)).map(|b| CMap::leer(&b, None)));
     for c in 0..=255u8 {
         let i = c as usize;
         let n = dif.get(&c).map(String::as_str).or_else(|| base.and_then(|b| b.nombre(c)));
@@ -546,7 +559,14 @@ fn simple(doc: &Documento, d: &Dic) -> Option<(Simple, Arc<Programa>, Option<Arc
         };
         let g = if p.es_truetype() && !sustituida {
             let n = n.or_else(|| if simbolica { None } else { Codificacion::Estandar.nombre(c) });
-            p.truetype_simple(c, n, simbolica)
+            p.truetype_simple(c, n, simbolica).or_else(|| {
+                if hay && declarados[i].is_none() {
+                    return None;
+                }
+                let texto = textos_simple.as_ref()?.texto(c as u32)?;
+                // Una ligadura no se puede sustituir por su primera letra.
+                p.por_unicode(texto.parse::<char>().ok()? as u32)
+            })
         } else {
             match n {
                 Some(n) => por_nombre(n).or_else(|| if dif.contains_key(&c) { None } else { p.por_codigo(c) }),
@@ -611,8 +631,10 @@ fn compuesta(doc: &Documento, d: &Dic) -> Option<CompuestaConProgramas> {
     let est = estilo(doc, fd);
     let info = h.get(b"CIDSystemInfo").and_then(|o| doc.resolver(o).ok());
     let orden = info.as_ref().and_then(|v| v.como_dic()).and_then(|d| doc.resolver(d.get(b"Ordering")?).ok());
-    let cjk = matches!(orden.as_deref(), Some(Objeto::Cadena(s)) if [&b"Japan1"[..], b"GB1", b"CNS1", b"Korea1", b"KR"].contains(&s.as_slice()));
-    let cjk_unicode = cjk && (unicode || textos.is_some() || cmap.tiene_unicode());
+    let japan1 = matches!(orden.as_deref(), Some(Objeto::Cadena(s)) if s.as_slice() == b"Japan1");
+    let cjk =
+        japan1 || matches!(orden.as_deref(), Some(Objeto::Cadena(s)) if [&b"GB1"[..], b"CNS1", b"Korea1", b"KR"].contains(&s.as_slice()));
+    let cjk_unicode = japan1 || (cjk && (unicode || textos.is_some() || cmap.tiene_unicode()));
     let p = propio.or_else(|| {
         if cjk_unicode && let Some(p) = fuentes::japonesa() {
             return Some(p);
@@ -635,7 +657,15 @@ fn compuesta(doc: &Documento, d: &Dic) -> Option<CompuestaConProgramas> {
         a_gid: h.get(b"CIDToGIDMap").and_then(|o| bytes_de(doc, o, 1 << 17)),
         sustituida,
         textos,
-        orden: if directo { Orden::Unicode } else if cjk { Orden::Cjk } else { Orden::Glifos },
+        orden: if directo {
+            Orden::Unicode
+        } else if japan1 {
+            Orden::Japan1
+        } else if cjk {
+            Orden::Cjk
+        } else {
+            Orden::Glifos
+        },
         anchos: rangos::<1>(doc, h.get(b"W")).into_iter().map(|(a, b, [w])| (a, b, w)).collect(),
         dw: h.get(b"DW").and_then(|o| doc.numero(o)).unwrap_or(1000.0),
         verticales: rangos::<3>(doc, h.get(b"W2")),
@@ -866,5 +896,37 @@ impl CacheFuentes {
         let f = Fuente::cargar(doc, o).map(Arc::new);
         self.fuentes.lock().ok()?.insert(r, f.clone());
         f
+    }
+}
+
+#[cfg(test)]
+mod pruebas {
+    use super::*;
+
+    #[test]
+    fn japan1_respeta_el_mapa_explicito_y_el_programa_incrustado() {
+        let p = fuentes::japonesa().expect("sustituta japonesa");
+        let mut f = Compuesta {
+            cmap: CMap::identidad(false),
+            unicode: false,
+            ascii: None,
+            a_gid: None,
+            sustituida: true,
+            textos: None,
+            orden: Orden::Japan1,
+            anchos: vec![],
+            dw: 1000.0,
+            verticales: vec![],
+            dw2: [880.0, -1000.0],
+        };
+        let buscar = |f: &Compuesta| f.glifo(&p, None, 843, 843, 2);
+        assert_eq!(buscar(&f), p.por_unicode('あ' as u32));
+        f.orden = Orden::Cjk;
+        assert_eq!(buscar(&f), None);
+        f.orden = Orden::Japan1;
+        f.textos = Some(CMap::leer(b"1 beginbfchar <034b> <3044> endbfchar", None));
+        assert_eq!(buscar(&f), p.por_unicode('い' as u32));
+        f.sustituida = false;
+        assert_eq!(buscar(&f), Some(843));
     }
 }

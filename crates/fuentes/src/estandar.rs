@@ -127,6 +127,17 @@ mod pruebas {
     }
 
     #[test]
+    fn sustitutas_independientes_del_sistema() {
+        for (nombre, familia) in [("Arial", "Helvetica"), ("TimesNewRoman", "Times-Roman"), ("CourierNew", "Courier")] {
+            let abrir = |n| estandar(n, Estilo::default()).expect("sustituta").0;
+            assert!(Arc::ptr_eq(&abrir(nombre), &abrir(familia)));
+        }
+        assert_eq!(unicode_de_glifo(3), Some(' ' as u32));
+        // El orden posterior al repertorio Macintosh depende de cada programa.
+        assert_eq!(unicode_de_glifo(258), None);
+    }
+
+    #[test]
     fn todos_los_glifos_caben() {
         for i in 0..14 {
             let p = programa(i).expect("abre");

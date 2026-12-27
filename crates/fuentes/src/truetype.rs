@@ -123,6 +123,7 @@ impl TrueType {
             u().and_then(|u| self.por_unicode(u))
                 .or_else(|| Codificacion::Mac.codigo(n).and_then(|c| self.carta(1, 0, c as u32)))
                 .or_else(|| self.por_nombre(n))
+                .or_else(|| glifo_numerico(n, self.n))
         };
         // Aunque lo suyo sea una vía, muchas fuentes solo tienen la otra.
         let g = if simbolica && !(nombre.is_some() && self.cartas.iter().all(|k| (k.plataforma, k.codificacion) == (3, 1))) {
@@ -360,9 +361,43 @@ fn trazar(forma: &Forma, e: f64, sal: &mut Contorno) {
     }
 }
 
+/// Nombres de glifo que designan directamente un índice de glifo (`g5167`, `gid123`, `glyph42`, `C12`).
+fn glifo_numerico(n: &str, limite: usize) -> Option<u32> {
+    let resto = n
+        .strip_prefix("glyph")
+        .or_else(|| n.strip_prefix("gid"))
+        .or_else(|| n.strip_prefix('g'))
+        .or_else(|| n.strip_prefix('G'))
+        .or_else(|| n.strip_prefix('C'))?;
+    if resto.is_empty() || !resto.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let gid = resto.parse::<u32>().ok()?;
+    ((gid as usize) < limite).then_some(gid)
+}
+
 /// Una Bézier cuadrática escrita como cúbica.
 fn cuadratica(a: [f64; 2], c: [f64; 2], b: [f64; 2]) -> Seg {
     let t = 2.0 / 3.0;
     let f = |p: [f64; 2], k: usize| p[k] + t * (c[k] - p[k]);
     Seg::Curva([f(a, 0), f(a, 1), f(b, 0), f(b, 1), b[0], b[1]])
+}
+
+#[cfg(test)]
+mod pruebas {
+    use super::*;
+
+    #[test]
+    fn nombres_numericos_de_glifo() {
+        assert_eq!(glifo_numerico("g5167", 21991), Some(5167));
+        assert_eq!(glifo_numerico("gid42", 100), Some(42));
+        assert_eq!(glifo_numerico("glyph0", 10), Some(0));
+        assert_eq!(glifo_numerico("C15", 20), Some(15));
+        assert_eq!(glifo_numerico("g5167", 5000), None);
+        assert_eq!(glifo_numerico("g", 100), None);
+        assert_eq!(glifo_numerico("gamma", 100), None);
+        assert_eq!(glifo_numerico("gid100", 100), None);
+        assert_eq!(glifo_numerico("G4294967296", 100), None);
+        assert_eq!(glifo_numerico("g+1", 100), None);
+    }
 }
