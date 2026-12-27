@@ -61,10 +61,10 @@ const TOPE_FILA: usize = 1 << 15;
 /// Cortes por cruces que se resuelven exactos en una franja.
 const TOPE_CRUCES: usize = 256;
 /// Rejilla de las filas densas.
-const SUB_X: usize = 256;
+const SUB_X: usize = 1024;
 const LINEAS: usize = 16;
 /// Píxeles por loseta horizontal en las filas densas: mantiene `delta` en caché L2.
-const LOSETA_X: usize = 64;
+const LOSETA_X: usize = 16;
 /// Dónde cae dentro de su casilla la muestra de cada línea (secuencia de van der Corput centrada).
 /// Repartidas así, un lado vertical se resuelve a `1 / (SUB_X * LINEAS)` de píxel.
 const FASES: [f32; LINEAS] = {
@@ -78,6 +78,28 @@ const FASES: [f32; LINEAS] = {
         l += 1;
     }
     f
+};
+/// Posición estratificada dentro de cada subfila `[l/LINEAS, (l+1)/LINEAS)`: rompe el aliasing
+/// periódico en Y con pasos coprimos de razón áurea, simétricos por mitades para conservar áreas
+/// lineales sin sesgo (`media exacta = 0,5` en cada mitad).
+const Y_OFF: [f32; LINEAS] = {
+    const PASO: usize = SUB_X / LINEAS;
+    const MULT: usize = ((PASO as f64 * 0.618_033_988_749_894_9) as usize) | 1;
+    let mut y = [0.5; LINEAS];
+    let q = LINEAS / 4;
+    let mut k = 0;
+    while k < q {
+        let m0 = (k * MULT + MULT / 2) % PASO;
+        let u0 = (m0 as f32 + 0.5) / PASO as f32;
+        y[k] = u0;
+        y[LINEAS / 2 - 1 - k] = 1.0 - u0;
+        let m1 = ((k + q) * MULT + MULT / 2) % PASO;
+        let u1 = (m1 as f32 + 0.5) / PASO as f32;
+        y[LINEAS / 2 + k] = u1;
+        y[LINEAS - 1 - k] = 1.0 - u1;
+        k += 1;
+    }
+    y
 };
 /// Dos alturas más cercanas que esto son la misma.
 const EPS: f64 = 1e-7;
@@ -524,7 +546,6 @@ impl Escaner {
         let margen = 1.0 / k;
         let h = alto as f64;
         let wf = w as f64;
-        let ult = (LINEAS - 1) as f64;
 
         for e in &self.aristas {
             let dir16 = e.dir as i16;
@@ -542,7 +563,7 @@ impl Escaner {
                 }
                 let t0 = ((xmin.max(0.0) as usize) / LOSETA_X).min(nt - 1);
                 let t1 = ((xmax.min(wf) as usize) / LOSETA_X).min(nt - 1);
-                if t1 - t0 <= 1 {
+                if t1 - t0 <= 2 {
                     let idx_dir = (e.dir < 0) as usize;
                     let m = (e.m * inv_l) as f32;
                     for (t, lista) in self.enteras[idx_dir].iter_mut().enumerate().take(t1 + 1).skip(t0) {
@@ -565,19 +586,24 @@ impl Escaner {
                 let yl = f as f64;
                 let ra = y0.max(yl);
                 let rb = y1.min(yl + 1.0);
-                let s0 = (ra - yl) * LINEAS as f64 - 0.5;
-                let s1 = (rb - yl) * LINEAS as f64 - 0.5;
-                if s1 <= 0.0 || s0 > ult {
-                    continue;
-                }
-                let a = s0.ceil().max(0.0) as usize;
-                let b = (s1.ceil() as usize).min(LINEAS);
+                let fa_l = ((ra - yl) * LINEAS as f64).floor().clamp(0.0, (LINEAS - 1) as f64) as usize;
+                let a = if yl + (fa_l as f64 + Y_OFF[fa_l] as f64) * paso_y >= ra { fa_l } else { fa_l + 1 };
+                let b = if rb >= yl + 1.0 {
+                    LINEAS
+                } else {
+                    let fb_l = ((rb - yl) * LINEAS as f64).floor().clamp(0.0, (LINEAS - 1) as f64) as usize;
+                    if yl + (fb_l as f64 + Y_OFF[fb_l] as f64) * paso_y < rb { fb_l + 1 } else { fb_l }
+                };
                 if a >= b {
                     continue;
                 }
-                let ya_s = yl + (a as f64 + 0.5) * paso_y;
+                let ya_s = yl + (a as f64 + Y_OFF[a] as f64) * paso_y;
                 let xa = e.x(ya_s);
-                let xb = if b - a > 1 { e.x(yl + ((b - 1) as f64 + 0.5) * paso_y) } else { xa };
+                let xb = if b - a > 1 {
+                    e.x(yl + ((b - 1) as f64 + Y_OFF[b - 1] as f64) * paso_y)
+                } else {
+                    xa
+                };
                 let xmin = xa.min(xb) - margen;
                 let xmax = xa.max(xb) + margen;
                 let base_f = f * nt;
@@ -597,7 +623,7 @@ impl Escaner {
                     // Una arista casi horizontal puede abarcar miles de losetas. Guardar solo la
                     // intersección de cada línea, con coste independiente del ancho de la página.
                     for l in a..b {
-                        let x = e.x(yl + (l as f64 + 0.5) * paso_y);
+                        let x = e.x(yl + (l as f64 + Y_OFF[l] as f64) * paso_y);
                         if x >= wf {
                             continue;
                         }
@@ -622,11 +648,12 @@ impl Escaner {
                         *vl = vl.wrapping_add(dir16);
                     }
                 }
+                let (x_ref, m_loc) = if b - a == 1 { (xa, 0.0) } else { (e.x(yl), m) };
                 for t in t0..=t1 {
                     let tx0 = (t * LOSETA_X) as f64;
                     self.compactas[base_f + t].push(Compacta {
-                        x: ((xa - tx0) * k) as f32,
-                        m,
+                        x: ((x_ref - tx0) * k) as f32,
+                        m: m_loc,
                         a: a as u8,
                         b: b as u8,
                         dir: dir8,
@@ -644,7 +671,7 @@ impl Escaner {
         // Sumar 2^23 deja en los bits bajos el entero más cercano.
         const DOS23: f32 = 8388608.0;
         let fase: [f32; LINEAS] = std::array::from_fn(|l| FASES[l] - 0.5);
-        let linea: [f32; LINEAS] = std::array::from_fn(|l| l as f32 + 0.5);
+        let linea: [f32; LINEAS] = std::array::from_fn(|l| l as f32 + Y_OFF[l]);
         let ini = (f * LINEAS) as f32;
         let nt = self.losetas_x;
         let base_f = f * nt;
@@ -698,7 +725,7 @@ impl Escaner {
                 if c.a == 0 && c.b == LINEAS as u8 {
                     let mut idx = [0usize; LINEAS];
                     for l in 0..LINEAS {
-                        idx[l] = casilla(c.x + c.m * l as f32 + fase[l]);
+                        idx[l] = casilla(c.x + c.m * linea[l] + fase[l]);
                     }
                     for l in 0..LINEAS {
                         let d = &mut delta[idx[l]][l];
@@ -707,11 +734,9 @@ impl Escaner {
                 } else {
                     let a = c.a as usize;
                     let b = c.b as usize;
-                    let mut x = c.x;
                     for l in a..b {
-                        let d = &mut delta[casilla(x + fase[l])][l];
+                        let d = &mut delta[casilla(c.x + c.m * linea[l] + fase[l])][l];
                         *d = d.wrapping_add(dir);
-                        x += c.m;
                     }
                 }
             }
@@ -727,13 +752,14 @@ impl Escaner {
 fn sumar_densa<const PAR_IMPAR: bool>(delta: &mut [[i16; LINEAS]], cob: &mut [f32], mut v: [i16; LINEAS]) {
     for (c, bloque) in cob.iter_mut().zip(delta.as_chunks_mut::<SUB_X>().0) {
         let mut m = [0i16; LINEAS];
-        for d in bloque.iter() {
+        for d in bloque.iter_mut() {
+            let dv = *d;
+            *d = [0; LINEAS];
             for l in 0..LINEAS {
-                v[l] = v[l].wrapping_add(d[l]);
+                v[l] = v[l].wrapping_add(dv[l]);
                 m[l] += if PAR_IMPAR { v[l] & 1 } else { (v[l] != 0) as i16 };
             }
         }
-        bloque.fill([0; LINEAS]);
         *c = m.iter().map(|&m| m as i32).sum::<i32>() as f32 * (1.0 / (SUB_X * LINEAS) as f32);
     }
     // Lo que cae más allá del borde.

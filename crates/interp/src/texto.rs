@@ -93,7 +93,7 @@ pub struct Fuentes<'a> {
     ultima: Option<(Nombre, Option<Propia>)>,
     /// Caché local de índices en `Lista::mascaras` para evitar `Mutex` y hashes por carácter.
     lista_sello: u64,
-    clave_dir: (u64, [i32; 4]),
+    clave_dir: (u64, [i32; 4], u8),
     directo: Vec<u32>,
     locales: HashMap<ClaveGlifo, u32>,
 }
@@ -115,7 +115,7 @@ impl<'a> Fuentes<'a> {
             por_nombre: HashMap::new(),
             ultima: None,
             lista_sello: 0,
-            clave_dir: (0, [0; 4]),
+            clave_dir: (0, [0; 4], 0),
             directo: Vec::new(),
             locales: HashMap::new(),
         }
@@ -128,7 +128,7 @@ impl<'a> Fuentes<'a> {
             if self.lista_sello != 0 {
                 self.locales.clear();
                 self.directo.fill(NO_CACHEADO);
-                self.clave_dir = (0, [0; 4]);
+                self.clave_dir = (0, [0; 4], 0);
             }
             self.lista_sello = sello;
         }
@@ -722,12 +722,19 @@ impl Interprete<'_> {
                                 base_lin_q[3],
                             ]
                         };
-                        // Cuantización subpíxel 4×2 en todos los tamaños.
-                        let (qx, qy) = ((m.e * 4.0).round() as i64, (m.f * 2.0).round() as i64);
-                        let (px_x, fx) = (qx.div_euclid(4) as i32, qx.rem_euclid(4) as u8);
-                        let (px_y, fy) = (qy.div_euclid(2) as i32, qy.rem_euclid(2) as u8);
-                        let sub = fx | (fy << 2);
-                        let clave_dir = (fid, lin);
+                        // En texto pequeño una fracción de píxel cambia mucho la forma de la letra.
+                        // Al ampliar, conservar las ocho fases habituales para contener la caché.
+                        // La clave siempre expresa octavos, incluso si cambia la rejilla.
+                        let fino = tam_px < 32.0;
+                        let (nx, ny) = if fino { (8, 8) } else { (4, 2) };
+                        let fase = |v: f64, n: i64| {
+                            let q = (v * n as f64).round() as i64;
+                            (q.div_euclid(n) as i32, (q.rem_euclid(n) * (8 / n)) as u8)
+                        };
+                        let (px_x, fx) = fase(m.e, nx);
+                        let (px_y, fy) = fase(m.f, ny);
+                        let sub = fx | (fy << 3);
+                        let clave_dir = (fid, lin, if fino { fy } else { 8 });
                         let en_directo = g < 256;
                         if en_directo && self.fuentes.clave_dir != clave_dir {
                             if self.fuentes.directo.is_empty() {
@@ -737,7 +744,7 @@ impl Interprete<'_> {
                             }
                             self.fuentes.clave_dir = clave_dir;
                         }
-                        let slot = (g as usize) * 8 + sub as usize;
+                        let slot = (g as usize) * 8 + if fino { fx } else { (fx >> 1) | fy } as usize;
                         let mut idx = if en_directo {
                             self.fuentes.directo[slot]
                         } else {
@@ -863,8 +870,8 @@ impl Interprete<'_> {
                 lin[1] as f64 / 64.0,
                 lin[2] as f64 / 64.0,
                 lin[3] as f64 / 64.0,
-                fx as f64 * 0.25,
-                fy as f64 * 0.5,
+                fx as f64 * 0.125,
+                fy as f64 * 0.125,
             );
             let caja = Caja::new(x0, y0, x1, y1).por(&m_rel);
             let ox = caja.x0.floor() as i64;
