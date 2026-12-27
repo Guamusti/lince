@@ -100,6 +100,13 @@ impl Cifrado {
             }
         };
         let (cadenas, streams) = (metodo(b"StrF"), metodo(b"StmF"));
+        // Solo se muestra el cuerpo en claro si el documento declara expresamente
+        // que cifra adjuntos y deja las cadenas y los flujos de página sin cifrar.
+        // Un filtro ausente, desconocido o ilegible no acredita esa condición.
+        let identidad = |k: &[u8]| campo(doc, d, k).is_some_and(|o| o.es_nombre(b"Identity"));
+        if matches!(v, 4 | 5) && identidad(b"StrF") && identidad(b"StmF") && metodo(b"EFF") != Metodo::Nada {
+            return Ok(Cifrado { clave: Vec::new(), cadenas: Metodo::Nada, streams: Metodo::Nada });
+        }
         let clave = if r >= 5 {
             let (u, ue, o, oe) = (cadena(b"U")?, cadena(b"UE")?, cadena(b"O")?, cadena(b"OE")?);
             clave_256(bytes_cadena(&u), bytes_cadena(&ue), bytes_cadena(&o), bytes_cadena(&oe), contrasena, r)
@@ -314,6 +321,70 @@ impl Origen for ConAes {
             if let Some(iv) = &mut self.iv {
                 self.c.descifrar(iv, &mut self.listo[desde..]);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod pruebas {
+    use std::sync::Arc;
+
+    use crate::{Documento, FuenteMemoria};
+
+    fn pdf_con_encrypt(encrypt: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"%PDF-1.7\n");
+        let mut offs = vec![0usize];
+        let mut obj = |n: usize, cuerpo: &str| {
+            offs.push(out.len());
+            out.extend_from_slice(format!("{n} 0 obj\n{cuerpo}\nendobj\n").as_bytes());
+        };
+        obj(1, "<< /Type /Catalog /Pages 2 0 R >>");
+        obj(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+        obj(3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R >>");
+        obj(4, "<< /Length 4 >>\nstream\n0 g\nendstream");
+        obj(5, encrypt);
+        let xref = out.len();
+        out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", offs.len()).as_bytes());
+        for &o in &offs[1..] {
+            out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(
+            format!("trailer\n<< /Size {} /Root 1 0 R /Encrypt 5 0 R /ID [<01> <01>] >>\nstartxref\n{xref}\n%%EOF\n", offs.len())
+                .as_bytes(),
+        );
+        out
+    }
+
+    #[test]
+    fn solo_adjuntos_cifrados_abre_sin_clave() {
+        for auth in ["/AuthEvent /EFOpen", ""] {
+            let enc = format!(
+                "<< /Filter /Standard /V 5 /R 6 /Length 256 /P -4 /U <{u}> /O <{u}> /UE <{k}> /OE <{k}> \
+                 /CF << /StdCF << {auth} /CFM /AESV3 /Length 32 >> >> /StmF /Identity /StrF /Identity /EFF /StdCF >>",
+                u = "aa".repeat(48),
+                k = "bb".repeat(32),
+            );
+            let doc = Documento::abrir(Arc::new(FuenteMemoria(pdf_con_encrypt(&enc)))).expect("debe abrir sin clave");
+            assert_eq!(doc.paginas().expect("páginas").len(), 1);
+        }
+    }
+
+    #[test]
+    fn cifrado_de_documento_sigue_pidiendo_clave() {
+        let enc = format!(
+            "<< /Filter /Standard /V 5 /R 6 /Length 256 /P -4 /U <{u}> /O <{u}> /UE <{k}> /OE <{k}> \
+             /CF << /StdCF << /AuthEvent /DocOpen /CFM /AESV3 /Length 32 >> >> /StmF /StdCF /StrF /StdCF >>",
+            u = "aa".repeat(48),
+            k = "bb".repeat(32),
+        );
+        for dic in [
+            enc.clone(),
+            enc.replace("/StmF /StdCF", "/StmF /Identity /EFF /StdCF"),
+            enc.replace("/StrF /StdCF", "/StrF /Identity /EFF /StdCF"),
+            enc.replace("/StmF /StdCF /StrF /StdCF", "/StmF /Invalido /StrF /Identity /EFF /StdCF"),
+        ] {
+            assert!(Documento::abrir(Arc::new(FuenteMemoria(pdf_con_encrypt(&dic)))).is_err());
         }
     }
 }
