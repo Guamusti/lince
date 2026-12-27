@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use fuentes::Seg;
 use raster::{Caja, Estampa, GlifoRaster, Matriz, Menudo, Mezcla, Op, Regla, Tinta, Trayecto};
@@ -96,8 +96,6 @@ pub struct Fuentes<'a> {
     clave_dir: (u64, [i32; 4]),
     directo: Vec<u32>,
     locales: HashMap<ClaveGlifo, u32>,
-    /// Búfer reutilizable de diferencias de área para rasterización analítica directa de glifos.
-    ras_acc: Vec<f32>,
 }
 
 impl<'a> Fuentes<'a> {
@@ -120,7 +118,6 @@ impl<'a> Fuentes<'a> {
             clave_dir: (0, [0; 4]),
             directo: Vec::new(),
             locales: HashMap::new(),
-            ras_acc: Vec::new(),
         }
     }
 
@@ -710,7 +707,7 @@ impl Interprete<'_> {
                                 base_lin_q[3],
                             ]
                         };
-                        // Cuantización subpíxel 4×2 en todos los tamaños (mantiene posición y masa de tinta exactas).
+                        // Cuantización subpíxel 4×2 en todos los tamaños.
                         let (qx, qy) = ((m.e * 4.0).round() as i64, (m.f * 2.0).round() as i64);
                         let (px_x, fx) = (qx.div_euclid(4) as i32, qx.rem_euclid(4) as u8);
                         let (px_y, fy) = (qy.div_euclid(2) as i32, qy.rem_euclid(2) as u8);
@@ -737,7 +734,7 @@ impl Interprete<'_> {
                             idx = if let Some(&prev) = self.fuentes.locales.get(&ck) {
                                 prev
                             } else {
-                                let res = self.obtener_o_rasterizar_glifo(f, g, ck, lin, fx, fy);
+                                let res = self.preparar_glifo(f, g, ck, lin, fx, fy);
                                 let nuevo = match res {
                                     ResGlifo::Mascara(arc) => {
                                         let i = self.destino.lista.agregar_mascara(arc);
@@ -824,9 +821,9 @@ impl Interprete<'_> {
         Ok(())
     }
 
-    /// Busca en la caché compartida o rasteriza una sola vez el glifo en cobertura analítica `0..=255`.
+    /// Calcula la caja ahora. El rasterizador reparte las máscaras nuevas junto a las bandas.
     #[allow(clippy::too_many_arguments)]
-    fn obtener_o_rasterizar_glifo(
+    fn preparar_glifo(
         &mut self,
         f: &Arc<Fuente>,
         gid: u32,
@@ -841,7 +838,6 @@ impl Interprete<'_> {
                 None => ResGlifo::Vacio,
             };
         }
-        let mut ras_acc = std::mem::take(&mut self.fuentes.ras_acc);
         let res = f.con_glifo(gid, |gl| {
             if gl.c.segs.is_empty() {
                 return ResGlifo::Vacio;
@@ -867,19 +863,26 @@ impl Interprete<'_> {
                 return ResGlifo::Grande;
             }
             let m_ras = Matriz::new(m_rel.a, m_rel.b, m_rel.c, m_rel.d, m_rel.e - ox as f64, m_rel.f - oy as f64);
-            let cobertura = if gl.vueltas() != 0 {
-                rasterizar_segs_f32(&mut ras_acc, &gl.c.segs, &m_ras, w as usize, h as usize)
-            } else {
-                // Si dos contornos se pisan, sumar sus áreas contaría tinta dos veces.
-                let mut t = Trayecto::new();
-                contornear(&mut t, gl, &m_ras);
-                t.terminar();
-                raster::RasterGlifo::default().rasterizar(&t, w as usize, h as usize, 0)
-            };
-            let Some(cob) = cobertura else { return ResGlifo::Vacio };
-            ResGlifo::Mascara(Arc::new(GlifoRaster { ox: ox as i16, oy: oy as i16, ancho: w as u16, alto: h as u16, cob }))
+            let gl = Arc::clone(gl);
+            let (w, h) = (w as usize, h as usize);
+            ResGlifo::Mascara(Arc::new(GlifoRaster {
+                ox: ox as i16,
+                oy: oy as i16,
+                ancho: w as u16,
+                alto: h as u16,
+                cob: LazyLock::new(Box::new(move || {
+                    if gl.vueltas() != 0 {
+                        rasterizar_segs_f32(&mut Vec::new(), &gl.c.segs, &m_ras, w, h)
+                    } else {
+                        // Si dos contornos se pisan, sumar sus áreas contaría tinta dos veces.
+                        let mut t = Trayecto::new();
+                        contornear(&mut t, &gl, &m_ras);
+                        t.terminar();
+                        raster::RasterGlifo::default().rasterizar(&t, w, h, 0)
+                    }
+                })),
+            }))
         });
-        self.fuentes.ras_acc = ras_acc;
         let res = res.unwrap_or(ResGlifo::Vacio);
         match &res {
             ResGlifo::Mascara(m) => self.fuentes.cache().glifos.guardar(ck, Some(m.clone())),

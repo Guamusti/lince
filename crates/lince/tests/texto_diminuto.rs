@@ -119,3 +119,36 @@ fn glifos_cacheados_en_varias_bandas_igual_que_contornos() {
     let media_ex: f64 = ex_rap.iter().zip(&ex_ref).map(|(a, b)| a.abs_diff(*b) as f64).sum::<f64>() / ex_rap.len() as f64;
     assert!(media_ex < 0.15, "diferencia en rejilla 1/4 px demasiado alta: {media_ex:.4}");
 }
+
+#[test]
+fn las_mascaras_compartidas_dan_los_mismos_bytes_con_uno_o_varios_hilos() {
+    let mut p = Pdf::new();
+    let cat = p.reservar();
+    let pags = p.reservar();
+    let f = p.obj("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>");
+    // Una misma letra cruza varias bandas y se repite en distintas fases subpíxel.
+    // La última letra supera el tamaño de la caché y debe seguir por contornos.
+    let mut texto = String::from("BT /F 39 Tf ");
+    for i in 0..10 {
+        let x = 1.0 + (i % 4) as f64 * 0.25;
+        let y = 16.0 + i as f64 * 40.5;
+        texto += &format!("1 0 0 1 {x} {y} Tm (BO8gq@% Afiy) Tj ");
+    }
+    texto += "/F 202 Tf 1 0 0 1 305 90 Tm (H) Tj ET";
+    let c = p.flujo("", texto.as_bytes());
+    let pag = p.obj(format!(
+        "<< /Type /Page /Parent {pags} 0 R /MediaBox [0 0 480 420] /Contents {c} 0 R /Resources << /Font << /F {f} 0 R >> >> >>"
+    ));
+    p.poner(pags, format!("<< /Type /Pages /Kids [{pag} 0 R] /Count 1 >>"));
+    p.poner(cat, format!("<< /Type /Catalog /Pages {pags} 0 R >>"));
+    let pdf = Arc::new(FuenteMemoria(p.terminar(cat)));
+    let sec = Documento::abrir_con(pdf.clone(), Arc::new(lince::Secuencial)).expect("secuencial");
+    let par = Documento::abrir_con(pdf, Arc::new(lince::Hilos::new(4))).expect("paralelo");
+    let esperado = sec.dibujar(1, 480).expect("dibujar").rgb;
+    assert!(esperado.iter().filter(|&&c| c < 128).count() > 10_000);
+    for _ in 0..3 {
+        let pag = par.dibujar(1, 480).expect("dibujar en paralelo");
+        assert!(pag.rgb == esperado);
+        par.reciclar(pag.rgb);
+    }
+}

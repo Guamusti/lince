@@ -1,7 +1,7 @@
 //! Pinta una lista de dibujo en una banda de filas, y reparte las bandas entre los hilos.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use crate::cobertura::{Escaner, Trecho};
 use crate::costuras::{descarta, plan_costuras};
@@ -746,6 +746,7 @@ impl<'a> Banda<'a> {
                 if x0 >= x1 || y0 >= y1 {
                     continue;
                 }
+                let Some(cob) = &*masc.cob else { continue };
                 for y in y0..y1 {
                     let yu = y as usize;
                     let (e0, e1) = self.filas(yu);
@@ -755,7 +756,7 @@ impl<'a> Banda<'a> {
                     }
                     self.volcar_en(yu, a, b);
                     let my = ((y - gy0) / esc) as usize;
-                    let fila_m = &masc.cob[my * masc.ancho as usize..];
+                    let fila_m = &cob[my * masc.ancho as usize..];
                     let base_px = yu * self.ancho;
                     for x in a..b {
                         let mx = ((x as i32 - gx0) / esc) as usize;
@@ -798,6 +799,7 @@ impl<'a> Banda<'a> {
             if x0 >= x1 || y0 >= y1 {
                 continue;
             }
+            let Some(cob) = &*masc.cob else { continue };
             for y in y0..y1 {
                 let yu = y as usize;
                 let (e0, e1) = self.filas(yu);
@@ -807,7 +809,7 @@ impl<'a> Banda<'a> {
                 }
                 self.volcar_en(yu, a, b);
                 let src_off = ((y - gy0) * mw + (a as i32 - gx0)) as usize;
-                let src = &masc.cob[src_off..src_off + (b - a)];
+                let src = &cob[src_off..src_off + (b - a)];
                 if rapido {
                     let dst = &mut self.px[yu * self.ancho + a..yu * self.ancho + b];
                     for (p, &c) in dst.iter_mut().zip(src) {
@@ -2077,11 +2079,14 @@ impl Taller {
     }
 }
 
-/// Los paths de unas listas que aún no se sabe si son simples, repartidos en lotes.
+const GLIFOS_POR_LOTE: usize = 8;
+
+/// Contornos y máscaras que se pueden resolver antes de que las bandas se esperen entre sí.
 struct Dudas<'a> {
     listas: Listas<'a>,
     /// Lista y dudoso donde empieza cada lote, y al final donde acaba todo.
     cortes: Vec<(usize, usize)>,
+    glifos: Vec<&'a crate::GlifoRaster>,
     lotes: usize,
 }
 
@@ -2089,8 +2094,10 @@ impl<'a> Dudas<'a> {
     fn new(listas: Listas<'a>) -> Self {
         const PUNTOS: usize = 2000;
         let mut cortes = vec![(0, 0)];
+        let mut glifos = Vec::new();
         let mut n = 0;
         for (l, (lista, _)) in listas.iter().map(|l| &**l).enumerate() {
+            glifos.extend(lista.mascaras.iter().filter(|m| LazyLock::get(&m.cob).is_none()).map(Arc::as_ref));
             for k in 0..lista.dudosos() {
                 if n >= PUNTOS {
                     cortes.push((l, k));
@@ -2101,10 +2108,19 @@ impl<'a> Dudas<'a> {
         }
         let lotes = if n > 0 { cortes.len() } else { cortes.len() - 1 };
         cortes.push((listas.len(), 0));
-        Dudas { listas, cortes, lotes }
+        let lotes = lotes + glifos.len().div_ceil(GLIFOS_POR_LOTE);
+        Dudas { listas, cortes, glifos, lotes }
     }
 
     fn mirar(&self, i: usize) {
+        let n = self.glifos.len().div_ceil(GLIFOS_POR_LOTE);
+        if i < n {
+            for g in self.glifos[i * GLIFOS_POR_LOTE..].iter().take(GLIFOS_POR_LOTE) {
+                LazyLock::force(&g.cob);
+            }
+            return;
+        }
+        let i = i - n;
         let (a, b) = (self.cortes[i], self.cortes[i + 1]);
         for (l, (lista, _)) in self.listas.iter().map(|l| &**l).enumerate().take(b.0 + 1).skip(a.0) {
             let fin = if l == b.0 { b.1 } else { lista.dudosos() };

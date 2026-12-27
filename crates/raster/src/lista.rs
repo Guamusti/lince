@@ -1,7 +1,7 @@
 //! Lista de dibujo: lo que hay que pintar, ya en píxeles, para que cada banda lo pinte por su cuenta.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 static SIG_SELLO: AtomicU64 = AtomicU64::new(1);
 
@@ -153,14 +153,18 @@ pub enum Op {
     Patron(Box<RellenoPatron>),
 }
 
-/// Cobertura analítica (0..=255) de un glifo ya rasterizado, relativa a su posición entera.
+/// Cada máscara se calcula una sola vez, aunque varias bandas la necesiten a la vez.
+/// El inicializador se libera en cuanto termina y no retiene el contorno entre páginas.
+type CalculoGlifo = Box<dyn FnOnce() -> Option<Box<[u8]>> + Send + Sync>;
+
+/// Cobertura analítica (0..=255) de un glifo, relativa a su posición entera.
 #[derive(Debug)]
 pub struct GlifoRaster {
     pub ox: i16,
     pub oy: i16,
     pub ancho: u16,
     pub alto: u16,
-    pub cob: Box<[u8]>,
+    pub cob: LazyLock<Option<Box<[u8]>>, CalculoGlifo>,
 }
 
 /// Una instancia de un [`GlifoRaster`] colocada en `(x, y)` enteros de la página.

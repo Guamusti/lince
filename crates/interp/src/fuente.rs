@@ -175,11 +175,11 @@ pub struct Fuente {
     /// Sustituta secundaria (p. ej. Liberation Sans para cirílico o latín extendido en fuentes Foxit).
     respaldo: Option<Arc<Programa>>,
     /// Caché directa sin mutex para los primeros 256 glifos.
-    rapidos: Box<[OnceLock<Glifo>]>,
+    rapidos: Box<[OnceLock<Arc<Glifo>>]>,
     glifos: Mutex<HashMap<u32, Arc<Glifo>>>,
 }
 
-/// Clave de un glifo ya rasterizado: fuente, gid, parte lineal cuantizada (1/64 px) y fase subpíxel (4×4).
+/// Clave de un glifo ya rasterizado: fuente, gid, parte lineal cuantizada (1/64 px) y fase subpíxel (4×2).
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ClaveGlifo {
     pub fuente: u64,
@@ -212,7 +212,7 @@ impl CacheGlifos {
 
     pub fn guardar(&self, k: ClaveGlifo, v: Option<Arc<GlifoRaster>>) {
         let Ok(mut g) = self.0.lock() else { return };
-        let peso = v.as_ref().map_or(32, |m| m.cob.len() + 64);
+        let peso = v.as_ref().map_or(32, |m| m.ancho as usize * m.alto as usize + 160);
         if g.bytes + peso > TOPE_GEN_GLIFOS {
             let mut viejo = std::mem::take(&mut g.actual);
             std::mem::swap(&mut g.anterior, &mut viejo);
@@ -394,16 +394,16 @@ impl Fuente {
         }
     }
 
-    /// Accede al glifo sin mutex ni `Arc` para los primeros 256; el resto va al mapa.
+    /// Accede al glifo sin cerrojo ni copia de la referencia para los primeros 256; el resto va al mapa.
     #[inline]
-    pub fn con_glifo<R>(&self, g: u32, f: impl FnOnce(&Glifo) -> R) -> Option<R> {
+    pub fn con_glifo<R>(&self, g: u32, f: impl FnOnce(&Arc<Glifo>) -> R) -> Option<R> {
         if g < 256 {
             let p = self.programa.as_ref()?;
             let celda = &self.rapidos[g as usize];
             let gl = celda.get_or_init(|| {
                 let c = p.contorno(g);
                 let caja = c.caja().unwrap_or([0.0; 4]);
-                Glifo { c, caja, area: OnceLock::new(), vueltas: OnceLock::new() }
+                Arc::new(Glifo { c, caja, area: OnceLock::new(), vueltas: OnceLock::new() })
             });
             return Some(f(gl));
         }
