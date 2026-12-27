@@ -162,6 +162,8 @@ struct Escrito {
     /// Si se pueden apartar motas, y la caja de todo lo escrito mientras se pueda.
     motear: bool,
     caja: Option<Caja>,
+    /// La misma extensión en los ejes de la línea, antes de girar el texto.
+    caja_linea: Option<Caja>,
     /// Lo avanzado desde que empezó el operador, en el espacio de la matriz de texto que había.
     pos: (f64, f64),
     /// Los últimos glifos del path (su caja en ese espacio y sus subpaths), y la caja de todos los anteriores.
@@ -198,16 +200,21 @@ impl Escrito {
         self.primeros = None;
         self.pos = (0.0, 0.0);
         (self.motear, self.caja, self.montadas) = (motear, None, false);
+        self.caja_linea = None;
         self.solape = 0.0;
     }
 
     /// Apunta la caja de otro glifo. `false` si se monta con lo anterior más allá del error admisible.
-    fn suelta(&mut self, c: &Caja) -> bool {
-        let Some(a) = &mut self.caja else {
+    fn suelta(&mut self, c: &Caja, linea: &Caja) -> bool {
+        let (Some(a), Some(b)) = (&mut self.caja, &mut self.caja_linea) else {
             self.caja = Some(*c);
+            self.caja_linea = Some(*linea);
             return true;
         };
-        let libre = c.x0 >= a.x1 || c.x1 <= a.x0 || c.y0 >= a.y1 || c.y1 <= a.y0;
+        // Una misma transformación afín conserva la separación. Las cajas de dos
+        // letras giradas pueden pisarse en pantalla aunque las letras estén separadas.
+        let libre = !b.toca(linea) || !a.toca(c);
+        *b = b.unir(linea);
         if libre {
             *a = a.unir(c);
             return true;
@@ -464,12 +471,20 @@ impl Interprete<'_> {
     /// Escribe con `f` todo lo de un operador, que es un solo path: las letras que se montan no se pintan dos veces.
     fn mostrar_con(&mut self, f: impl Fn(&mut Self, &mut Escrito) -> Resultado<()>) -> Resultado<()> {
         // Solo compensa `motear` en texto diminuto (<= 6 px, tope de `Menudo`); en texto normal evita re-ejecutar `TJ`.
-        let motear = if self.estado.texto.modo == 0 && self.estado.recto && !self.destino.celda {
-            let e = &self.estado.texto;
-            let base = self.estado.ctm.tras(&self.fuentes.t.tm);
-            let sx = e.tam * e.ancho;
-            let tam_px = (base.a * sx).hypot(base.b * sx).max((base.c * e.tam).hypot(base.d * e.tam));
-            tam_px > 0.0 && tam_px <= 6.0
+        let e = &self.estado;
+        // En tinta lisa la banda aplica el recorte al componer la cobertura de cada píxel.
+        let liso = e.mascara.is_none()
+            && e.mezcla == Mezcla::Normal
+            && e.relleno.patron.is_none()
+            && !e.relleno.espacio.es_nada()
+            && !self.destino.lista.golpe;
+        let motear = if e.texto.modo == 0 && !self.destino.celda && (e.recto || liso) {
+            let base = e.ctm.tras(&self.fuentes.t.tm);
+            let sx = e.texto.tam * e.texto.ancho;
+            let sy = e.texto.tam;
+            let tam_px = (base.a * sx).hypot(base.b * sx).max((base.c * sy).hypot(base.d * sy));
+            // Con recorte complejo, conservar la caché de estampas a partir de 4 px.
+            tam_px > 0.0 && tam_px <= 6.0 && (e.recto || tam_px < 4.0)
         } else {
             false
         };
@@ -777,7 +792,11 @@ impl Interprete<'_> {
                             let [x0, y0, x1, y1] = g.caja;
                             let caja = Caja::new(x0, y0, x1, y1).por(&m);
                             if m.es_finita() && (!recorta || caja.toca(&visible)) {
-                                if t.motear && !t.suelta(&caja) {
+                                let (ox, oy) = l.origen;
+                                let (ax, bx) = (t.pos.0 + sx * (x0 * k - ox), t.pos.0 + sx * (x1 * k - ox));
+                                let (ay, by) = (t.pos.1 + sube + sy * (y0 - oy), t.pos.1 + sube + sy * (y1 - oy));
+                                let linea = Caja::new(ax.min(bx), ay.min(by), ax.max(bx), ay.max(by));
+                                if t.motear && !t.suelta(&caja, &linea) {
                                     t.montadas = true;
                                     montadas = true;
                                     return;
@@ -785,11 +804,7 @@ impl Interprete<'_> {
                                 if t.motear && en_un_pixel(&caja) && visible.contiene(&caja) {
                                     t.agregar_mota(caja, g.area() * (m.a * m.d - m.b * m.c).abs());
                                 } else {
-                                    // Ahí las letras van derechas aunque la línea esté girada.
-                                    let (ox, oy) = l.origen;
-                                    let (ax, bx) = (t.pos.0 + sx * (x0 * k - ox), t.pos.0 + sx * (x1 * k - ox));
-                                    let (ay, by) = (t.pos.1 + sube + sy * (y0 - oy), t.pos.1 + sube + sy * (y1 - oy));
-                                    t.contornear(g, &m, &Caja::new(ax.min(bx), ay.min(by), ax.max(bx), ay.max(by)));
+                                    t.contornear(g, &m, &linea);
                                 }
                             }
                         });

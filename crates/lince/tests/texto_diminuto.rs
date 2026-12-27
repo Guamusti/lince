@@ -33,13 +33,24 @@ fn rejilla(tam: f64, paso: f64, lineal: &str, mostrar: &str) -> String {
     s + "ET"
 }
 
-/// Con un recorte que no es un rectángulo (aunque cubra la página) no hay ruta rápida.
+/// El modo 4 rellena igual y además necesita contornos para recortar tras ET.
+/// No hay pintura posterior a la que pueda afectar ese recorte.
 fn compara(contenido: &str) {
     let rapida = dibujar(contenido);
-    let normal = dibujar(&format!("-50 -50 m 100 -50 l -50 100 l h W n {contenido}"));
+    let normal = dibujar(&contenido.replacen("BT", "BT 4 Tr", 1));
     assert!(rapida.iter().any(|&v| v < 250), "no se ha pintado nada");
     let peor = rapida.iter().zip(&normal).map(|(a, b)| a.abs_diff(*b)).max();
     assert!(peor <= Some(2), "{contenido:.60}: {peor:?}");
+}
+
+#[test]
+fn texto_girado_bajo_recorte_oblicuo() {
+    let texto = rejilla(0.08, 0.32, "0.94 0.342 -0.342 0.94", "(Abc 21) Tj");
+    let contenido = format!("1 1 m 19 3 l 7 18 l h W n {texto}");
+    compara(&contenido);
+    let img = dibujar(&contenido);
+    assert_eq!(&img[..3], &[255; 3]);
+    assert_ne!(img, dibujar(&texto));
 }
 
 #[test]
