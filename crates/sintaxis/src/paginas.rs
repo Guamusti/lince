@@ -879,6 +879,11 @@ impl Arbol {
                 cortes.push(raiz);
                 cortes.sort_unstable();
                 cortes.dedup();
+                // Un bit por objeto evita una búsqueda binaria por cada eslabón.
+                let mut es_corte = vec![0u64; self.n.div_ceil(64)];
+                for &c in &cortes {
+                    *es_corte.get_mut(c as usize / 64)? |= 1 << (c % 64);
+                }
                 let vistos: Vec<AtomicU64> = (0..self.n.div_ceil(64)).map(|_| AtomicU64::new(0)).collect();
                 let mal = AtomicBool::new(false);
                 let ver = |k: u32| {
@@ -900,7 +905,8 @@ impl Arbol {
                         s.antes += e.antes;
                         s.despues += e.despues;
                         s.fin = e.sigue;
-                        if cortes.binary_search(&s.fin).is_ok() {
+                        // eslabon ya comprobó que existe la fila de este hijo.
+                        if es_corte[s.fin as usize / 64] & (1 << (s.fin % 64)) != 0 {
                             break;
                         }
                     }
