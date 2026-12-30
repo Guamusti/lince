@@ -432,9 +432,24 @@ impl<'a> Banda<'a> {
         if v.0 >= v.2 || v.1 >= v.3 {
             return true;
         }
+        let det = m.det().abs();
+        let escala = (m.a * m.d).abs() + (m.b * m.c).abs();
+        const ERROR: f64 = 32.0 * f64::EPSILON;
+        if !det.is_normal() || det <= ERROR * escala || !m.es_finita() {
+            return false;
+        }
         let Some(inv) = m.inversa() else { return false };
-        let tol_x = 1e-9 * g.caja.x0.abs().max(g.caja.x1.abs()).max(1.0);
-        let tol_y = 1e-9 * g.caja.y0.abs().max(g.caja.y1.abs()).max(1.0);
+        // Acotar antes de cancelar los productos de la traslación y del determinante.
+        // El extremo superior domina las cuatro esquinas (coordenadas sin signo).
+        let sx = (self.x0 + v.2) as f64 + m.e.abs();
+        let sy = (self.y0 + v.3) as f64 + m.f.abs();
+        let margen = |lado: f64, a: f64, b: f64| {
+            1e-9 * lado.max(1.0)
+                + ERROR * (a.abs() * sx + b.abs() * sy + escala * lado) / det
+                + f64::MIN_POSITIVE / det
+        };
+        let tol_x = margen(g.caja.x0.abs().max(g.caja.x1.abs()), m.d, m.c);
+        let tol_y = margen(g.caja.y0.abs().max(g.caja.y1.abs()), m.b, m.a);
         let (x0, x1) = (g.caja.x0 + tol_x, g.caja.x1 - tol_x);
         let (y0, y1) = (g.caja.y0 + tol_y, g.caja.y1 - tol_y);
         if !(x0 < x1 && y0 < y1) {
@@ -2790,6 +2805,23 @@ mod pruebas_tiras {
     #[test]
     fn tiras_solapadas_conservan_la_composicion_normal() {
         assert_eq!(pintar(0.0), (1.0 - 0.75) * (1.0 - 0.5 * 0.25));
+    }
+
+    #[test]
+    fn traslacion_grande_no_oculta_un_borde_interior() {
+        let mut lista = Lista::default();
+        let mut tr = crate::Trayecto::new();
+        tr.rectangulo(&Caja::new(0.0, -10.0, 20.0, 10.0));
+        let g = lista.geo(&tr, Regla::NoNulo).unwrap();
+        let mut px = [[0.0; 4]; 64];
+        let b = Banda::new(0, 0, 8, 8, &mut px);
+        // x original = x - y + f - e. En (0, 8) el borde entra una milésima.
+        for delta in [-0.001, 0.001] {
+            let m = Matriz::new(1.0, 0.0, 1e12, 1e12, 1e12, 1e12 + 8.0 + delta);
+            assert!(!b.rect_contiene_ventana(&g, Some(&m), (0, 0, 8, 8)));
+        }
+        let m = Matriz::new(1.0, 0.0, 1e12, 1e12, 1e12, 1e12 + 9.0);
+        assert!(b.rect_contiene_ventana(&g, Some(&m), (0, 0, 8, 8)));
     }
 
     #[test]
