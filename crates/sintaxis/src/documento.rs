@@ -597,7 +597,7 @@ impl Documento {
         }
         let mut tareas: Vec<Tarea> = stms.iter().map(|&s| Tarea::Stm(s)).collect();
         tareas.extend(sueltos.chunks(4096).map(Tarea::Sueltos));
-        let arbol = Arbol::new(n, entero, &*self.ejecutor);
+        let arbol = Arbol::new(n, entero);
         #[derive(Default)]
         struct Lote {
             fichas: Vec<(u32, Ficha)>,

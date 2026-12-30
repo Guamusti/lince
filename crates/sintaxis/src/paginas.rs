@@ -13,7 +13,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Deref;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::documento::Cache;
@@ -138,14 +138,18 @@ pub(crate) struct Arbol {
     /// Si se han mirado todos los objetos.
     pub(crate) completo: bool,
     /// Los resúmenes por número de objeto, en trozos de `TROZO_TABLA`.
-    tabla: Vec<Box<[[AtomicU64; 2]]>>,
+    tabla: Vec<Tramo>,
+    /// Una hoja solo necesita indicar presencia y herencia, sin cuenta ni hijos.
+    hojas: Vec<AtomicU8>,
     n: usize,
     /// Las listas de hijos largas, por lotes.
     hijos: Vec<Vec<u32>>,
     saltos: OnceLock<Option<HashMap<u32, Salto>>>,
 }
 
-const TROZO_TABLA: usize = 1 << 15;
+// Muchos intervalos de la xref solo contienen hojas, contenidos u otros recursos.
+type Tramo = OnceLock<Box<[[AtomicU64; 2]]>>;
+const TROZO_TABLA: usize = 1 << 12;
 
 /// Los bits de abajo, y los hijos: hasta `JUNTOS`, o en qué lote está la lista y dónde empieza.
 #[derive(Clone, Copy)]
@@ -439,26 +443,25 @@ impl Arbol {
         Resumido { bits: r, hijos }
     }
 
-    pub(crate) fn new(n: usize, completo: bool, ejecutor: &dyn Ejecutor) -> Self {
-        // La tabla puede ocupar decenas de megas: también cuesta ponerla a cero.
-        let trozos: Vec<Mutex<Box<[[AtomicU64; 2]]>>> = (0..n.div_ceil(TROZO_TABLA)).map(|_| Mutex::default()).collect();
-        ejecutor.para_cada(trozos.len(), &|i| {
-            let largo = TROZO_TABLA.min(n - i * TROZO_TABLA);
-            if let Ok(mut t) = trozos[i].lock() {
-                *t = (0..largo).map(|_| [AtomicU64::new(0), AtomicU64::new(0)]).collect();
-            }
-        });
-        let tabla = trozos.into_iter().map(|t| t.into_inner().unwrap_or_default()).collect();
-        Self { fichas: HashMap::new(), completo, tabla, n, hijos: Vec::new(), saltos: OnceLock::new() }
-    }
-
-    fn fila(&self, num: u32) -> Option<&[AtomicU64; 2]> {
-        self.tabla.get(num as usize / TROZO_TABLA)?.get(num as usize % TROZO_TABLA)
+    pub(crate) fn new(n: usize, completo: bool) -> Self {
+        let tabla = (0..n.div_ceil(TROZO_TABLA)).map(|_| OnceLock::new()).collect();
+        let hojas = (0..n).map(|_| AtomicU8::new(0)).collect();
+        Self { fichas: HashMap::new(), completo, tabla, hojas, n, hijos: Vec::new(), saltos: OnceLock::new() }
     }
 
     /// Pone el resumen de un objeto. Los hijos que no quepan van a `largos`, que es la lista del lote `lote`.
     pub(crate) fn poner(&self, num: u32, mut bits: u64, hijos: &[u32], lote: usize, largos: &mut Vec<u32>) {
-        let Some(f) = self.fila(num) else { return };
+        let i = num as usize;
+        let Some(hoja) = self.hojas.get(i) else { return };
+        if bits & NODO == 0 {
+            hoja.store((bits >> 56) as u8, Ordering::Relaxed);
+            return;
+        }
+        let tramo = self.tabla[i / TROZO_TABLA].get_or_init(|| {
+            let largo = TROZO_TABLA.min(self.n - i / TROZO_TABLA * TROZO_TABLA);
+            (0..largo).map(|_| [AtomicU64::new(0), AtomicU64::new(0)]).collect()
+        });
+        let f = &tramo[i % TROZO_TABLA];
         let mut h = 0;
         if bits & PLANOS != 0 {
             if hijos.len() <= JUNTOS {
@@ -484,7 +487,12 @@ impl Arbol {
     }
 
     fn en(&self, num: u32) -> Option<Resumen> {
-        let f = self.fila(num)?;
+        let i = num as usize;
+        let hoja = self.hojas.get(i)?.load(Ordering::Relaxed);
+        if hoja != 0 {
+            return Some(Resumen { bits: (hoja as u64) << 56, hijos: 0 });
+        }
+        let f = &self.tabla[i / TROZO_TABLA].get()?[i % TROZO_TABLA];
         let r = Resumen { bits: f[0].load(Ordering::Relaxed), hijos: f[1].load(Ordering::Relaxed) };
         (r.bits & PRESENTE != 0).then_some(r)
     }
