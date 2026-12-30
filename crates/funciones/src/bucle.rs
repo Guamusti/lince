@@ -81,6 +81,10 @@ fn huella_ventana(nodos: &[Nodo], i: usize) -> u64 {
 }
 
 pub fn buscar(nodos: &[Nodo], salidas: &[Id]) -> Vec<Repeticion> {
+    buscar_con_tope(nodos, salidas, TOPE_TRABAJO)
+}
+
+fn buscar_con_tope(nodos: &[Nodo], salidas: &[Id], tope: usize) -> Vec<Repeticion> {
     const VENTANA: usize = 8;
     const ANILLO: usize = 2048; // > TOPE_PERIODO (1024)
     const MASC_ANILLO: usize = ANILLO - 1;
@@ -92,7 +96,7 @@ pub fn buscar(nodos: &[Nodo], salidas: &[Id]) -> Vec<Repeticion> {
         return vec![];
     }
     let lim_clave = n - VENTANA;
-    // Ventana deslizante en L1 (24 KB): solo calcula huellas hasta `i + TOPE_PERIODO`,
+    // Ventana deslizante en L1 (40 KiB): solo calcula huellas hasta `i + TOPE_PERIODO`,
     // así que al saltar un bucle de 130.000 nodos no se hashea su interior.
     let mut cabeza = [u32::MAX; CUBETAS];
     let mut claves = [0u64; ANILLO];
@@ -104,7 +108,7 @@ pub fn buscar(nodos: &[Nodo], salidas: &[Id]) -> Vec<Repeticion> {
     let mut trabajo = 0;
     let mut i = 0;
     let mut cands = [0usize; VENTANA];
-    'fuera: while i <= lim_clave && trabajo < TOPE_TRABAJO {
+    'fuera: while i <= lim_clave && trabajo < tope {
         let meta_hi = (i + TOPE_PERIODO).min(lim_clave);
         if hi < i {
             cabeza.fill(u32::MAX);
@@ -131,6 +135,11 @@ pub fn buscar(nodos: &[Nodo], salidas: &[Id]) -> Vec<Repeticion> {
             if s <= i || s < piso {
                 break;
             }
+            // Tambi?n cuentan las colisiones y los candidatos que se descartan.
+            trabajo += 1;
+            if trabajo >= tope {
+                break 'fuera;
+            }
             let slot = s & MASC_ANILLO;
             if s - i <= TOPE_PERIODO && claves[slot] == ki {
                 if n_cands < VENTANA {
@@ -147,10 +156,16 @@ pub fn buscar(nodos: &[Nodo], salidas: &[Id]) -> Vec<Repeticion> {
         for &s in cands[..n_cands].iter().rev() {
             let p = s - i;
             let mut j = s;
-            while j < n && sigue(nodos, i, p, j) {
+            while j < n {
+                if trabajo >= tope {
+                    break 'fuera;
+                }
+                trabajo += 1;
+                if !sigue(nodos, i, p, j) {
+                    break;
+                }
                 j += 1;
             }
-            trabajo += j - s + 1;
             if (j - i) / p >= MINIMO {
                 let uu = ultimo_uso.get_or_insert_with(|| {
                     let mut u = vec![0usize; n];
@@ -374,4 +389,24 @@ fn es_contador(g: &Grafo, r: &Repeticion, j: usize, veces: usize) -> bool {
         }
         _ => false,
     }
+}
+
+#[test]
+fn colisiones_consumen_el_presupuesto_de_busqueda() {
+    use crate::ssa::NADIE;
+    // Las sumas solo tienen operandos nodo: misma huella, pero el segundo
+    // operando cambia sin periodo. Al fondo hay una repetici?n de control.
+    let mut nodos = vec![Nodo { op: Op::Neg, a: NADIE, b: NADIE, c: NADIE }];
+    let mut z = 12345u32;
+    for i in 1..25_000 {
+        z = z.wrapping_mul(1664525).wrapping_add(1013904223);
+        nodos.push(Nodo { op: Op::Suma, a: Id::de_nodo(i - 1), b: Id::de_nodo(z as usize % i), c: NADIE });
+    }
+    for i in 25_000..25_100 {
+        nodos.push(Nodo { op: Op::Neg, a: Id::de_nodo(i - 1), b: NADIE, c: NADIE });
+    }
+    let inicio = std::time::Instant::now();
+    assert!(buscar_con_tope(&nodos, &[], 1_000_000).is_empty());
+    assert_eq!(buscar(&nodos, &[]).len(), 1);
+    assert!(inicio.elapsed().as_secs() < 15);
 }
