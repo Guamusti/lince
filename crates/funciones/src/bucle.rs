@@ -215,6 +215,8 @@ pub struct Bucle {
     contadores: usize,
     /// (registro, valor)
     salen: Vec<(u16, usize)>,
+    /// Todas las salidas son registros llevados (estado o contadores): no hace falta dejar 1 iteración al saltar.
+    solo_llevados: bool,
 }
 
 /// Puntos a la vez.
@@ -244,23 +246,27 @@ impl Bucle {
         let fuera: Vec<usize> = cuerpo.clone().filter(|&j| cruces.de.contains_key(&en_ultima(j))).collect();
         let dejar: Vec<Id> = llevados.iter().map(|j| j + p).chain(fuera.iter().copied()).map(Id::de_nodo).collect();
         let codigo = rep.repartir(&ins, &dejar)?;
-        let estado = llevados
+        let estado: Vec<(usize, u16, u16)> = llevados
             .iter()
             .zip(&antes)
             .map(|(&j, &a)| (cruces.de[&Id::de_nodo(j)], a, rep.de[&Id::de_nodo(j + p)]))
             .collect();
-        let salen = fuera
+        let mut solo_llevados = true;
+        let salen: Vec<(u16, usize)> = fuera
             .iter()
             .map(|&j| {
                 // Al acabar una iteración, los registros de antes y después se cambian.
                 let reg = match llevados.iter().position(|&l| l + p == j) {
                     Some(k) => antes[k],
-                    None => rep.de[&Id::de_nodo(j)],
+                    None => {
+                        solo_llevados = false;
+                        rep.de[&Id::de_nodo(j)]
+                    }
                 };
                 (reg, cruces.de[&en_ultima(j)])
             })
             .collect();
-        Some(Bucle { codigo, veces: veces as u32, entran, estado, contadores: cuentan.len(), salen })
+        Some(Bucle { codigo, veces: veces as u32, entran, estado, contadores: cuentan.len(), salen, solo_llevados })
     }
 
     pub fn resumen(&self) -> String {
@@ -271,6 +277,7 @@ impl Bucle {
     pub fn evaluar(&self, n: usize, valores: &mut [Vec<f64>]) {
         let mut regs: Vec<Vec<f64>> = self.codigo.registros(ANCHO);
         let puros = self.estado.len() - self.contadores;
+        let min_dejar = if self.solo_llevados { 0 } else { 1 };
         // Estado guardado (algoritmo de Brent), en qué iteración y cuántas lleva y le quedan a cada uno.
         let mut marca: Vec<Vec<f64>> = vec![vec![0.0; ANCHO]; self.estado.len()];
         let mut en_marca = [0u32; ANCHO];
@@ -334,9 +341,9 @@ impl Bucle {
                     }
                     continue;
                 };
-                // Vueltas enteras que se saltan, dejando al menos una iteración por hacer.
-                if quedan[i] > t {
-                    let vueltas = (quedan[i] - 1) / t;
+                // Vueltas enteras que se saltan; solo se deja una iteración si alguna salida no es llevada.
+                if quedan[i] >= t + min_dejar {
+                    let vueltas = (quedan[i] - min_dejar) / t;
                     for (&(_, a, d), m) in self.estado[puros..].iter().zip(&marca[puros..]) {
                         let antes = if fijo[i] { regs[d as usize][i] } else { m[i] };
                         let sube = regs[a as usize][i] - antes;
