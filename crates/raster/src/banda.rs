@@ -49,6 +49,7 @@ pub struct Taller {
     colores: Vec<Px>,
     intervalos: Vec<(f64, f64)>,
     tinta_tiras: Vec<f32>,
+    pares: Vec<(u32, u32)>,
     /// Los píxeles de la banda, si no son de una capa.
     px: Vec<Px>,
     /// Tramos pendientes reutilizados entre bandas para evitar reservas por banda.
@@ -1421,10 +1422,51 @@ impl<'a> Banda<'a> {
     /// Ejecuta en orden las operaciones que tocan la banda `k` del lienzo.
     fn ejecutar_banda(&mut self, t: &mut Taller, listas: Listas, k: usize, m: Option<&Matriz>) {
         let unica = listas.len() == 1;
-        for (lista, indice) in listas.iter().map(|l| &**l) {
+        let mut li = 0;
+        while li < listas.len() {
+            if !unica && !listas[li].0.golpe && listas[li].1.estado.is_empty() && self.ancho != 0 {
+                let ini = li;
+                while li < listas.len() && !listas[li].0.golpe && listas[li].1.estado.is_empty() {
+                    li += 1;
+                }
+                if li - ini >= 2 {
+                    self.modo = Modo::Normal;
+                    let mut pares = std::mem::take(&mut t.pares);
+                    pares.clear();
+                    for (j, item) in listas[ini..li].iter().enumerate() {
+                        let lk = (ini + j) as u32;
+                        pares.extend(item.1.de(k).iter().map(|&op| (lk, op)));
+                    }
+                    self.ejecutar_pares(t, listas, &pares, m);
+                    t.pares = pares;
+                    continue;
+                }
+                li = ini;
+            }
+            let (lista, indice) = &*listas[li];
             self.modo = if lista.golpe { Modo::Golpe } else { Modo::Normal };
             let cuerdas = if m.is_none() { indice.cuerdas_de(k) } else { None };
             self.ejecutar_con_indice(t, lista, indice, indice.de(k), cuerdas, m, unica);
+            li += 1;
+        }
+    }
+
+    fn ejecutar_pares(&mut self, t: &mut Taller, listas: Listas, mut pares: &[(u32, u32)], m: Option<&Matriz>) {
+        while !pares.is_empty() {
+            let (n, sumar) = if pares.len() >= 2 {
+                crate::costuras::tiras_multi(listas, pares, self.ancho / self.escala_fina, &mut t.intervalos)
+            } else {
+                (1, false)
+            };
+            if sumar {
+                self.pintar_tiras_multi(t, listas, &pares[..n], m);
+            } else {
+                for &(lk, ok) in &pares[..n] {
+                    let lista = &listas[lk as usize].0;
+                    self.ejecutar_una(t, lista, &lista.ops[ok as usize], m);
+                }
+            }
+            pares = &pares[n..];
         }
     }
 
@@ -1554,18 +1596,9 @@ impl<'a> Banda<'a> {
         }
     }
 
-    /// En piezas disjuntas las áreas entintadas se suman. Componer cada pieza por
-    /// separado dejaría pasar fondo donde dos bordes reparten un mismo píxel.
-    fn pintar_tiras(&mut self, t: &mut Taller, lista: &Lista, ids: &[u32], m: Option<&Matriz>) {
-        self.asentar();
-        let n = self.ancho * self.alto;
-        t.tinta_tiras.clear();
-        t.tinta_tiras.resize(n, 0.0);
-        let mut rgb = [0.0; 3];
-        for &i in ids {
-            let Op::Pintar(g, tinta) = &lista.ops[i as usize] else { unreachable!() };
-            rgb = tinta.rgb;
-            let Some(v) = self.dentro(&self.caja_de(g, m)) else { continue };
+    fn acumular_tira(&mut self, t: &mut Taller, lista: &Lista, op: &Op, m: Option<&Matriz>) -> [f32; 3] {
+        let Op::Pintar(g, tinta) = op else { unreachable!() };
+        if let Some(v) = self.dentro(&self.caja_de(g, m)) {
             self.cargar(&mut t.esc, lista, g, m, v, false);
             t.esc.rellenar(v.2 - v.0, v.3 - v.1, g.regla, true, |f, x, c| {
                 let ini = (v.1 + f) * self.ancho + v.0 + x;
@@ -1584,6 +1617,10 @@ impl<'a> Banda<'a> {
                 }
             });
         }
+        tinta.rgb
+    }
+
+    fn volcar_tiras(&mut self, t: &mut Taller, rgb: [f32; 3]) {
         for (y, fila) in t.tinta_tiras.chunks_exact_mut(self.ancho).enumerate() {
             for a in fila.iter_mut() {
                 *a = a.min(1.0);
@@ -1592,27 +1629,56 @@ impl<'a> Banda<'a> {
         }
     }
 
+    /// En piezas disjuntas las áreas entintadas se suman. Componer cada pieza por
+    /// separado dejaría pasar fondo donde dos bordes reparten un mismo píxel.
+    fn pintar_tiras(&mut self, t: &mut Taller, lista: &Lista, ids: &[u32], m: Option<&Matriz>) {
+        self.asentar();
+        let n = self.ancho * self.alto;
+        t.tinta_tiras.clear();
+        t.tinta_tiras.resize(n, 0.0);
+        let mut rgb = [0.0; 3];
+        for &i in ids {
+            rgb = self.acumular_tira(t, lista, &lista.ops[i as usize], m);
+        }
+        self.volcar_tiras(t, rgb);
+    }
+
+    fn pintar_tiras_multi(&mut self, t: &mut Taller, listas: Listas, pares: &[(u32, u32)], m: Option<&Matriz>) {
+        self.asentar();
+        let n = self.ancho * self.alto;
+        t.tinta_tiras.clear();
+        t.tinta_tiras.resize(n, 0.0);
+        let mut rgb = [0.0; 3];
+        for &(lk, ok) in pares {
+            let lista = &listas[lk as usize].0;
+            rgb = self.acumular_tira(t, lista, &lista.ops[ok as usize], m);
+        }
+        self.volcar_tiras(t, rgb);
+    }
+
+    #[inline]
+    fn ejecutar_una(&mut self, t: &mut Taller, lista: &Lista, op: &Op, m: Option<&Matriz>) {
+        if !matches!(op, Op::Guardar | Op::Recortar(_) | Op::Pintar(..)) {
+            self.asentar();
+        }
+        match op {
+            Op::Guardar => self.prof += 1,
+            Op::Restaurar => self.restaurar(t),
+            Op::Recortar(g) => {
+                let c = self.caja_de(g, m);
+                self.recortar(t, lista, Some((g, g.regla)), &c, m)
+            }
+            Op::Pintar(g, tinta) => self.pintar(t, lista, g, m, tinta),
+            Op::Discos(i, f, r, tinta) => self.discos(&lista.discos[*i as usize..*f as usize], *r, tinta),
+            Op::Motas(i, f, tinta) => self.motas(&lista.motas[*i as usize..*f as usize], tinta),
+            Op::Glifos(i, f, caja, tinta) => self.glifos(lista, *i as usize, *f as usize, caja, tinta, m),
+            Op::Grupo(g) => self.grupo(t, g),
+            Op::Patron(p) => self.patron(t, lista, p, m),
+        }
+    }
+
     /// Ejecuta las operaciones `cuales` (o todas) con una transformación opcional.
     fn ejecutar(&mut self, t: &mut Taller, lista: &Lista, cuales: Option<&[u32]>, m: Option<&Matriz>) {
-        let una = |b: &mut Self, t: &mut Taller, op: &Op| {
-            if !matches!(op, Op::Guardar | Op::Recortar(_) | Op::Pintar(..)) {
-                b.asentar();
-            }
-            match op {
-                Op::Guardar => b.prof += 1,
-                Op::Restaurar => b.restaurar(t),
-                Op::Recortar(g) => {
-                    let c = b.caja_de(g, m);
-                    b.recortar(t, lista, Some((g, g.regla)), &c, m)
-                }
-                Op::Pintar(g, tinta) => b.pintar(t, lista, g, m, tinta),
-                Op::Discos(i, f, r, tinta) => b.discos(&lista.discos[*i as usize..*f as usize], *r, tinta),
-                Op::Motas(i, f, tinta) => b.motas(&lista.motas[*i as usize..*f as usize], tinta),
-                Op::Glifos(i, f, caja, tinta) => b.glifos(lista, *i as usize, *f as usize, caja, tinta, m),
-                Op::Grupo(g) => b.grupo(t, g),
-                Op::Patron(p) => b.patron(t, lista, p, m),
-            }
-        };
         match cuales {
             // Con índice, la única transformación posible es la escala del sobremuestreo.
             Some(mut v) if self.modo == Modo::Normal && self.ancho != 0 => {
@@ -1626,14 +1692,14 @@ impl<'a> Banda<'a> {
                         self.pintar_tiras(t, lista, &v[..n], m);
                     } else {
                         for &i in &v[..n] {
-                            una(self, t, &lista.ops[i as usize]);
+                            self.ejecutar_una(t, lista, &lista.ops[i as usize], m);
                         }
                     }
                     v = &v[n..];
                 }
             }
-            Some(v) => v.iter().for_each(|&i| una(self, t, &lista.ops[i as usize])),
-            None => lista.ops.iter().for_each(|o| una(self, t, o)),
+            Some(v) => v.iter().for_each(|&i| self.ejecutar_una(t, lista, &lista.ops[i as usize], m)),
+            None => lista.ops.iter().for_each(|o| self.ejecutar_una(t, lista, o, m)),
         }
     }
 

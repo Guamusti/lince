@@ -1,7 +1,7 @@
 //! Costuras: dos polígonos que comparten un lado a medio píxel dejan ver el fondo por él, porque componer dos
 //! coberturas parciales no las suma. Pasa con degradados hechos a tiras, tablas y rayados.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 use crate::banda::Listas;
 use crate::lista::{Lista, Op};
@@ -82,31 +82,96 @@ pub(crate) fn plan_costuras(
     }
     let n_bandas = alto.div_ceil(filas_banda);
     let mut bandas = vec![false; n_bandas];
-    let mut vistos = HashSet::with_capacity(candidatos * 4);
+    // Valor guardado por lado: grupo > 0 si pertenece a un bloque de tiras del mismo color que `pintar_tiras`
+    // ya suma analíticamente a 1×1; 0 para el resto. Los lados compartidos dentro del mismo grupo no dejan costura.
+    let mut vistos: HashMap<[i32; 4], u32> = HashMap::with_capacity(candidatos * 4);
     let mut comunes = 0;
     let y0f = y0 as f64;
     let max_b = n_bandas.saturating_sub(1);
-    for (l, o) in ops() {
-        let Op::Pintar(g, t) = o else { continue };
-        if es_blanco(t) || !pocos_puntos(l, g) {
-            continue;
+    let mut intervalos = Vec::new();
+    let min_largo = (ancho as f64 * 0.5).max(2.0);
+    let mut pares: Vec<(u32, u32)> = Vec::new();
+    let mut bloques: Vec<(usize, usize)> = Vec::new();
+    let mut li = 0;
+    while li < listas.len() {
+        if !listas[li].0.golpe && listas[li].1.estado().is_empty() {
+            let ini = pares.len();
+            while li < listas.len() && !listas[li].0.golpe && listas[li].1.estado().is_empty() {
+                let l = &listas[li].0;
+                pares.extend((0..l.ops.len() as u32).map(|op| (li as u32, op)));
+                li += 1;
+            }
+            bloques.push((ini, pares.len()));
+        } else {
+            let ini = pares.len();
+            let l = &listas[li].0;
+            pares.extend((0..l.ops.len() as u32).map(|op| (li as u32, op)));
+            bloques.push((ini, pares.len()));
+            li += 1;
         }
-        for p in l.subs(g) {
-            for (i, &a) in p.iter().enumerate() {
-                let b = p[(i + 1) % p.len()];
-                if let Some(k) = clave(a, b)
-                    && !vistos.insert(k)
-                {
-                    comunes += 1;
-                    let ya = (a.y.min(b.y) - 1.0 - y0f).floor().max(0.0) as usize / filas_banda;
-                    let yb = (a.y.max(b.y) + 1.0 - y0f).ceil().max(0.0) as usize / filas_banda;
-                    if ya < n_bandas {
-                        for m in &mut bandas[ya..=yb.min(max_b)] {
-                            *m = true;
+    }
+    let mut sig_grupo = 1u32;
+    for (b0, b1) in bloques {
+        let trozo = &pares[b0..b1];
+        let mut idx = 0;
+        while idx < trozo.len() {
+            let (n, mut sumar) = if trozo.len() - idx >= 2 && !listas[trozo[idx].0 as usize].0.golpe {
+                tiras_multi(listas, &trozo[idx..], ancho, &mut intervalos)
+            } else {
+                (1, false)
+            };
+            if sumar {
+                // Garantizar que cualquier subconjunto que caiga en una banda también cumple el largo mínimo.
+                sumar = trozo[idx..idx + n].iter().all(|&(lk, ok)| {
+                    let l = &listas[lk as usize].0;
+                    let Op::Pintar(g, _) = &l.ops[ok as usize] else { return false };
+                    let Some(p) = l.subs(g).next() else { return false };
+                    let a = (p[1].x - p[0].x).hypot(p[1].y - p[0].y);
+                    let b = (p[3].x - p[0].x).hypot(p[3].y - p[0].y);
+                    a.max(b) >= min_largo
+                });
+            }
+            let grupo = if sumar {
+                let g = sig_grupo;
+                sig_grupo = sig_grupo.saturating_add(1);
+                g
+            } else {
+                0
+            };
+            for &(lk, ok) in &trozo[idx..idx + n] {
+                let l = &listas[lk as usize].0;
+                let Op::Pintar(g, t) = &l.ops[ok as usize] else { continue };
+                if es_blanco(t) || !pocos_puntos(l, g) {
+                    continue;
+                }
+                for p in l.subs(g) {
+                    for (i, &a) in p.iter().enumerate() {
+                        let b = p[(i + 1) % p.len()];
+                        if let Some(k) = clave(a, b) {
+                            match vistos.entry(k) {
+                                std::collections::hash_map::Entry::Vacant(e) => {
+                                    e.insert(grupo);
+                                }
+                                std::collections::hash_map::Entry::Occupied(mut e) => {
+                                    if grupo != 0 && *e.get() == grupo {
+                                        continue;
+                                    }
+                                    *e.get_mut() = 0;
+                                    comunes += 1;
+                                    let ya = (a.y.min(b.y) - 1.0 - y0f).floor().max(0.0) as usize / filas_banda;
+                                    let yb = (a.y.max(b.y) + 1.0 - y0f).ceil().max(0.0) as usize / filas_banda;
+                                    if ya < n_bandas {
+                                        for m in &mut bandas[ya..=yb.min(max_b)] {
+                                            *m = true;
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
             }
+            idx += n;
         }
     }
     if comunes < MINIMO {
@@ -133,15 +198,35 @@ pub(crate) fn plan_costuras(
 /// normal del primer lado largo, sus intervalos deben ser disjuntos en cualquier orden.
 /// Devuelve también cuántas se comprobaron si falló, para no volver a ordenar cada sufijo.
 pub(crate) fn tiras(l: &Lista, ids: &[u32], ancho: usize, intervalos: &mut Vec<(f64, f64)>) -> (usize, bool) {
-    let pieza = |i: u32| {
-        let Op::Pintar(g, t) = &l.ops[i as usize] else { return None };
-        if t.extra.is_some() || g.forma == crate::lista::Forma::General || g.sub1 != g.sub0 + 1 {
-            return None;
-        }
-        let p = l.subs(g).next()?;
-        (p.len() == 4).then_some((p, t.rgb))
-    };
-    let Some((p, rgb)) = pieza(ids[0]) else { return (1, false) };
+    tiras_por(ids, |&i| pieza_de(l, i), ancho, intervalos)
+}
+
+/// Lo mismo que [`tiras`] pero sobre pares `(lista, op)` que cruzan varias listas consecutivas.
+pub(crate) fn tiras_multi(
+    listas: Listas,
+    pares: &[(u32, u32)],
+    ancho: usize,
+    intervalos: &mut Vec<(f64, f64)>,
+) -> (usize, bool) {
+    tiras_por(pares, |&(li, oi)| pieza_de(&listas[li as usize].0, oi), ancho, intervalos)
+}
+
+fn pieza_de(l: &Lista, i: u32) -> Option<(&[Punto], [f32; 3])> {
+    let Op::Pintar(g, t) = &l.ops[i as usize] else { return None };
+    if t.extra.is_some() || g.forma == crate::lista::Forma::General || g.sub1 != g.sub0 + 1 {
+        return None;
+    }
+    let p = l.subs(g).next()?;
+    (p.len() == 4).then_some((p, t.rgb))
+}
+
+fn tiras_por<'a, T>(
+    items: &[T],
+    pieza: impl Fn(&T) -> Option<(&'a [Punto], [f32; 3])>,
+    ancho: usize,
+    intervalos: &mut Vec<(f64, f64)>,
+) -> (usize, bool) {
+    let Some((p, rgb)) = pieza(&items[0]) else { return (1, false) };
     let lado = |q: Punto| (q.x - p[0].x, q.y - p[0].y);
     let (a, b) = (lado(p[1]), lado(p[3]));
     let (dx, dy) = if a.0.hypot(a.1) > b.0.hypot(b.1) { a } else { b };
@@ -152,8 +237,8 @@ pub(crate) fn tiras(l: &Lista, ids: &[u32], ancho: usize, intervalos: &mut Vec<(
     }
     let (nx, ny) = (-dy / largo, dx / largo);
     intervalos.clear();
-    for &i in ids.iter().take(4096) {
-        let Some((pts, color)) = pieza(i) else { break };
+    for item in items.iter().take(4096) {
+        let Some((pts, color)) = pieza(item) else { break };
         if color != rgb {
             break;
         }

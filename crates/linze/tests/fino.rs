@@ -95,7 +95,9 @@ fn tiras_sin_costuras() {
     let (n, f) = (dif(&normal(&d), &normal(&una)), dif(&fina(&d), &normal(&una)));
     // En el mismo color basta sumar las áreas disjuntas, incluso sin sobremuestreo.
     assert!(n.1 <= 1.0, "las tiras deben cubrir lo mismo que la pieza entera: {n:?}");
-    assert!(f.1 < 20.0 && f.0 < 0.5, "fina {f:?}, normal {n:?}");
+    assert!(f.1 <= 1.0 && f.0 < 0.05, "fina {f:?}, normal {n:?}");
+    // Sin otras costuras, no se sobremuestrea de más: ambos caminos coinciden.
+    assert_eq!(normal(&d), fina(&d));
 }
 
 #[test]
@@ -104,6 +106,20 @@ fn tiras_de_distinto_color_conservan_el_sobremuestreo() {
     let v = verdad(&d);
     let (n, f) = (dif(&normal(&d), &v), dif(&fina(&d), &v));
     assert!(n.1 > 50.0 && f.1 < 20.0 && f.0 < 0.3 * n.0, "fina {f:?}, normal {n:?}");
+}
+
+/// Si las tiras del mismo color comparten lados con otras de distinto color, se conserva el sobremuestreo.
+#[test]
+fn tiras_con_vecinas_de_otro_color_conservan_sobremuestreo() {
+    let c = format!(
+        "{} {}",
+        tiras(5.0, |_| "0 0.2 0.4 rg".into()),
+        tiras(5.0, |i| format!("0.8 {} 0.1 rg", (i % 2) as f64 * 0.3)),
+    );
+    let d = abrir(&c, "");
+    let v = verdad(&d);
+    let (n, f) = (dif(&normal(&d), &v), dif(&fina(&d), &v));
+    assert!(f.0 < 0.5 * n.0, "fina {f:?}, normal {n:?}");
 }
 
 /// Separadas no comparten lados: se pintan como siempre.
