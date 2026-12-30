@@ -24,7 +24,7 @@ pub struct Topes {
     pub cadena_refs: usize,
     /// Bytes decodificados de un object stream.
     pub objstm: usize,
-    /// A partir de cuántos objetos se sacan en paralelo las fichas del árbol de páginas.
+    /// A partir de cuántos objetos se sacan las fichas del árbol de páginas.
     pub escaneo_desde: usize,
 }
 
@@ -696,10 +696,12 @@ impl Documento {
         }))
     }
 
-    /// Las fichas del árbol, si el documento es grande y hay varios hilos. Se sacan una vez. Si no se piden enteras,
+    /// Las fichas del árbol, si el documento es grande. Se sacan una vez. Si no se piden enteras,
     /// pueden faltar las de los objetos que no están en object streams.
     fn arbol(&self, entero: bool) -> Option<&Arbol> {
-        let vale = self.ejecutor.hilos() > 1 && self.xref.len() >= self.topes.escaneo_desde;
+        // En una búsqueda profunda, incluso en serie, descartar cada object stream tras
+        // resumirlo evita retenerlos todos junto con el índice completo de páginas.
+        let vale = self.xref.len() >= self.topes.escaneo_desde;
         let a = self.arbol.get_or_init(|| vale.then(|| self.escanear_arbol(false))).as_ref()?;
         if a.completo || !entero {
             return Some(a);
@@ -906,7 +908,7 @@ impl Documento {
         match paginas::buscar(self, i, None) {
             Ok(Busqueda::Encontrada(p)) => return Ok(p),
             Ok(Busqueda::Lejos) => {
-                // Muy honda: con las fichas sacadas en paralelo se baja hasta el fondo.
+                // Muy honda: con las fichas resumidas se baja hasta el fondo.
                 for entero in [false, true] {
                     let Some(a) = self.arbol(entero) else { break };
                     if let Some(p) = paginas::saltar(self, &*self.ejecutor, i, a)? {
@@ -932,7 +934,15 @@ impl Documento {
     /// Todas las páginas, en orden: el camino normal. El índice se construye una vez, sin
     /// recursión.
     pub fn paginas(&self) -> Resultado<&[Pagina]> {
-        let r = self.paginas.get_or_init(|| paginas::indexar(self, self.arbol(true).map(|a| &a.fichas)));
+        let r = self.paginas.get_or_init(|| {
+            // Si se pide el índice completo directamente, en serie no compensa un escaneo previo.
+            let arbol = if self.ejecutor.hilos() > 1 {
+                self.arbol(true)
+            } else {
+                self.arbol.get().and_then(Option::as_ref)
+            };
+            paginas::indexar(self, arbol.map(|a| &a.fichas))
+        });
         match r {
             Ok(v) => Ok(v),
             Err(e) => Err(e.clone()),

@@ -155,6 +155,18 @@ fn comprobar(o: Opciones) {
 }
 
 #[test]
+fn escaneo_en_serie_con_herencia_y_cuenta_incorrecta() {
+    for count_falso in [None, Some(400)] {
+        let pdf = cadena(&Opciones { n: 1200, count_falso, desorden: true, ..Default::default() });
+        let normal = abrir(&pdf, false);
+        let serie = abrir(&pdf, false).con_topes(Topes { escaneo_desde: 0, ..Topes::default() });
+        for i in [1100, 800, 42] {
+            assert_eq!(serie.pagina(i).unwrap().tamano_pt(), normal.paginas().unwrap()[i].tamano_pt());
+        }
+    }
+}
+
+#[test]
 fn cadena_limpia() {
     comprobar(Opciones { n: 1200, ..Default::default() });
 }
