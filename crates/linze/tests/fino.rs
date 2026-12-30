@@ -122,6 +122,35 @@ fn tiras_con_vecinas_de_otro_color_conservan_sobremuestreo() {
     assert!(f.0 < 0.5 * n.0, "fina {f:?}, normal {n:?}");
 }
 
+/// Un contenido de > 32 KB de tiras del mismo color que `trozos.rs` reparte en varias listas
+/// debe salir idéntico bit a bit con un hilo y con varios hilos.
+#[test]
+fn tiras_en_varias_listas_identicas_con_uno_y_varios_hilos() {
+    let mut c = String::from("0.8572 0.5150 -0.5150 0.8572 30 -20 cm 0.1 0.4 0.7 rg ");
+    let n = 800usize;
+    let ancho = 120.0 / n as f64;
+    for i in 0..n {
+        // Relleno de comentario para superar MINIMO (32 KB) y forzar varias listas en paralelo.
+        let y = (i * 251 % n) as f64 * ancho;
+        c += &format!("0 {y:.5} 120 {ancho:.5} re f % relleno_trozos_0123456789abcdef\n");
+    }
+    assert!(c.len() > 40 * 1024);
+    let mut p = Pdf::new();
+    let (cat, pags) = (p.reservar(), p.reservar());
+    let fl = p.flujo("", c.as_bytes());
+    let pag = p.obj(format!(
+        "<< /Type /Page /Parent {pags} 0 R /MediaBox [0 0 90.3 90.3] /Contents {fl} 0 R /Resources << >> >>"
+    ));
+    p.poner(pags, format!("<< /Type /Pages /Kids [{pag} 0 R] /Count 1 >>"));
+    p.poner(cat, format!("<< /Type /Catalog /Pages {pags} 0 R >>"));
+    let bytes = Arc::new(FuenteMemoria(p.terminar(cat)));
+    let d1 = Documento::abrir_con(bytes.clone(), Arc::new(linze::Hilos::new(1))).expect("abrir 1h");
+    let d8 = Documento::abrir_con(bytes, Arc::new(linze::Hilos::new(8))).expect("abrir 8h");
+    let i1 = d1.dibujar(1, 120).expect("1h");
+    let i8 = d8.dibujar(1, 120).expect("8h");
+    assert_eq!(i1.rgb, i8.rgb, "las tiras entre listas deben ser idénticas con 1 y 8 hilos");
+}
+
 /// Separadas no comparten lados: se pintan como siempre.
 #[test]
 fn tiras_separadas() {
