@@ -8,7 +8,6 @@
 
 use std::ops::Range;
 
-use crate::mezcla::Tabla;
 use crate::num::Op;
 use crate::ssa::{Codigo, Cruces, Grafo, Id, Nodo, Reparto};
 
@@ -60,52 +59,121 @@ fn sigue(nodos: &[Nodo], ini: usize, p: usize, j: usize) -> bool {
         })
 }
 
+/// Huella de `VENTANA` nodos desde `i`: mezcla operaciones y operandos no-nodo (constantes y entradas),
+/// que en una repetición válida han de coincidir exactamente.
+#[inline]
+fn huella_ventana(nodos: &[Nodo], i: usize) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for x in &nodos[i..i + 8] {
+        let mut w = x.op as u64;
+        if x.a.nodo().is_none() {
+            w ^= (x.a.crudo() as u64) << 8;
+        }
+        if x.b.nodo().is_none() {
+            w ^= (x.b.crudo() as u64).rotate_left(24);
+        }
+        if x.c.nodo().is_none() {
+            w ^= (x.c.crudo() as u64).rotate_left(40);
+        }
+        h = (h ^ w).wrapping_mul(0x100_0000_01b3);
+    }
+    h
+}
+
 pub fn buscar(nodos: &[Nodo], salidas: &[Id]) -> Vec<Repeticion> {
     const VENTANA: usize = 8;
+    const ANILLO: usize = 2048; // > TOPE_PERIODO (1024)
+    const MASC_ANILLO: usize = ANILLO - 1;
+    const CUBETAS: usize = 4096;
+    const MASC_CUBETA: usize = CUBETAS - 1;
+
     let n = nodos.len();
-    if n < MINIMO.max(VENTANA) {
+    if n <= MINIMO.max(VENTANA) {
         return vec![];
     }
-    // Siguiente sitio donde empiezan las mismas VENTANA operaciones.
-    let mut siguiente = vec![usize::MAX; n];
-    let mut visto: Tabla<u64, usize> = Tabla::default();
-    // Un byte por operación: caben justo VENTANA.
-    let mut clave = nodos[n - VENTANA + 1..].iter().rev().fold(0u64, |c, x| (c << 8) | x.op as u64);
-    for i in (0..=n - VENTANA).rev() {
-        clave = (clave << 8) | nodos[i].op as u64;
-        if let Some(j) = visto.insert(clave, i) {
-            siguiente[i] = j;
-        }
-    }
-    let mut ultimo_uso = vec![0usize; n];
-    for (i, nodo) in nodos.iter().enumerate() {
-        nodo.operandos().iter().filter_map(|o| o.nodo()).for_each(|j| ultimo_uso[j] = i);
-    }
-    salidas.iter().filter_map(|o| o.nodo()).for_each(|j| ultimo_uso[j] = n);
+    let lim_clave = n - VENTANA;
+    // Ventana deslizante en L1 (24 KB): solo calcula huellas hasta `i + TOPE_PERIODO`,
+    // así que al saltar un bucle de 130.000 nodos no se hashea su interior.
+    let mut cabeza = [u32::MAX; CUBETAS];
+    let mut claves = [0u64; ANILLO];
+    let mut prev = [u32::MAX; ANILLO];
+    let mut hi = 0usize; // siguiente posición por meter en la ventana
+    let mut ultimo_uso: Option<Vec<usize>> = None;
 
     let mut v = Vec::new();
     let mut trabajo = 0;
     let mut i = 0;
-    'fuera: while i < n && trabajo < TOPE_TRABAJO {
-        let mut s = siguiente[i];
-        for _ in 0..VENTANA {
-            if s == usize::MAX || s - i > TOPE_PERIODO {
+    let mut cands = [0usize; VENTANA];
+    'fuera: while i <= lim_clave && trabajo < TOPE_TRABAJO {
+        let meta_hi = (i + TOPE_PERIODO).min(lim_clave);
+        if hi < i {
+            cabeza.fill(u32::MAX);
+            hi = i;
+        }
+        while hi <= meta_hi {
+            let h = huella_ventana(nodos, hi);
+            let slot = hi & MASC_ANILLO;
+            claves[slot] = h;
+            let b = ((h ^ (h >> 32)) as usize) & MASC_CUBETA;
+            prev[slot] = cabeza[b];
+            cabeza[b] = hi as u32;
+            hi += 1;
+        }
+        let ki = claves[i & MASC_ANILLO];
+        let b = ((ki ^ (ki >> 32)) as usize) & MASC_CUBETA;
+        // Recoger hasta VENTANA candidatos más cercanos en `i+1..=i+TOPE_PERIODO`.
+        // La lista enlazada va de mayor a menor posición; nos quedamos con los menores > i.
+        let mut n_cands = 0usize;
+        let mut cur = cabeza[b];
+        let piso = hi.saturating_sub(ANILLO);
+        while cur != u32::MAX {
+            let s = cur as usize;
+            if s <= i || s < piso {
                 break;
             }
+            let slot = s & MASC_ANILLO;
+            if s - i <= TOPE_PERIODO && claves[slot] == ki {
+                if n_cands < VENTANA {
+                    cands[n_cands] = s;
+                    n_cands += 1;
+                } else {
+                    // Desplazar para conservar los VENTANA menores (más cercanos a `i`).
+                    cands.copy_within(1..VENTANA, 0);
+                    cands[VENTANA - 1] = s;
+                }
+            }
+            cur = prev[slot];
+        }
+        for &s in cands[..n_cands].iter().rev() {
             let p = s - i;
             let mut j = s;
             while j < n && sigue(nodos, i, p, j) {
                 j += 1;
             }
             trabajo += j - s + 1;
-            if (j - i) / p >= MINIMO
-                && let Some(r) = girar(nodos, i, p, j, &ultimo_uso)
-            {
-                i = r.fin();
-                v.push(r);
-                continue 'fuera;
+            if (j - i) / p >= MINIMO {
+                let uu = ultimo_uso.get_or_insert_with(|| {
+                    let mut u = vec![0usize; n];
+                    for (idx, nodo) in nodos.iter().enumerate() {
+                        for o in [nodo.a, nodo.b, nodo.c] {
+                            if let Some(k) = o.nodo() {
+                                u[k] = idx;
+                            }
+                        }
+                    }
+                    for o in salidas {
+                        if let Some(k) = o.nodo() {
+                            u[k] = n;
+                        }
+                    }
+                    u
+                });
+                if let Some(r) = girar(nodos, i, p, j, uu) {
+                    i = r.fin();
+                    v.push(r);
+                    continue 'fuera;
+                }
             }
-            s = siguiente[s];
         }
         i += 1;
     }

@@ -272,3 +272,22 @@ fn rondas_lineales_y_cuadradas() {
         }
     }
 }
+
+#[test]
+fn cse_alto_abanico_y_decimales() {
+    // Más de 16 nodos distintos que comparten el mismo operando máximo (desborda la cadena en L1 a `ya`),
+    // y repetición de expresiones para comprobar que el CSE sigue siendo exacto.
+    let mut s = String::from("{ dup mul ");
+    for k in 1..=24 {
+        s += &format!("dup {k}.25 add exch ");
+    }
+    for k in 1..=24 {
+        s += &format!("dup {k}.25 add exch ");
+    }
+    s += "pop ";
+    for _ in 0..47 {
+        s += "add ";
+    }
+    s += "-0.85 add +.125 sub 1.2345678901234567 add }";
+    igual(&s, &[(-5.0, 5.0)], 1, 200);
+}

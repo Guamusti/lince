@@ -35,6 +35,11 @@ impl Id {
         Id(i as u32)
     }
 
+    #[inline(always)]
+    pub fn crudo(self) -> u32 {
+        self.0
+    }
+
     fn cte(self) -> Option<usize> {
         (self.0 & ES_CTE != 0 && self != NADIE).then_some((self.0 & !ES_CTE) as usize)
     }
@@ -82,12 +87,20 @@ impl Info {
     }
 }
 
+const VACIO: u32 = u32::MAX;
+const DESBORDE: u32 = u32::MAX - 1;
+const LIMITE_CADENA: usize = 16;
+
 pub struct Grafo {
     pub nodos: Vec<Nodo>,
     info: Vec<Info>,
+    /// CSE exacto en L1: lista enlazada de nodos cuyo operando-nodo máximo es `m`.
+    /// Si una cadena supera `LIMITE_CADENA`, se vuelca a `ya` y queda marcada con `DESBORDE`.
+    cabeza: Vec<u32>,
+    sig: Vec<u32>,
     ya: Tabla<Nodo, u32>,
     ctes: Vec<f64>,
-    ya_ctes: std::collections::HashMap<u64, u32>,
+    ya_ctes: Tabla<u64, u32>,
     entradas: Vec<Info>,
 }
 
@@ -99,13 +112,20 @@ fn conmuta(op: Op) -> bool {
 }
 
 impl Grafo {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn new(dominio: &[(f64, f64)]) -> Grafo {
+        Self::con_capacidad(dominio, 0)
+    }
+
+    pub fn con_capacidad(dominio: &[(f64, f64)], cap: usize) -> Grafo {
         Grafo {
-            nodos: Vec::new(),
-            info: Vec::new(),
+            nodos: Vec::with_capacity(cap),
+            info: Vec::with_capacity(cap),
+            cabeza: Vec::with_capacity(cap),
+            sig: Vec::with_capacity(cap),
             ya: Tabla::default(),
-            ctes: Vec::new(),
-            ya_ctes: std::collections::HashMap::new(),
+            ctes: Vec::with_capacity(64),
+            ya_ctes: Tabla::default(),
             entradas: dominio.iter().map(|&(min, max)| Info { min, max: max.max(min), entero: false }).collect(),
         }
     }
@@ -256,12 +276,56 @@ impl Grafo {
     }
 
     fn meter(&mut self, n: Nodo, info: Info) -> Id {
+        let mut max_dep = None;
+        for o in [n.a, n.b, n.c] {
+            if let Some(j) = o.nodo() {
+                max_dep = Some(max_dep.map_or(j, |m: usize| m.max(j)));
+            }
+        }
+        if let Some(m) = max_dep {
+            let head = self.cabeza[m];
+            if head != DESBORDE {
+                let mut cur = head;
+                let mut len = 0usize;
+                while cur != VACIO {
+                    if self.nodos[cur as usize] == n {
+                        return Id(cur);
+                    }
+                    cur = self.sig[cur as usize];
+                    len += 1;
+                }
+                let id = self.nodos.len() as u32;
+                self.nodos.push(n);
+                self.info.push(info);
+                self.cabeza.push(VACIO);
+                if len < LIMITE_CADENA {
+                    self.sig.push(head);
+                    self.cabeza[m] = id;
+                    return Id(id);
+                }
+                // Volcar esta cadena de alto abanico a la tabla auxiliar para mantener O(1).
+                self.sig.push(VACIO);
+                let mut k = head;
+                while k != VACIO {
+                    self.ya.insert(self.nodos[k as usize], k);
+                    k = self.sig[k as usize];
+                }
+                self.ya.insert(n, id);
+                self.cabeza[m] = DESBORDE;
+                return Id(id);
+            }
+        }
         let nodos = &mut self.nodos;
         let infos = &mut self.info;
+        let cabezas = &mut self.cabeza;
+        let sigs = &mut self.sig;
         Id(*self.ya.entry(n).or_insert_with(|| {
+            let id = nodos.len() as u32;
             nodos.push(n);
             infos.push(info);
-            nodos.len() as u32 - 1
+            cabezas.push(VACIO);
+            sigs.push(VACIO);
+            id
         }))
     }
 
@@ -307,22 +371,33 @@ impl Grafo {
 
     /// Quita lo que no lleva a ninguna salida y vuelve a numerar.
     fn podar(&mut self, salidas: &mut [Id]) {
-        let mut vivo = vec![false; self.nodos.len()];
+        let n = self.nodos.len();
+        let mut vivo = vec![false; n];
         for i in salidas.iter().filter_map(|s| s.nodo()) {
             vivo[i] = true;
         }
-        for i in (0..self.nodos.len()).rev() {
+        let mut vivos = 0usize;
+        for i in (0..n).rev() {
             if vivo[i] {
-                self.nodos[i].operandos().iter().filter_map(|o| o.nodo()).for_each(|j| vivo[j] = true);
+                vivos += 1;
+                let nodo = self.nodos[i];
+                for o in [nodo.a, nodo.b, nodo.c] {
+                    if let Some(j) = o.nodo() {
+                        vivo[j] = true;
+                    }
+                }
             }
         }
-        let mut nuevo = vec![0u32; self.nodos.len()];
+        if vivos == n {
+            return;
+        }
+        let mut nuevo = vec![0u32; n];
         let mut k = 0;
-        for i in 0..self.nodos.len() {
+        for i in 0..n {
             if vivo[i] {
                 let otro = |o: Id| o.nodo().map_or(o, |j| Id(nuevo[j]));
-                let n = self.nodos[i];
-                self.nodos[k] = Nodo { op: n.op, a: otro(n.a), b: otro(n.b), c: otro(n.c) };
+                let nd = self.nodos[i];
+                self.nodos[k] = Nodo { op: nd.op, a: otro(nd.a), b: otro(nd.b), c: otro(nd.c) };
                 self.info[k] = self.info[i];
                 nuevo[i] = k as u32;
                 k += 1;
@@ -339,6 +414,8 @@ impl Grafo {
 
     /// `None` si el programa tiene demasiados valores vivos a la vez.
     pub fn compilar(mut self, mut salidas: Vec<Id>) -> Option<Compilado> {
+        self.cabeza = Vec::new();
+        self.sig = Vec::new();
         self.ya = Tabla::default();
         self.podar(&mut salidas);
         let n = self.nodos.len();
