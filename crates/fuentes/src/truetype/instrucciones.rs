@@ -319,8 +319,8 @@ mod pruebas {
         let mut d = programa.to_vec();
         d.extend([0, 10]);
         TrueType {
-            d,
-            tablas: HashMap::from([(*b"fpgm", (0, programa.len())), (*b"cvt ", (programa.len(), 2))]),
+            d: d.into(),
+            tablas: vec![(*b"fpgm", 0, programa.len()), (*b"cvt ", programa.len(), 2)],
             cartas: vec![],
             n: 1,
             em: 1000.0,

@@ -1,19 +1,29 @@
 //! Fuentes Type 1: la parte en claro, la cifrada con `eexec` y sus charstrings.
 
 use std::collections::HashMap;
+use std::sync::OnceLock;
 
 use crate::Contorno;
 use crate::nombres::Codificacion;
-use crate::type2::{EntornoT1, type1};
+use crate::type2::{EntornoT1, type1, type1_ancho};
 
 /// Subrutinas como mucho: un índice disparatado no reserva memoria.
 const TOPE_SUBS: usize = 1 << 16;
 
+enum CodigosT1 {
+    Estandar,
+    Propio(HashMap<u8, String>),
+}
+
 pub struct Type1 {
-    subs: Vec<Vec<u8>>,
-    glifos: Vec<Vec<u8>>,
+    privado: Vec<u8>,
+    salta: i32,
+    subs_rangos: Vec<(usize, usize)>,
+    subs_cache: Vec<OnceLock<Vec<u8>>>,
+    glifos_rangos: Vec<(usize, usize)>,
+    glifos_cache: Vec<OnceLock<Vec<u8>>>,
     nombres: HashMap<String, u32>,
-    codigos: HashMap<u8, String>,
+    codigos: CodigosT1,
     matriz: [f64; 6],
 }
 
@@ -118,15 +128,19 @@ impl Type1 {
             None => d.to_vec(),
         };
         let mut f = Type1 {
-            subs: vec![],
-            glifos: vec![],
+            privado,
+            salta: 4,
+            subs_rangos: vec![],
+            subs_cache: vec![],
+            glifos_rangos: vec![],
+            glifos_cache: vec![],
             nombres: HashMap::new(),
-            codigos: HashMap::new(),
+            codigos: CodigosT1::Propio(HashMap::new()),
             matriz: [0.001, 0.0, 0.0, 0.001, 0.0, 0.0],
         };
         f.leer_claro(claro);
-        f.leer_privado(&privado);
-        (!f.glifos.is_empty()).then_some(f)
+        f.leer_privado();
+        (!f.glifos_rangos.is_empty()).then_some(f)
     }
 
     fn leer_claro(&mut self, d: &[u8]) {
@@ -142,37 +156,40 @@ impl Type1 {
         let mut p = Palabras { d, i: i + 9 };
         let Some(primera) = p.next() else { return };
         if primera == b"StandardEncoding" {
-            let e = Codificacion::Estandar;
-            self.codigos = (0..=255).filter_map(|c| Some((c, e.nombre(c)?.to_string()))).collect();
+            self.codigos = CodigosT1::Estandar;
             return;
         }
         // dup CÓDIGO /nombre put
+        let mut mapa = HashMap::new();
         let mut anterior: &[u8] = b"";
         for w in p {
             if let Some(n) = w.strip_prefix(b"/")
                 && let Some(c) = entero(anterior).and_then(|c| u8::try_from(c).ok())
             {
-                self.codigos.insert(c, String::from_utf8_lossy(n).into_owned());
+                mapa.insert(c, String::from_utf8_lossy(n).into_owned());
             } else if w == b"def" || w == b"readonly" {
                 break;
             }
             anterior = w;
         }
+        self.codigos = CodigosT1::Propio(mapa);
     }
 
-    fn leer_privado(&mut self, d: &[u8]) {
+    fn leer_privado(&mut self) {
+        let d = &self.privado;
         let salta = buscar(d, b"/lenIV").and_then(|i| Palabras { d, i: i + 6 }.next().and_then(numero)).unwrap_or(4.0);
-        let abrir = |v: &[u8]| {
-            // lenIV negativo: sin cifrar.
-            if salta < 0.0 { v.to_vec() } else { descifrar(v.iter().copied(), 4330, salta as usize) }
-        };
+        self.salta = salta as i32;
         let cs = buscar(d, b"/CharStrings").unwrap_or(d.len());
-        // Tras `N RD ` vienen N bytes.
-        let datos = |p: &mut Palabras, n: usize| -> Option<Vec<u8>> {
+        // Tras `N RD ` vienen N bytes; solo guardamos su rango y desciframos bajo demanda.
+        let rango = |p: &mut Palabras, n: usize| -> Option<(usize, usize)> {
             p.next()?;
-            let v = d.get(p.i + 1..(p.i + 1).checked_add(n)?)?;
-            p.i += 1 + n;
-            Some(abrir(v))
+            let a = p.i + 1;
+            let b = a.checked_add(n)?;
+            if b > d.len() {
+                return None;
+            }
+            p.i = b;
+            Some((a, b))
         };
         if let Some(i) = buscar(d, b"/Subrs") {
             let mut p = Palabras { d, i: i + 6 };
@@ -184,34 +201,54 @@ impl Type1 {
                     continue;
                 }
                 let (Some(k), Some(n)) = (p.next().and_then(entero), p.next().and_then(entero)) else { continue };
-                let Some(v) = datos(&mut p, n) else { break };
+                let Some(r) = rango(&mut p, n) else { break };
                 if k < TOPE_SUBS {
-                    if self.subs.len() <= k {
-                        self.subs.resize(k + 1, vec![]);
+                    if self.subs_rangos.len() <= k {
+                        self.subs_rangos.resize(k + 1, (0, 0));
                     }
                     // Las fuentes con dos juegos de subrutinas llevan primero el de alta resolución.
-                    if self.subs[k].is_empty() {
-                        self.subs[k] = v;
+                    if self.subs_rangos[k] == (0, 0) {
+                        self.subs_rangos[k] = r;
                     }
                 }
             }
         }
         let mut p = Palabras { d, i: (cs + 12).min(d.len()) };
         while let Some(w) = p.next() {
-            if w == b"end" && !self.glifos.is_empty() {
+            if w == b"end" && !self.glifos_rangos.is_empty() {
                 break;
             }
             let Some(nombre) = w.strip_prefix(b"/") else { continue };
             let Some(n) = p.next().and_then(entero) else { continue };
-            let Some(v) = datos(&mut p, n) else { break };
-            let g = self.glifos.len() as u32;
+            let Some(r) = rango(&mut p, n) else { break };
+            let g = self.glifos_rangos.len() as u32;
             self.nombres.entry(String::from_utf8_lossy(nombre).into_owned()).or_insert(g);
-            self.glifos.push(v);
+            self.glifos_rangos.push(r);
         }
+        self.subs_cache = (0..self.subs_rangos.len()).map(|_| OnceLock::new()).collect();
+        self.glifos_cache = (0..self.glifos_rangos.len()).map(|_| OnceLock::new()).collect();
+    }
+
+    fn abrir_rango(&self, (a, b): (usize, usize)) -> Vec<u8> {
+        let v = &self.privado[a..b];
+        if self.salta < 0 { v.to_vec() } else { descifrar(v.iter().copied(), 4330, self.salta as usize) }
+    }
+
+    fn sub(&self, i: usize) -> Option<&[u8]> {
+        let &r = self.subs_rangos.get(i)?;
+        if r == (0, 0) {
+            return Some(&[]);
+        }
+        Some(self.subs_cache[i].get_or_init(|| self.abrir_rango(r)).as_slice())
+    }
+
+    fn glifo_bytes(&self, g: usize) -> Option<&[u8]> {
+        let &r = self.glifos_rangos.get(g)?;
+        Some(self.glifos_cache[g].get_or_init(|| self.abrir_rango(r)).as_slice())
     }
 
     pub fn glifos(&self) -> usize {
-        self.glifos.len()
+        self.glifos_rangos.len()
     }
 
     pub fn por_nombre(&self, n: &str) -> Option<u32> {
@@ -219,17 +256,20 @@ impl Type1 {
     }
 
     pub fn por_codigo(&self, c: u8) -> Option<u32> {
-        self.por_nombre(self.codigos.get(&c)?)
+        match &self.codigos {
+            CodigosT1::Estandar => self.por_nombre(Codificacion::Estandar.nombre(c)?),
+            CodigosT1::Propio(m) => self.por_nombre(m.get(&c)?),
+        }
     }
 
     fn correr(&self, g: u32) -> Option<(Contorno, Option<f64>)> {
         Some(type1(
-            self.glifos.get(g as usize)?,
+            self.glifo_bytes(g as usize)?,
             &EntornoT1 {
-                subs: &|i| self.subs.get(i).map(Vec::as_slice),
+                subs: &|i| self.sub(i),
                 estandar: &|c| {
                     let g = self.por_nombre(Codificacion::Estandar.nombre(c)?)?;
-                    self.glifos.get(g as usize).map(Vec::as_slice)
+                    self.glifo_bytes(g as usize)
                 },
             },
         ))
@@ -240,6 +280,37 @@ impl Type1 {
     }
 
     pub fn avance(&self, g: u32) -> Option<f64> {
-        Some(self.correr(g)?.1? * self.matriz[0])
+        let ent = EntornoT1 {
+            subs: &|i| self.sub(i),
+            estandar: &|c| {
+                let g = self.por_nombre(Codificacion::Estandar.nombre(c)?)?;
+                self.glifo_bytes(g as usize)
+            },
+        };
+        // Si el charstring no se ha descifrado todavía y empieza con `hsbw`/`sbw`, descifrar solo el inicio
+        // evita reservar y descifrar el glifo entero cuando nunca se llega a dibujar.
+        if let Some(ya) = self.glifos_cache.get(g as usize).and_then(OnceLock::get) {
+            return Some(type1_ancho(ya, &ent)? * self.matriz[0]);
+        }
+        let &(a, b) = self.glifos_rangos.get(g as usize)?;
+        if self.salta >= 0 && b - a > 32 {
+            let salta = self.salta as usize;
+            let mut cab = [0u8; 32];
+            let fin = (a + salta + 32).min(b);
+            let mut r = 4330u16;
+            let mut k = 0usize;
+            for (idx, &c) in self.privado[a..fin].iter().enumerate() {
+                let p = c ^ (r >> 8) as u8;
+                r = (c as u16).wrapping_add(r).wrapping_mul(52845).wrapping_add(22719);
+                if idx >= salta {
+                    cab[k] = p;
+                    k += 1;
+                }
+            }
+            if let Some(w) = type1_ancho(&cab[..k], &ent) {
+                return Some(w * self.matriz[0]);
+            }
+        }
+        Some(type1_ancho(self.glifo_bytes(g as usize)?, &ent)? * self.matriz[0])
     }
 }

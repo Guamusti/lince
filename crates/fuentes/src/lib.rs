@@ -15,7 +15,7 @@ mod type2;
 
 pub use cmap::CMap;
 pub use estandar::{Estilo, estandar, japonesa, unicode_de_glifo};
-pub use nombres::{Codificacion, unicode_de};
+pub use nombres::{Codificacion, unicode_de, unicode_primer_de};
 
 /// Un tramo de contorno.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -80,9 +80,9 @@ impl Programa {
     /// Reconoce el formato por sus primeros bytes: lo que declara el PDF no siempre es verdad.
     pub fn abrir(d: Vec<u8>) -> Option<Programa> {
         match d.get(..4)? {
-            [0, 1, 0, 0] | b"true" | b"ttcf" => truetype::TrueType::abrir(d).map(Programa::TrueType),
+            [0, 1, 0, 0] | b"true" | b"ttcf" => truetype::TrueType::abrir(std::borrow::Cow::Owned(d)).map(Programa::TrueType),
             b"OTTO" => {
-                let t = truetype::TrueType::abrir(d)?;
+                let t = truetype::TrueType::abrir(std::borrow::Cow::Owned(d))?;
                 let c = cff::Cff::abrir(t.tabla(b"CFF ")?.to_vec())?;
                 Some(Programa::Cff(c))
             }
@@ -91,7 +91,18 @@ impl Programa {
             _ => type1::Type1::abrir(&d)
                 .map(Programa::Type1)
                 .or_else(|| cff::Cff::abrir(d.clone()).map(Programa::Cff))
-                .or_else(|| truetype::TrueType::abrir(d).map(Programa::TrueType)),
+                .or_else(|| truetype::TrueType::abrir(std::borrow::Cow::Owned(d)).map(Programa::TrueType)),
+        }
+    }
+
+    /// Abre un programa incrustado en el binario sin copiar sus bytes cuando es TrueType.
+    pub fn abrir_estatico(d: &'static [u8]) -> Option<Programa> {
+        match d.get(..4)? {
+            [0, 1, 0, 0] | b"true" | b"ttcf" => {
+                truetype::TrueType::abrir(std::borrow::Cow::Borrowed(d)).map(Programa::TrueType)
+            }
+            [0x80, 1, ..] | b"%!PS" | b"%!Fo" => type1::Type1::abrir(d).map(Programa::Type1),
+            _ => Self::abrir(d.to_vec()),
         }
     }
 

@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use crate::Contorno;
 use crate::lee::{u8_en, u16_en};
 use crate::nombres::{self, Codificacion};
-use crate::type2::{Entorno, type2};
+use crate::type2::{Entorno, type2, type2_ancho};
 
 /// Un INDEX: dónde están los desplazamientos y desde dónde cuentan.
 #[derive(Clone, Copy, Default)]
@@ -329,8 +329,22 @@ impl Cff {
     }
 
     pub fn avance(&self, g: u32) -> Option<f64> {
-        let (_, a) = self.correr(g)?;
+        let s = self.glifos.get(&self.d, g as usize)?;
         let p = self.privado(g)?;
+        let subs = p.subs;
+        let a = type2_ancho(
+            s,
+            &Entorno {
+                globales: &|i| self.globales.get(&self.d, i),
+                n_globales: self.globales.n,
+                locales: &|i| subs.get(&self.d, i),
+                n_locales: subs.n,
+                estandar: &|c| {
+                    let g = self.por_nombre(Codificacion::Estandar.nombre(c)?)?;
+                    self.glifos.get(&self.d, g as usize)
+                },
+            },
+        );
         let k = p.matriz.map_or(1.0, |m| m[0]) * self.matriz[0];
         Some(a.map_or(p.ancho, |a| a + p.nominal) * k)
     }

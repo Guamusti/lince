@@ -68,8 +68,25 @@ pub fn type2<'a>(d: &[u8], e: &'a Entorno<'a>) -> (Contorno, Option<f64>) {
         transitorio: [0.0; 32],
         en_acento: false,
     };
-    let _ = m.correr(d, 0);
+    let _ = m.correr::<false>(d, 0);
     (m.l.c, m.ancho)
+}
+
+/// Solo el delta de ancho respecto a `nominalWidthX`, deteniéndose en el primer operador que lo fija.
+pub fn type2_ancho<'a>(d: &[u8], e: &'a Entorno<'a>) -> Option<f64> {
+    let mut m = Dos {
+        e,
+        pila: Vec::with_capacity(24),
+        l: Lapiz::default(),
+        pistas: 0,
+        ancho: None,
+        visto: false,
+        ops: 0,
+        transitorio: [0.0; 32],
+        en_acento: false,
+    };
+    let _ = m.correr::<true>(d, 0);
+    m.ancho
 }
 
 fn sesgo(n: usize) -> i64 {
@@ -107,7 +124,7 @@ impl Dos<'_> {
     }
 
     /// `Some(true)`: terminó el glifo.
-    fn correr(&mut self, d: &[u8], nivel: usize) -> Option<bool> {
+    fn correr<const SOLO_ANCHO: bool>(&mut self, d: &[u8], nivel: usize) -> Option<bool> {
         if nivel > TOPE_SUBS {
             return None;
         }
@@ -137,7 +154,7 @@ impl Dos<'_> {
                     i32::from_be_bytes(d.get(i - 4..i)?.try_into().ok()?) as f64 / 65536.0
                 }
                 _ => {
-                    match self.operador(b, d, &mut i, nivel)? {
+                    match self.operador::<SOLO_ANCHO>(b, d, &mut i, nivel)? {
                         Paso::Sigue => {}
                         Paso::Vuelve => return Some(false),
                         Paso::Acaba => return Some(true),
@@ -150,20 +167,34 @@ impl Dos<'_> {
         Some(false)
     }
 
-    fn operador(&mut self, b: u8, d: &[u8], i: &mut usize, nivel: usize) -> Option<Paso> {
+    fn operador<const SOLO_ANCHO: bool>(&mut self, b: u8, d: &[u8], i: &mut usize, nivel: usize) -> Option<Paso> {
         match b {
-            1 | 3 | 18 | 23 => self.pistas(),
+            1 | 3 | 18 | 23 => {
+                self.pistas();
+                if SOLO_ANCHO {
+                    return Some(Paso::Acaba);
+                }
+            }
             19 | 20 => {
                 self.pistas();
+                if SOLO_ANCHO {
+                    return Some(Paso::Acaba);
+                }
                 *i += self.pistas.div_ceil(8);
             }
             21 => {
                 self.ancho(self.pila.len() > 2);
+                if SOLO_ANCHO {
+                    return Some(Paso::Acaba);
+                }
                 let [x, y] = *self.pila.last_chunk::<2>()?;
                 self.l.mover(x, y);
             }
             22 | 4 => {
                 self.ancho(self.pila.len() > 1);
+                if SOLO_ANCHO {
+                    return Some(Paso::Acaba);
+                }
                 let v = *self.pila.last()?;
                 if b == 22 { self.l.mover(v, 0.0) } else { self.l.mover(0.0, v) }
             }
@@ -216,11 +247,14 @@ impl Dos<'_> {
                 let e = self.e;
                 let (n, f) = if b == 10 { (e.n_locales, e.locales) } else { (e.n_globales, e.globales) };
                 let s = f(usize::try_from(k + sesgo(n)).ok()?)?;
-                return Some(if self.correr(s, nivel + 1)? { Paso::Acaba } else { Paso::Sigue });
+                return Some(if self.correr::<SOLO_ANCHO>(s, nivel + 1)? { Paso::Acaba } else { Paso::Sigue });
             }
             11 => return Some(Paso::Vuelve),
             14 => {
                 self.ancho(matches!(self.pila.len(), 1 | 5));
+                if SOLO_ANCHO {
+                    return Some(Paso::Acaba);
+                }
                 if let Some(&[x, y, base, acento]) = self.pila.last_chunk::<4>()
                     && !self.en_acento
                 {
@@ -230,7 +264,7 @@ impl Dos<'_> {
                             (self.l.x, self.l.y) = (x, y);
                             (self.visto, self.pistas) = (false, 0);
                             self.pila.clear();
-                            self.correr(s, nivel + 1)?;
+                            self.correr::<false>(s, nivel + 1)?;
                         }
                     }
                 }
@@ -377,8 +411,25 @@ pub fn type1<'a>(d: &[u8], e: &'a EntornoT1<'a>) -> (Contorno, Option<f64>) {
         ops: 0,
         en_acento: false,
     };
-    let _ = m.correr(d, 0);
+    let _ = m.correr::<false>(d, 0);
     (m.l.c, m.ancho)
+}
+
+/// Solo el ancho de `hsbw`/`sbw`, sin construir el contorno.
+pub fn type1_ancho<'a>(d: &[u8], e: &'a EntornoT1<'a>) -> Option<f64> {
+    let mut m = Uno {
+        e,
+        pila: Vec::with_capacity(8),
+        ps: Vec::new(),
+        l: Lapiz::default(),
+        flex: None,
+        lado: 0.0,
+        ancho: None,
+        ops: 0,
+        en_acento: false,
+    };
+    let _ = m.correr::<true>(d, 0);
+    m.ancho
 }
 
 /// Los operadores de dos bytes se numeran desde aquí.
@@ -397,7 +448,7 @@ impl Uno<'_> {
         }
     }
 
-    fn correr(&mut self, d: &[u8], nivel: usize) -> Option<bool> {
+    fn correr<const SOLO_ANCHO: bool>(&mut self, d: &[u8], nivel: usize) -> Option<bool> {
         if nivel > TOPE_SUBS {
             return None;
         }
@@ -428,7 +479,7 @@ impl Uno<'_> {
                         i += 1;
                         o = ESCAPE + *d.get(i - 1)? as usize;
                     }
-                    match self.operador(o, nivel)? {
+                    match self.operador::<SOLO_ANCHO>(o, nivel)? {
                         Paso::Sigue => {}
                         Paso::Vuelve => return Some(false),
                         Paso::Acaba => return Some(true),
@@ -441,17 +492,23 @@ impl Uno<'_> {
         Some(false)
     }
 
-    fn operador(&mut self, o: usize, nivel: usize) -> Option<Paso> {
+    fn operador<const SOLO_ANCHO: bool>(&mut self, o: usize, nivel: usize) -> Option<Paso> {
         let p = &mut self.pila;
         match o {
             // hsbw y sbw
             13 => {
                 let [x, w] = *p.last_chunk::<2>()?;
                 self.poner_lado(x, 0.0, w);
+                if SOLO_ANCHO {
+                    return Some(Paso::Acaba);
+                }
             }
             263 => {
                 let [x, y, w, _] = *p.last_chunk::<4>()?;
                 self.poner_lado(x, y, w);
+                if SOLO_ANCHO {
+                    return Some(Paso::Acaba);
+                }
             }
             21 => {
                 let [x, y] = *p.last_chunk::<2>()?;
@@ -483,7 +540,7 @@ impl Uno<'_> {
             10 => {
                 let k = p.pop()?;
                 let s = (self.e.subs)(k as usize)?;
-                return Some(if self.correr(s, nivel + 1)? { Paso::Acaba } else { Paso::Sigue });
+                return Some(if self.correr::<SOLO_ANCHO>(s, nivel + 1)? { Paso::Acaba } else { Paso::Sigue });
             }
             11 => return Some(Paso::Vuelve),
             14 => return Some(Paso::Acaba),
@@ -500,7 +557,7 @@ impl Uno<'_> {
                         self.pila.clear();
                         self.ps.clear();
                         let desde = self.l.c.segs.len();
-                        self.correr(s, nivel + 1)?;
+                        self.correr::<false>(s, nivel + 1)?;
                         let trozo = Contorno { segs: self.l.c.segs.split_off(desde) };
                         self.l.c.segs.extend(trozo.por(&[1.0, 0.0, 0.0, 1.0, x, y]).segs);
                     }
