@@ -5,7 +5,7 @@ mod comun;
 use std::sync::Arc;
 
 use comun::Pdf;
-use lince::{Documento, FuenteMemoria};
+use linze::{Documento, FuenteMemoria};
 
 fn dibujar(contenido: &str) -> Vec<u8> {
     let mut p = Pdf::new();
@@ -153,8 +153,8 @@ fn las_mascaras_compartidas_dan_los_mismos_bytes_con_uno_o_varios_hilos() {
     p.poner(pags, format!("<< /Type /Pages /Kids [{pag} 0 R] /Count 1 >>"));
     p.poner(cat, format!("<< /Type /Catalog /Pages {pags} 0 R >>"));
     let pdf = Arc::new(FuenteMemoria(p.terminar(cat)));
-    let sec = Documento::abrir_con(pdf.clone(), Arc::new(lince::Secuencial)).expect("secuencial");
-    let par = Documento::abrir_con(pdf, Arc::new(lince::Hilos::new(4))).expect("paralelo");
+    let sec = Documento::abrir_con(pdf.clone(), Arc::new(linze::Secuencial)).expect("secuencial");
+    let par = Documento::abrir_con(pdf, Arc::new(linze::Hilos::new(4))).expect("paralelo");
     let esperado = sec.dibujar(1, 480).expect("dibujar").rgb;
     assert!(esperado.iter().filter(|&&c| c < 128).count() > 10_000);
     for _ in 0..3 {

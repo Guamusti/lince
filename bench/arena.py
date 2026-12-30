@@ -1,5 +1,5 @@
 """
-Pasa Lince por la arena de ../pdf-arena como lo haría ella: el tiempo de cada sesión, la diferencia con su respuesta
+Pasa Linze por la arena de ../pdf-arena como lo haría ella: el tiempo de cada sesión, la diferencia con su respuesta
 calculada, los testigos y las cuatro subpruebas de Interactividad.
 
     python bench/arena.py [--exe RUTA] [--veces 3] [--json SALIDA] [sesión...]
@@ -20,11 +20,11 @@ ARENA = os.path.join(os.path.dirname(os.path.dirname(AQUI)), "pdf-arena")
 sys.path.insert(0, os.path.join(ARENA, "medir"))
 import arena  # noqa: E402
 
-EXE = os.path.join(os.path.dirname(AQUI), "target", "release", "lince-arena" + (".exe" if os.name == "nt" else ""))
+EXE = os.path.join(os.path.dirname(AQUI), "target", "release", "linze-arena" + (".exe" if os.name == "nt" else ""))
 PDFS = ["fractal", "gigapixel", "abismo", "infinito", "malla", "babel", "oraculo", "firmamento", "enigma", "guiones",
         "ovillo", "cebolla", "helipuerto"]
 SESIONES = [(p, 1) for p in PDFS] + [("infinito", arena.PAGINA_ALEATORIA), ("infinito", arena.PAGINA_HONDA), ("babel", 2)]
-PREFIJO = os.path.join(tempfile.gettempdir(), "lince_arena")
+PREFIJO = os.path.join(tempfile.gettempdir(), "linze_arena")
 
 
 def ruta(pdf):

@@ -1,7 +1,7 @@
 //! Adaptador para pdf-arena. Protocolo exacto de `medir/adaptadores/comun.h`:
 //!
 //! ```text
-//! lince-arena FICHERO.pdf LADO_PX PREFIJO PAGINA [PAGINA...]
+//! linze-arena FICHERO.pdf LADO_PX PREFIJO PAGINA [PAGINA...]
 //! ```
 //!
 //! Abre el PDF una vez y escribe cada página en `PREFIJO_pN.ppm` (P6). Por stdout, una línea
@@ -57,7 +57,7 @@ fn mensaje_panico(e: Box<dyn std::any::Any + Send>) -> String {
     format!("error interno: {m}")
 }
 
-fn escribir_ppm(ruta: &str, img: &lince::Imagen) -> std::io::Result<()> {
+fn escribir_ppm(ruta: &str, img: &linze::Imagen) -> std::io::Result<()> {
     let mut f = BufWriter::with_capacity(1 << 20, std::fs::File::create(ruta)?);
     write!(f, "P6\n{} {}\n255\n", img.ancho, img.alto)?;
     f.write_all(&img.rgb)?;
@@ -67,7 +67,7 @@ fn escribir_ppm(ruta: &str, img: &lince::Imagen) -> std::io::Result<()> {
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 5 {
-        eprintln!("uso: {} FICHERO.pdf LADO_PX PREFIJO PAGINA [PAGINA...]", args.first().map_or("lince-arena", |s| s));
+        eprintln!("uso: {} FICHERO.pdf LADO_PX PREFIJO PAGINA [PAGINA...]", args.first().map_or("linze-arena", |s| s));
         return ExitCode::from(2);
     }
     let (ruta, prefijo) = (&args[1], &args[3]);
@@ -77,19 +77,21 @@ fn main() -> ExitCode {
     };
     linea(&format!(
         "{{\"paso\":\"motor\",\"nombre\":{},\"version\":{}}}",
-        json_str(lince::NOMBRE),
-        json_str(lince::VERSION)
+        json_str(linze::NOMBRE),
+        json_str(linze::VERSION)
     ));
 
     let t = Instant::now();
-    let abierto = catch_unwind(|| -> lince::Resultado<(lince::Documento, usize)> {
-        let fuente: Arc<dyn lince::Fuente> = Arc::new(FuenteFichero::abrir(ruta)?);
-        // LINCE_HILOS=n fija los hilos (para medir); por defecto, todos los núcleos.
-        let ejecutor: Arc<dyn lince::Ejecutor> = match std::env::var("LINCE_HILOS").ok().and_then(|v| v.parse().ok()) {
-            Some(n) => Arc::new(lince::Hilos::new(n)),
-            None => lince::ejecutor_por_defecto(),
+    let abierto = catch_unwind(|| -> linze::Resultado<(linze::Documento, usize)> {
+        let fuente: Arc<dyn linze::Fuente> = Arc::new(FuenteFichero::abrir(ruta)?);
+        // LINZE_HILOS=n fija los hilos (para medir); por defecto, todos los núcleos.
+        // Se sigue aceptando el nombre anterior LINCE_HILOS por compatibilidad.
+        let hilos_env = std::env::var("LINZE_HILOS").or_else(|_| std::env::var("LINCE_HILOS")).ok();
+        let ejecutor: Arc<dyn linze::Ejecutor> = match hilos_env.and_then(|v| v.parse().ok()) {
+            Some(n) => Arc::new(linze::Hilos::new(n)),
+            None => linze::ejecutor_por_defecto(),
         };
-        let doc = lince::Documento::abrir_con(fuente, ejecutor)?;
+        let doc = linze::Documento::abrir_con(fuente, ejecutor)?;
         let n = doc.paginas()?;
         Ok((doc, n))
     });
@@ -120,7 +122,7 @@ fn main() -> ExitCode {
                 }
             };
             let t = Instant::now();
-            let r = catch_unwind(AssertUnwindSafe(|| -> lince::Resultado<(lince::Imagen, (f64, f64))> {
+            let r = catch_unwind(AssertUnwindSafe(|| -> linze::Resultado<(linze::Imagen, (f64, f64))> {
                 let pt = doc.tamano_pt(n)?;
                 Ok((doc.dibujar(n, lado)?, pt))
             }));

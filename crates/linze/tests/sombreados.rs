@@ -5,7 +5,7 @@ mod comun;
 use std::sync::Arc;
 
 use comun::Pdf;
-use lince::{Documento, FuenteMemoria};
+use linze::{Documento, FuenteMemoria};
 
 const LADO: usize = 200;
 

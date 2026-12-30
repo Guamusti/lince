@@ -2,7 +2,7 @@
 Varios motores, uno contra otro, en el mismo equipo: abrir y dibujar cada sesión de la arena en un proceso nuevo,
 alternándolos para que el calor y lo demás que haga la máquina les toque a todos por igual. Mediana en segundos.
 
-    python bench/duelo.py lince=target/release/lince-arena teseo=RUTA [--veces 5] [--lado 1000] [--json SALIDA]
+    python bench/duelo.py linze=target/release/linze-arena teseo=RUTA [--veces 5] [--lado 1000] [--json SALIDA]
 
 Los PDFs salen de ../pdf-arena/out (`python generar.py todos --semilla N`). Escribe una tabla en Markdown.
 """

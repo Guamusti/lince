@@ -5,7 +5,7 @@ mod comun;
 use std::sync::Arc;
 
 use comun::Pdf;
-use lince::{Documento, FuenteMemoria};
+use linze::{Documento, FuenteMemoria};
 
 /// `texto` (en UTF-16) con una fuente CJK sin incrustar, seguido de un cuadrado para ver dónde acaba.
 fn dibujar(cmap: &str, w: &str, texto: &str) -> Vec<u8> {

@@ -4,13 +4,13 @@ mod comun;
 
 use std::sync::Arc;
 
-use lince::{Documento, FuenteMemoria};
+use linze::{Documento, FuenteMemoria};
 
 fn abrir(pdf: Vec<u8>) -> Documento {
     Documento::abrir(Arc::new(FuenteMemoria(pdf))).expect("abrir")
 }
 
-fn px(img: &lince::Imagen, x: u32, y: u32) -> [u8; 3] {
+fn px(img: &linze::Imagen, x: u32, y: u32) -> [u8; 3] {
     let i = ((y * img.ancho + x) * 3) as usize;
     [img.rgb[i], img.rgb[i + 1], img.rgb[i + 2]]
 }

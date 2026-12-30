@@ -3,14 +3,14 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Evolución de Lince</title>
+<title>Evolución de Linze</title>
 <style>
 :root {
   color-scheme: light;
   --plano: #f9f9f9; --superficie: #ffffff;
   --tinta-1: #191919; --tinta-2: #666666;
   --rejilla: #e7e7e7; --eje: #c2c2c2; --borde: rgba(11,11,11,0.10);
-  --lince: #257de0; --lince1: #7cb3f5; --mejor: #d97706; --ref: #8c8c8c;
+  --linze: #257de0; --linze1: #7cb3f5; --mejor: #d97706; --ref: #8c8c8c;
 }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
@@ -18,7 +18,7 @@
     --plano: #0b0b0b; --superficie: #191919;
     --tinta-1: #efefef; --tinta-2: #9c9c9c;
     --rejilla: #303030; --eje: #474747; --borde: rgba(255,255,255,0.10);
-    --lince: #338ced; --lince1: #63a4f5; --mejor: #f59e0b; --ref: #7d7d7d;
+    --linze: #338ced; --linze1: #63a4f5; --mejor: #f59e0b; --ref: #7d7d7d;
   }
 }
 :root[data-theme="dark"] {
@@ -26,7 +26,7 @@
   --plano: #0b0b0b; --superficie: #191919;
   --tinta-1: #efefef; --tinta-2: #9c9c9c;
   --rejilla: #303030; --eje: #474747; --borde: rgba(255,255,255,0.10);
-  --lince: #338ced; --lince1: #63a4f5; --mejor: #f59e0b; --ref: #7d7d7d;
+  --linze: #338ced; --linze1: #63a4f5; --mejor: #f59e0b; --ref: #7d7d7d;
 }
 * { box-sizing: border-box; }
 body { margin: 0; background: var(--plano); color: var(--tinta-1);
@@ -78,7 +78,7 @@ header { position: relative; padding-right: 90px; }
 <body>
 <main>
 <header>
-  <h1>Lince frente a pdf.js y el mejor motor actual</h1>
+  <h1>Linze frente a pdf.js y el mejor motor actual</h1>
   <p class="sub" id="sub"></p>
   <div class="leyenda" id="leyenda"></div>
   <button class="tema" id="tema" type="button">Tema</button>
@@ -90,8 +90,8 @@ header { position: relative; padding-right: 90px; }
 <h2>Uso diario: PDFs reales de la web</h2>
 <p class="sub" id="realessub"></p>
 <div class="leyenda">
-  <span><i class="muestra" style="border-color:var(--lince)"></i>Lince (todos los hilos)</span>
-  <span><i class="muestra disc" style="border-color:var(--lince1)"></i>Lince (un hilo)</span>
+  <span><i class="muestra" style="border-color:var(--linze)"></i>Linze (todos los hilos)</span>
+  <span><i class="muestra disc" style="border-color:var(--linze1)"></i>Linze (un hilo)</span>
   <span><i class="muestra" style="border-color:var(--mejor)"></i>PDFium (mejor motor actual)</span>
   <span><i class="muestra" style="border-color:var(--ref)"></i>MuPDF</span>
 </div>
@@ -124,17 +124,20 @@ header { position: relative; padding-right: 90px; }
 <script>
 "use strict";
 const hist = JSON.parse(document.getElementById("datos").textContent);
-const lince = hist.filter(e => e.motor === "Lince");
+const esLinze = e => e.motor === "Linze" || e.motor === "Lince";
+const motorDe = (o, k) => o && (o[k] ?? (k === "linze" ? o.lince : k === "linze1" ? o.lince1 : undefined));
+const ganaDe = o => o && (o.gana_linze ?? o.gana_lince);
+const linze = hist.filter(esLinze);
 const refs = hist.filter(e => e.motor === "pdf.js");
 const ref = refs[refs.length - 1] || null; // la medida más reciente de pdf.js
-const mejores = hist.filter(e => e.motor !== "Lince" && e.motor !== "pdf.js");
+const mejores = hist.filter(e => !esLinze(e) && e.motor !== "pdf.js");
 const mejor = mejores[mejores.length - 1] || null; // mejor motor actual en pdf-arena (p. ej. Teseo)
 const nav = JSON.parse(document.getElementById("datosnav").textContent);
 const reales = JSON.parse(document.getElementById("datosreales").textContent);
 // Las medidas del navegador, con la misma forma que las sesiones para usar el mismo gráfico.
 const comoSesiones = (e, m) => Object.assign({}, e, { sesiones: Object.fromEntries(
   Object.entries(e[m]).map(([k, ms]) => [k, { estado: "ok", total: ms / 1000 }])) });
-const navLince = nav.map(e => comoSesiones(e, "lince"));
+const navLinze = nav.map(e => comoSesiones(e, e.linze ? "linze" : "lince"));
 const navRef = nav.length ? comoSesiones(nav[nav.length - 1], "pdfjs") : null;
 const sesiones = [];
 for (const e of hist) for (const s of Object.keys(e.sesiones)) if (!sesiones.includes(s)) sesiones.push(s);
@@ -156,10 +159,10 @@ const corto = it => it.split(" · ")[0];
 const estadoTxt = r => r.estado === "tope" ? "no termina a tiempo" : "error: " + (r.error || "?");
 
 {
-  const ult = lince[lince.length - 1];
+  const ult = linze[linze.length - 1];
   const sem = ult && Object.values(ult.sesiones).find(s => s.semilla != null);
   const partes = [];
-  partes.push(lince.length + (lince.length === 1 ? " iteración" : " iteraciones") + " de Lince medidas");
+  partes.push(linze.length + (linze.length === 1 ? " iteración" : " iteraciones") + " de Linze medidas");
   if (ref) partes.push("referencia: " + ref.motor + " " + (ref.version || ""));
   if (mejor) partes.push("mejor actual en arena: " + mejor.motor + (mejor.version ? " " + mejor.version : ""));
   if (ult) partes.push(ult.maquina);
@@ -171,7 +174,7 @@ const estadoTxt = r => r.estado === "tope" ? "no termina a tiempo" : "error: " +
     const i = document.createElement("i"); i.className = "muestra"; i.style.borderColor = color;
     s.appendChild(i); s.appendChild(document.createTextNode(txt)); ley.appendChild(s);
   };
-  item("var(--lince)", "Lince");
+  item("var(--linze)", "Linze");
   if (mejor) item("var(--mejor)", mejor.motor + " (mejor actual en arena) / PDFium (uso diario)");
   else item("var(--mejor)", "PDFium (mejor motor actual en uso diario)");
   if (ref) item("var(--ref)", ref.motor + " (Paper Reader)");
@@ -179,7 +182,7 @@ const estadoTxt = r => r.estado === "tope" ? "no termina a tiempo" : "error: " +
 
 {
   const ol = document.getElementById("iteraciones");
-  for (const e of lince) {
+  for (const e of linze) {
     const li = document.createElement("li");
     const b = document.createElement("b"); b.textContent = corto(e.iteracion); li.appendChild(b);
     const resto = e.iteracion.split(" · ").slice(1).join(" · ");
@@ -191,7 +194,7 @@ const estadoTxt = r => r.estado === "tope" ? "no termina a tiempo" : "error: " +
   if (nav.length) {
     const u = nav[nav.length - 1];
     document.getElementById("navsub").textContent = `Primera página de ${nf(u.pdfs, 0)} PDFs, a 1200 px, dentro del lector. `
-      + `Cuentan las ${nf(u.comparados, 0)} que dibujan los dos motores; Lince es más rápido en ${nf(u.gana_lince, 0)}. `
+      + `Cuentan las ${nf(u.comparados, 0)} que dibujan los dos motores; Linze es más rápido en ${nf(ganaDe(u), 0)}. `
       + `En otras ${nf(u.respaldo, 0)} pasa el turno a pdf.js. La línea de pdf.js es la de la última medida. Escala logarítmica.`;
   }
   ol.style.listStyle = "none"; ol.style.paddingLeft = "0";
@@ -220,25 +223,28 @@ const estadoTxt = r => r.estado === "tope" ? "no termina a tiempo" : "error: " +
     };
     fila(["Motor", "Mediana", "Percentil 95", "Suma", "No abre", "Diferencia con PDFium"], "th");
     const N = [
-      ["lince", "Lince, todos los hilos", "var(--lince)"],
-      ["lince1", "Lince, un hilo (como en el navegador)", "var(--lince1)"],
+      ["linze", "Linze, todos los hilos", "var(--linze)"],
+      ["linze1", "Linze, un hilo (como en el navegador)", "var(--linze1)"],
       ["pdfium", "PDFium (Chrome · mejor motor actual)", "var(--mejor)"],
       ["mupdf", "MuPDF", "var(--ref)"],
     ];
     for (const [k, nombre, col] of N) {
-      const m = u.motores[k];
+      const m = motorDe(u.motores, k);
       fila([nombre, nf(m.mediana, 1) + " ms", nf(m.p95, 1) + " ms", nf(m.suma, 1) + " s", nf(m.fallos, 0),
         m.dif_mediana == null ? "—" : `${nf(m.dif_mediana, 1)} (p95 ${nf(m.dif_p95, 1)})`], "td", col);
     }
-    if (u.chrome) for (const [k, n, col] of [["lince", "En Chrome: Lince", "var(--lince)"], ["pdfjs", "En Chrome: pdf.js", "var(--ref)"]]) {
-      const m = u.chrome.motores[k];
+    if (u.chrome) for (const [k, n, col] of [["linze", "En Chrome: Linze", "var(--linze)"], ["pdfjs", "En Chrome: pdf.js", "var(--ref)"]]) {
+      const m = motorDe(u.chrome.motores, k);
       fila([n, nf(m.mediana, 1) + " ms", nf(m.p95, 1) + " ms", nf(m.suma, 1) + " s", "—", "—"], "td", col);
     }
     const g = u.mas_rapido;
-    let nota = `El más rápido de los tres: Lince en ${g.lince}, PDFium en ${g.pdfium} y MuPDF en ${g.mupdf}. `;
-    if (u.chrome) nota += `En Chrome son ${u.chrome.pdfs} de esos PDFs, y Lince gana en ${u.chrome.gana_lince} de ${u.chrome.comparados}. `;
+    let nota = `El más rápido de los tres: Linze en ${motorDe(g, "linze")}, PDFium en ${g.pdfium} y MuPDF en ${g.mupdf}. `;
+    if (u.chrome) nota += `En Chrome son ${u.chrome.pdfs} de esos PDFs, y Linze gana en ${ganaDe(u.chrome)} de ${u.chrome.comparados}. `;
     nota += "La diferencia es la media por canal, de 0 a 255; la de MuPDF sirve de vara de medir. En las gráficas cada iteración muestra también el tiempo de PDFium y MuPDF en esa misma tanda. ";
-    if (antes) nota += `En ${corto(antes.iteracion)} la diferencia de Lince era ${nf(antes.motores.lince.dif_mediana, 1)} (p95 ${nf(antes.motores.lince.dif_p95, 1)}).`;
+    if (antes) {
+      const ma = motorDe(antes.motores, "linze");
+      nota += `En ${corto(antes.iteracion)} la diferencia de Linze era ${nf(ma.dif_mediana, 1)} (p95 ${nf(ma.dif_p95, 1)}).`;
+    }
     document.getElementById("realesnota").textContent = nota;
   }
 }
@@ -257,7 +263,7 @@ function graficoReales(contenedor, titulo, sub, campo, fmt, series) {
 
   const vals = [];
   for (const e of reales) for (const s of series) {
-    const v = e.motores[s.k] && e.motores[s.k][campo];
+    const v = motorDe(e.motores, s.k)?.[campo];
     if (v > 0) vals.push(v);
   }
   if (!vals.length) vals.push(1);
@@ -277,7 +283,7 @@ function graficoReales(contenedor, titulo, sub, campo, fmt, series) {
 
   const etiqs = [];
   for (const s of series) {
-    const pts = reales.map((e, i) => ({ i, v: e.motores[s.k] && e.motores[s.k][campo] })).filter(p => p.v != null);
+    const pts = reales.map((e, i) => ({ i, v: motorDe(e.motores, s.k)?.[campo] })).filter(p => p.v != null);
     if (pts.length > 1) {
       const attrs = { points: pts.map(p => `${x(p.i)},${y(p.v)}`).join(" "), fill: "none",
         stroke: s.color, "stroke-width": s.w || 2, "stroke-linejoin": "round", "stroke-linecap": "round" };
@@ -315,7 +321,7 @@ function graficoReales(contenedor, titulo, sub, campo, fmt, series) {
     const t = document.createElement("div"); t.className = "t"; t.textContent = e.iteracion + (e.commit ? " · " + e.commit : ""); tip.appendChild(t);
     const vp = e.motores.pdfium && e.motores.pdfium[campo];
     for (const s of series) {
-      const v = e.motores[s.k] && e.motores[s.k][campo];
+      const v = motorDe(e.motores, s.k)?.[campo];
       if (v == null) continue;
       const f = document.createElement("div"); f.className = "fila";
       const c = document.createElement("span"); c.className = "clave"; c.style.borderColor = s.color;
@@ -354,7 +360,7 @@ function texto(padre, x, y, t, attrs) {
   return n;
 }
 
-function grafico(contenedor, sid, campo, fmt, titulo, serie = lince, refe = ref, mejorRef = mejor) {
+function grafico(contenedor, sid, campo, fmt, titulo, serie = linze, refe = ref, mejorRef = mejor) {
   const tarjeta = document.createElement("div");
   tarjeta.className = "tarjeta";
   contenedor.appendChild(tarjeta);
@@ -382,7 +388,7 @@ function grafico(contenedor, sid, campo, fmt, titulo, serie = lince, refe = ref,
   const n = Math.max(pts.length, 1);
   const x = i => m.l + (n === 1 ? pw / 2 : i * pw / (n - 1));
 
-  svg.setAttribute("aria-label", `${NOMBRES[sid] || sid}: ${titulo} de Lince por iteración, con pdf.js${mejorRef ? " y " + mejorRef.motor : ""} de referencia`);
+  svg.setAttribute("aria-label", `${NOMBRES[sid] || sid}: ${titulo} de Linze por iteración, con pdf.js${mejorRef ? " y " + mejorRef.motor : ""} de referencia`);
   // Rejilla y eje Y: una línea por potencia de 10.
   for (let k = lo; k <= hi; k++) {
     const v = Math.pow(10, k), yy = y(v);
@@ -419,7 +425,7 @@ function grafico(contenedor, sid, campo, fmt, titulo, serie = lince, refe = ref,
     texto(svg, m.l + 6, yy + dy, mejorRef.motor + " · " + fmt(mejValor), { "text-anchor": "start", class: "fuerte", style: "fill:var(--mejor)" });
   }
 
-  // Lince: tramos entre iteraciones que terminan; las que fallan, abajo con una ×.
+  // Linze: tramos entre iteraciones que terminan; las que fallan, abajo con una ×.
   let tramo = [];
   const tramos = [];
   for (const p of pts) {
@@ -429,15 +435,15 @@ function grafico(contenedor, sid, campo, fmt, titulo, serie = lince, refe = ref,
   if (tramo.length) tramos.push(tramo);
   for (const t of tramos) {
     if (t.length > 1) el("polyline", { points: t.map(p => `${x(p.i)},${y(p.r[campo])}`).join(" "), fill: "none",
-      stroke: "var(--lince)", "stroke-width": 2, "stroke-linejoin": "round", "stroke-linecap": "round" }, svg);
+      stroke: "var(--linze)", "stroke-width": 2, "stroke-linejoin": "round", "stroke-linecap": "round" }, svg);
   }
   for (const p of pts) {
     if (p.r && p.r.estado === "ok" && p.r[campo] > 0) {
-      el("circle", { cx: x(p.i), cy: y(p.r[campo]), r: 4.5, fill: "var(--lince)", stroke: "var(--superficie)", "stroke-width": 2 }, svg);
+      el("circle", { cx: x(p.i), cy: y(p.r[campo]), r: 4.5, fill: "var(--linze)", stroke: "var(--superficie)", "stroke-width": 2 }, svg);
     } else if (p.r) {
       const cx = x(p.i), cy = m.t + ph - 10;
       el("path", { d: `M${cx - 4},${cy - 4}L${cx + 4},${cy + 4}M${cx + 4},${cy - 4}L${cx - 4},${cy + 4}`,
-        stroke: "var(--lince)", "stroke-width": 2, "stroke-linecap": "round" }, svg);
+        stroke: "var(--linze)", "stroke-width": 2, "stroke-linecap": "round" }, svg);
       texto(svg, cx, cy - 9, p.r.estado === "tope" ? "tope" : "error", { "text-anchor": "middle" });
     }
   }
@@ -454,7 +460,7 @@ function grafico(contenedor, sid, campo, fmt, titulo, serie = lince, refe = ref,
     if (abajo && yy + 16 > m.t + ph - 2) abajo = false;
     if (juntas) abajo = false;
     const ancla = x(ultimo.i) > m.l + pw * 0.6 ? "end" : "start";
-    texto(svg, x(ultimo.i) + (ancla === "end" ? -9 : 9), yy + (abajo ? 17 : -9), "Lince · " + fmt(ultimo.r[campo]),
+    texto(svg, x(ultimo.i) + (ancla === "end" ? -9 : 9), yy + (abajo ? 17 : -9), "Linze · " + fmt(ultimo.r[campo]),
       { "text-anchor": ancla, class: "fuerte" });
   }
 
@@ -463,8 +469,8 @@ function grafico(contenedor, sid, campo, fmt, titulo, serie = lince, refe = ref,
   if (campo === "total" && ultimo && ultimo.r.tinta != null && rref && rref.tinta != null) {
     const tl = ultimo.r.tinta, tr = rref.tinta;
     if (tr > 0.5 && tl < tr * 0.2)
-      notas.push(`Ojo: Lince aún no dibuja esta página (tinta ${nf(tl, 1)} % frente a ${nf(tr, 1)} % de pdf.js). La comparación de tiempo no es justa todavía.`);
-    else notas.push(`Tinta en la página: Lince ${nf(tl, 1)} %, pdf.js ${nf(tr, 1)} %.`);
+      notas.push(`Ojo: Linze aún no dibuja esta página (tinta ${nf(tl, 1)} % frente a ${nf(tr, 1)} % de pdf.js). La comparación de tiempo no es justa todavía.`);
+    else notas.push(`Tinta en la página: Linze ${nf(tl, 1)} %, pdf.js ${nf(tr, 1)} %.`);
   }
   if (notaRef) notas.push(notaRef);
   if (notas.length) { const p = document.createElement("p"); p.className = "nota"; p.textContent = notas.join(" "); tarjeta.appendChild(p); }
@@ -495,17 +501,17 @@ function grafico(contenedor, sid, campo, fmt, titulo, serie = lince, refe = ref,
       const det = p.r.abrir == null ? "" : campo === "total"
         ? `abrir ${seg(p.r.abrir)} · página ${seg(p.r.pagina)} · tinta ${nf(p.r.tinta ?? 0, 1)} %`
         : `tiempo ${seg(p.r.total)}`;
-      fila("var(--lince)", fmt(p.r[campo]), "Lince", det);
-    } else if (p.r) fila("var(--lince)", "—", "Lince", estadoTxt(p.r));
+      fila("var(--linze)", fmt(p.r[campo]), "Linze", det);
+    } else if (p.r) fila("var(--linze)", "—", "Linze", estadoTxt(p.r));
     if (rmej && rmej.estado === "ok" && rmej[campo] > 0) {
       const vs = p.r && p.r.estado === "ok" && p.r[campo] > 0 ? rmej[campo] / p.r[campo] : null;
-      const comp = vs == null ? "" : vs >= 1 ? `Lince ×${nf(vs, vs < 10 ? 2 : 0)} menos` : `Lince ×${nf(1 / vs, 2)} más`;
+      const comp = vs == null ? "" : vs >= 1 ? `Linze ×${nf(vs, vs < 10 ? 2 : 0)} menos` : `Linze ×${nf(1 / vs, 2)} más`;
       fila("var(--mejor)", fmt(rmej[campo]), mejorRef.motor, comp);
     }
     if (rref) {
       if (rref.estado === "ok") {
         const vs = p.r && p.r.estado === "ok" && p.r[campo] > 0 ? rref[campo] / p.r[campo] : null;
-        const comp = vs == null ? "" : vs >= 1 ? `Lince ×${nf(vs, vs < 10 ? 1 : 0)} menos` : `Lince ×${nf(1 / vs, 1)} más`;
+        const comp = vs == null ? "" : vs >= 1 ? `Linze ×${nf(vs, vs < 10 ? 1 : 0)} menos` : `Linze ×${nf(1 / vs, 1)} más`;
         fila("var(--ref)", fmt(rref[campo]), "pdf.js", comp);
       } else if (rref.estado === "tope") {
         fila("var(--ref)", campo === "total" ? "> " + fmt(refe.tope) : "≥ " + fmt(rref.pico_mb), "pdf.js", "no termina en " + seg(refe.tope));
@@ -530,8 +536,8 @@ function dibujar() {
   rg.replaceChildren();
   if (reales.length) {
     const seriesT = [
-      { k: "lince", nombre: "Lince (todos los hilos)", etiqueta: "Lince", color: "var(--lince)", w: 2.2 },
-      { k: "lince1", nombre: "Lince (un hilo)", etiqueta: "Lince 1h", color: "var(--lince1)", dash: "5 4", w: 1.8, r: 3.5 },
+      { k: "linze", nombre: "Linze (todos los hilos)", etiqueta: "Linze", color: "var(--linze)", w: 2.2 },
+      { k: "linze1", nombre: "Linze (un hilo)", etiqueta: "Linze 1h", color: "var(--linze1)", dash: "5 4", w: 1.8, r: 3.5 },
       { k: "pdfium", nombre: "PDFium (mejor motor actual)", etiqueta: "PDFium", color: "var(--mejor)", w: 2.2 },
       { k: "mupdf", nombre: "MuPDF", color: "var(--ref)", w: 1.5, r: 3 },
     ];
@@ -542,7 +548,7 @@ function dibujar() {
     graficoReales(rg, "Página pesada (percentil 95)", "Tiempo (abrir + dibujar)", "p95", fmtMs, seriesT);
     graficoReales(rg, "Todos los PDFs sumados", "Tiempo total de la tanda", "suma", fmtSeg, seriesT);
     graficoReales(rg, "Diferencia visual con PDFium (p95)", "Error medio por canal (0–255)", "dif_p95", fmtDif, [
-      { k: "lince", nombre: "Lince", etiqueta: "Lince", color: "var(--lince)", w: 2.2 },
+      { k: "linze", nombre: "Linze", etiqueta: "Linze", color: "var(--linze)", w: 2.2 },
       { k: "mupdf", nombre: "MuPDF (referencia)", etiqueta: "MuPDF", color: "var(--ref)", w: 2 },
     ]);
   }
@@ -550,9 +556,9 @@ function dibujar() {
   t.replaceChildren(); mem.replaceChildren();
   const enNav = document.getElementById("navegador");
   enNav.replaceChildren();
-  if (navRef) for (const s of Object.keys(navRef.sesiones)) grafico(enNav, s, "total", fmtNav, "Tiempo de dibujo", navLince, navRef, null);
-  for (const s of sesiones) grafico(t, s, "total", fmtS, "Tiempo total (abrir + página)", lince, ref, mejor);
-  for (const s of sesiones) grafico(mem, s, "pico_mb", fmtMB, "Memoria máxima", lince, ref, mejor);
+  if (navRef) for (const s of Object.keys(navRef.sesiones)) grafico(enNav, s, "total", fmtNav, "Tiempo de dibujo", navLinze, navRef, null);
+  for (const s of sesiones) grafico(t, s, "total", fmtS, "Tiempo total (abrir + página)", linze, ref, mejor);
+  for (const s of sesiones) grafico(mem, s, "pico_mb", fmtMB, "Memoria máxima", linze, ref, mejor);
 }
 dibujar();
 {

@@ -1,7 +1,7 @@
 """
-Mide un motor (Lince o pdf.js) en las sesiones de la arena y añade el resultado a historial.json.
+Mide un motor (Linze o pdf.js) en las sesiones de la arena y añade el resultado a historial.json.
 
-    python bench/medir.py lince --iteracion "F2 · árbol paralelo" [--binario RUTA] [--commit SHA]
+    python bench/medir.py linze --iteracion "F2 · árbol paralelo" [--binario RUTA] [--commit SHA]
     python bench/medir.py pdfjs --iteracion "referencia"
 
 Cada sesión es un proceso nuevo, como en la arena: abrir el PDF y dibujar una página con el lado
@@ -131,17 +131,18 @@ def una_vez(cmd, prefijo, tope):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("motor", choices=["lince", "pdfjs"])
+    ap.add_argument("motor", choices=["linze", "lince", "pdfjs"])
     ap.add_argument("--iteracion", required=True, help="nombre corto de la iteración, p. ej. «F2 · árbol paralelo»")
-    ap.add_argument("--binario", help="lince-arena (por defecto, target/release del repo)")
+    ap.add_argument("--binario", help="linze-arena (por defecto, target/release del repo)")
     ap.add_argument("--commit", help="commit medido (por defecto, HEAD)")
     ap.add_argument("--repeticiones", type=int, default=3)
     ap.add_argument("--tope", type=float, default=120, help="segundos por sesión")
     ap.add_argument("--tmp", default=os.environ.get("TEMP", "/tmp"))
     a = ap.parse_args()
 
-    if a.motor == "lince":
-        exe = a.binario or os.path.join(RAIZ, "target", "release", "lince-arena" + (".exe" if os.name == "nt" else ""))
+    es_propio = a.motor in ("linze", "lince")
+    if es_propio:
+        exe = a.binario or os.path.join(RAIZ, "target", "release", "linze-arena" + (".exe" if os.name == "nt" else ""))
         base = [exe]
         commit = a.commit or subprocess.run(["git", "-C", RAIZ, "rev-parse", "--short", "HEAD"], capture_output=True, text=True).stdout.strip()
     else:
@@ -150,7 +151,7 @@ def main():
 
     entrada = {
         "iteracion": a.iteracion,
-        "motor": "Lince" if a.motor == "lince" else "pdf.js",
+        "motor": "Linze" if es_propio else "pdf.js",
         "commit": commit,
         "fecha": datetime.datetime.now().isoformat(timespec="minutes"),
         "maquina": f"{platform.system()} {platform.machine()}, {psutil.cpu_count()} hilos",
@@ -158,7 +159,7 @@ def main():
         "tope": a.tope,
         "sesiones": {},
     }
-    prefijo = os.path.join(a.tmp, "lince_bench")
+    prefijo = os.path.join(a.tmp, "linze_bench")
     for sid, fichero, pag in SESIONES:
         pdf = os.path.join(ARENA, fichero)
         if not os.path.exists(pdf):

@@ -5,7 +5,7 @@ mod comun;
 use std::sync::Arc;
 
 use comun::{Indice, Pdf};
-use lince::{Documento, FuenteMemoria};
+use linze::{Documento, FuenteMemoria};
 
 fn abrir(pdf: Vec<u8>) -> Documento {
     Documento::abrir(Arc::new(FuenteMemoria(pdf))).expect("abrir")

@@ -1,8 +1,8 @@
 {
-  "name": "lince-bench-pdfjs",
+  "name": "linze-bench-pdfjs",
   "private": true,
   "type": "module",
-  "description": "pdf.js 4.10.38, la versión que usa Paper Reader, para comparar con Lince",
+  "description": "pdf.js 4.10.38, la versión que usa Paper Reader, para comparar con Linze",
   "dependencies": {
     "pdfjs-dist": "4.10.38"
   }

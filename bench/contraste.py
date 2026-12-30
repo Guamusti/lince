@@ -1,5 +1,5 @@
 """
-Dibuja la primera página de muchos PDFs con Lince y con MuPDF y ordena por diferencia.
+Dibuja la primera página de muchos PDFs con Linze y con MuPDF y ordena por diferencia.
 
     python bench/contraste.py CARPETA [--peor 40] [--hoja hoja.png] [--filtro texto]
 
@@ -13,7 +13,7 @@ import numpy as np
 from PIL import Image
 
 AQUI = os.path.dirname(os.path.abspath(__file__))
-EXE = os.path.join(os.path.dirname(AQUI), "target", "release", "lince-arena" + (".exe" if os.name == "nt" else ""))
+EXE = os.path.join(os.path.dirname(AQUI), "target", "release", "linze-arena" + (".exe" if os.name == "nt" else ""))
 LADO = 800
 
 MUPDF = """
@@ -41,7 +41,7 @@ def uno(f):
         try:
             p = subprocess.run([EXE, f, str(LADO), t + "/l", "1"], capture_output=True, timeout=60)
         except subprocess.TimeoutExpired:
-            r["nota"] = "LINCE SE CUELGA"
+            r["nota"] = "LINZE SE CUELGA"
             return r
         r["nota"] = p.stderr.decode("utf8", "replace").strip()[-150:]
         if p.returncode not in (0, 1):
@@ -84,7 +84,7 @@ def main():
     ap.add_argument("--desde", type=int, default=0)
     ap.add_argument("--hoja")
     ap.add_argument("--filtro", default="")
-    ap.add_argument("--sin-avisos", action="store_true", help="solo los que Lince cree haber dibujado bien")
+    ap.add_argument("--sin-avisos", action="store_true", help="solo los que Linze cree haber dibujado bien")
     a = ap.parse_args()
     fs = sorted(f for f in glob.glob(os.path.join(a.carpeta, "**", "*.pdf"), recursive=True) if a.filtro in f)
     with concurrent.futures.ThreadPoolExecutor(8) as ex:

@@ -7,7 +7,7 @@ use std::fmt::Write;
 use std::sync::Arc;
 
 use comun::Pdf;
-use lince::{Documento, FuenteMemoria, Hilos};
+use linze::{Documento, FuenteMemoria, Hilos};
 
 const LADO: usize = 200;
 

@@ -7,7 +7,7 @@ use std::fmt::Write;
 use std::sync::Arc;
 
 use comun::Pdf;
-use lince::{Documento, FuenteMemoria};
+use linze::{Documento, FuenteMemoria};
 
 /// Dibuja en una página azulada un formulario con `/Group` y este contenido.
 fn pagina(grupo: &str, contenido: &str) -> Vec<u8> {

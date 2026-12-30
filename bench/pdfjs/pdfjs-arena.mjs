@@ -1,5 +1,5 @@
 // pdf.js 4.10.38 (el motor que usa hoy Paper Reader) con el protocolo de la arena
-// (medir/adaptadores/comun.h), para comparar con Lince en las mismas condiciones.
+// (medir/adaptadores/comun.h), para comparar con Linze en las mismas condiciones.
 // Basado en el adaptador de pdf.js de pdf-arena; en Node se dibuja con @napi-rs/canvas.
 // Uso: node --max-old-space-size=16000 pdfjs-arena.mjs FICHERO LADO_PX PREFIJO PAGINA [PAGINA...]
 

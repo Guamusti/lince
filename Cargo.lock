@@ -35,7 +35,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "lince"
+name = "linze"
 version = "0.1.0"
 dependencies = [
  "interp",
@@ -45,17 +45,17 @@ dependencies = [
 ]
 
 [[package]]
-name = "lince-arena"
+name = "linze-arena"
 version = "0.1.0"
 dependencies = [
- "lince",
+ "linze",
 ]
 
 [[package]]
-name = "lince-wasm"
+name = "linze-wasm"
 version = "0.1.0"
 dependencies = [
- "lince",
+ "linze",
 ]
 
 [[package]]

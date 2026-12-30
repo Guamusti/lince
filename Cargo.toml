@@ -7,7 +7,7 @@ members = [
     "crates/raster",
     "crates/interp",
     "crates/fuentes",
-    "crates/lince",
+    "crates/linze",
     "arena",
     "wasm",
 ]
@@ -24,7 +24,7 @@ fuentes = { path = "crates/fuentes" }
 funciones = { path = "crates/funciones" }
 raster = { path = "crates/raster" }
 interp = { path = "crates/interp" }
-lince = { path = "crates/lince" }
+linze = { path = "crates/linze" }
 # Solo para los tests: fabricar PDFs comprimidos.
 miniz_oxide = "0.8"
 

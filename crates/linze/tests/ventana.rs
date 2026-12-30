@@ -5,7 +5,7 @@ mod comun;
 use std::sync::Arc;
 
 use comun::Pdf;
-use lince::{Documento, FuenteMemoria, Opciones, Ref};
+use linze::{Documento, FuenteMemoria, Opciones, Ref};
 
 const CAMPO: usize = 10;
 const FIRMA: usize = 40;

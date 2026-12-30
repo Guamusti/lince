@@ -7,7 +7,7 @@ use std::fmt::Write;
 use std::sync::Arc;
 
 use comun::Pdf;
-use lince::{Documento, FuenteMemoria};
+use linze::{Documento, FuenteMemoria};
 
 /// Un dibujo con más de mil puntos. `extra`: con qué empieza.
 fn dibujo(extra: &str) -> String {

@@ -1,6 +1,6 @@
-//! Lince en WebAssembly, sin wasm-bindgen: enteros, punteros y la memoria lineal.
+//! Linze en WebAssembly, sin wasm-bindgen: enteros, punteros y la memoria lineal.
 //!
-//! JavaScript pone una función, `lince.leer(doc, desde, puntero, largo) -> leídos`, que copia bytes del
+//! JavaScript pone una función, `linze.leer(doc, desde, puntero, largo) -> leídos`, que copia bytes del
 //! PDF (en un worker, con `FileReaderSync` sobre el `Blob`); así nunca se carga el fichero entero. Un
 //! documento se abre con un número que elige JavaScript y que se le devuelve en cada lectura.
 //!
@@ -10,10 +10,10 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use lince::{Documento, Error, Fuente, Opciones, Ref, Resultado, Secuencial};
+use linze::{Documento, Error, Fuente, Opciones, Ref, Resultado, Secuencial};
 
 #[cfg(target_arch = "wasm32")]
-#[link(wasm_import_module = "lince")]
+#[link(wasm_import_module = "linze")]
 unsafe extern "C" {
     fn leer(doc: u32, desde: f64, p: *mut u8, largo: usize) -> usize;
 }

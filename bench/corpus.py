@@ -1,5 +1,5 @@
 """
-Pasa a Lince los corpus de conformidad y de estabilidad de pdf-arena (../pdf-arena/out).
+Pasa a Linze los corpus de conformidad y de estabilidad de pdf-arena (../pdf-arena/out).
 
     python bench/corpus.py [conforme] [hostil] [fuzz] [corrientes]
 
@@ -16,12 +16,12 @@ sys.path.insert(0, AQUI)
 from medir import sin_limites_de_energia  # noqa: E402
 
 ARENA = os.path.join(os.path.dirname(os.path.dirname(AQUI)), "pdf-arena")
-EXE = os.path.join(os.path.dirname(AQUI), "target", "release", "lince-arena" + (".exe" if os.name == "nt" else ""))
+EXE = os.path.join(os.path.dirname(AQUI), "target", "release", "linze-arena" + (".exe" if os.name == "nt" else ""))
 LIMITE, TOPE_MB = 30, 4096
 
 
 def correr(pdf, lado=1000):
-    pre = os.path.join(tempfile.gettempdir(), "lince_corpus")
+    pre = os.path.join(tempfile.gettempdir(), "linze_corpus")
     ppm = pre + "_p1.ppm"
     if os.path.exists(ppm):
         os.remove(ppm)
@@ -77,7 +77,7 @@ def conforme():
 def corrientes():
     sys.path.insert(0, os.path.join(ARENA, "medir"))
     import paginas_corrientes as pc
-    carpeta = os.environ.get("LINCE_CORRIENTES", pc.CORPUS)
+    carpeta = os.environ.get("LINZE_CORRIENTES") or os.environ.get("LINCE_CORRIENTES", pc.CORPUS)
     with open(os.path.join(carpeta, "indice.json"), encoding="utf-8") as f:
         indice = json.load(f)
     bien = 0

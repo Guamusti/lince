@@ -1,4 +1,4 @@
-# Lince
+# Linze
 
 Motor de PDF propio en Rust, sin dependencias. Compite en [pdf-arena](https://pdf-arena.com) y, compilado a
 WebAssembly, dibuja las páginas en Paper Reader. El contexto completo está en [`AGENTS.md`](AGENTS.md).
@@ -21,8 +21,8 @@ crates/
   raster/     geometría f64, cobertura exacta, trazos, recortes, mosaicos, mezcla y composición
   fuentes/    TrueType, CFF, Type 1, CMaps, codificaciones y sustitutas de las 14 estándar
   interp/     intérprete: estado, color, sombreados, imágenes, grupos, máscaras, patrones, texto, capas, anotaciones
-  lince/      API pública: Documento::abrir(fuente) → paginas(), dibujar(n, lado), dibujar_ventana(…)
-arena/        binario lince-arena para pdf-arena (protocolo de medir/adaptadores/comun.h)
+  linze/      API pública: Documento::abrir(fuente) → paginas(), dibujar(n, lado), dibujar_ventana(…)
+arena/        binario linze-arena para pdf-arena (protocolo de medir/adaptadores/comun.h)
 wasm/         el motor para el navegador, con una interfaz C mínima
 bench/        medidas por iteración frente a pdf.js y contraste con otros motores
 pruebas/      PDFs mínimos propios y contraejemplos
@@ -31,7 +31,7 @@ pruebas/      PDFs mínimos propios y contraejemplos
 El núcleo no toca el sistema de ficheros ni crea hilos: lee mediante el trait `Fuente` y reparte el trabajo
 mediante el trait `Ejecutor`. Solo `arena/` abre ficheros.
 
-El ejecutor nativo de `crates/lince/src/hilos.rs` crea hilos bajo demanda. Cada reparto espera a que todos los
+El ejecutor nativo de `crates/linze/src/hilos.rs` crea hilos bajo demanda. Cada reparto espera a que todos los
 participantes terminen antes de devolver el control, incluso si hay un pánico. El equipo queda disponible entre
 páginas y se cierra al soltar el ejecutor. El módulo documenta la vida de las referencias prestadas al equipo.
 
@@ -40,14 +40,14 @@ páginas y se cierra al soltar el ejecutor. El módulo documenta la vida de las 
 ```sh
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
-RUSTFLAGS="-C target-cpu=native" cargo build --release -p lince-arena   # solo para medir
-target/release/lince-arena FICHERO.pdf 1000 /tmp/salida 1
+RUSTFLAGS="-C target-cpu=native" cargo build --release -p linze-arena   # solo para medir
+target/release/linze-arena FICHERO.pdf 1000 /tmp/salida 1
 
 rustup target add wasm32-unknown-unknown
-RUSTFLAGS="-C target-feature=+simd128" cargo build --profile web -p lince-wasm --target wasm32-unknown-unknown
+RUSTFLAGS="-C target-feature=+simd128" cargo build --profile web -p linze-wasm --target wasm32-unknown-unknown
 ```
 
-`LINCE_HILOS=n` fija los hilos del adaptador.
+`LINZE_HILOS=n` fija los hilos del adaptador.
 
 ## Cómo dibuja
 
@@ -91,18 +91,18 @@ Shift-JIS, EUC-JP y GBK, pero no todas sus variantes ni todos los glifos.
 ## Medidas
 
 `bench/evolucion.html` guarda las medidas históricas de las 16 sesiones. En la ronda local F20 de Windows x86-64
-con pdf-arena en `3cfc00f7`, Lince completó 16/16 sesiones (semilla `7340211`), 99/99 pruebas de conformidad,
+con pdf-arena en `3cfc00f7`, Linze completó 16/16 sesiones (semilla `7340211`), 99/99 pruebas de conformidad,
 142/142 casos hostiles, 150/150 entradas de fuzzing y 320/320 páginas corrientes (semilla `827125301`).
 La clasificación oficial depende de la medición del mantenedor en su Mac.
 
 Dentro de Paper Reader (Chrome, 1200 px, primera página de 1133 PDFs), el 23-12-2026: mediana de 5,1 ms frente a
-6,7 de pdf.js 4.10.38; percentil 95, 76 frente a 69. Lince gana en 686 de los 1046 que dibujan los dos.
+6,7 de pdf.js 4.10.38; percentil 95, 76 frente a 69. Linze gana en 686 de los 1046 que dibujan los dos.
 
 ```sh
 python bench/arena.py                                                   # notas como las de la web, con las referencias
-python bench/duelo.py lince=target/release/lince-arena teseo=RUTA         # contra otro motor, en el mismo equipo
+python bench/duelo.py linze=target/release/linze-arena teseo=RUTA         # contra otro motor, en el mismo equipo
 gh workflow run mac.yml                                                 # lo mismo en un Mac de GitHub
-python bench/medir.py lince --iteracion "F14 · nombre"                  # las 16 sesiones de la arena
+python bench/medir.py linze --iteracion "F14 · nombre"                  # las 16 sesiones de la arena
 node bench/navegador.mjs SALIDA.json --carpeta DIR                      # en el lector
 python bench/resumen_navegador.py SALIDA.json --iteracion "F14 · nombre" --commit SHA
 python bench/grafica.py                                                 # rehace evolucion.html
@@ -115,5 +115,5 @@ lopdf, tiny-skia, vello y pdfium-render.
 
 ## Nombre
 
-Crate `lince`, binario `lince-arena`. `lince` y `lynx` ya están ocupados en crates.io; no hace falta publicarlo
-ahí, porque la arena instala con `cargo install --git`.
+Crate `linze`, binario `linze-arena`. No hace falta publicarlo en crates.io, porque la arena instala con
+`cargo install --git`.

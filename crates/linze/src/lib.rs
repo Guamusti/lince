@@ -1,9 +1,9 @@
-//! Lince: motor de PDF propio. API pública.
+//! Linze: motor de PDF propio. API pública.
 //!
 //! ```no_run
 //! # use std::sync::Arc;
-//! # fn f(fuente: Arc<dyn lince::Fuente>) -> Result<(), lince::Error> {
-//! let doc = lince::Documento::abrir(fuente)?;
+//! # fn f(fuente: Arc<dyn linze::Fuente>) -> Result<(), linze::Error> {
+//! let doc = linze::Documento::abrir(fuente)?;
 //! let imagen = doc.dibujar(1, 1000)?; // página 1, lado mayor a 1000 px
 //! # Ok(()) }
 //! ```
@@ -20,7 +20,7 @@ pub use interp::{Avisos, Opciones};
 pub use sintaxis::{Ejecutor, Error, Fuente, FuenteMemoria, Ref, Resultado, Secuencial};
 
 /// Nombre y versión que el adaptador anuncia a la arena.
-pub const NOMBRE: &str = "Lince";
+pub const NOMBRE: &str = "Linze";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Lado máximo de la imagen pedida, en píxeles: protege de reservas absurdas.

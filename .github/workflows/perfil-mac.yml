@@ -1,4 +1,4 @@
-# Por qué tarda lo que tarda Lince en un Mac: tiempo de sistema, fallos de página, instrucciones y las funciones más
+# Por qué tarda lo que tarda Linze en un Mac: tiempo de sistema, fallos de página, instrucciones y las funciones más
 # caras de cada sesión. Solo a mano: `gh workflow run perfil-mac.yml -f sesiones="fractal infinito:999999"`.
 name: Perfil en un Mac
 run-name: Perfil en un Mac (${{ inputs.sesiones }})
@@ -47,7 +47,7 @@ jobs:
       - name: Compilar
         run: |
           rustup toolchain install stable --profile minimal && rustup default stable
-          cargo install --path motor-pdf/arena --locked --root lince --bin lince-arena
+          cargo install --path motor-pdf/arena --locked --root linze --bin linze-arena
           rev=$(sed -n "s/^TESEO_COMMIT = '\([0-9a-f]*\)'.*/\1/p" pdf-arena/medir/arena.py)
           cargo install --git https://github.com/aintoniodev/teseo.git --rev "$rev" --locked --root teseo --bin teseo teseo
       - name: Generar los PDFs
@@ -60,18 +60,18 @@ jobs:
             pdf=${s%%:*}; pag=${s#*:}; [ "$pag" = "$s" ] && pag=1
             f=pdf-arena/out/singularidad_$pdf.pdf
             cat "$f" > /dev/null
-            for m in "lince 0 lince/bin/lince-arena" "lince 1 lince/bin/lince-arena" "teseo 0 teseo/bin/teseo"; do
+            for m in "linze 0 linze/bin/linze-arena" "linze 1 linze/bin/linze-arena" "teseo 0 teseo/bin/teseo"; do
               set -- $m
               echo "=== $s · $1 · hilos $2"
               for k in 1 2; do
                 if [ "$2" = 0 ]; then /usr/bin/time -l "$3" "$f" 1000 salida $pag 2> tiempo.txt | grep -v motor
-                else LINCE_HILOS=$2 /usr/bin/time -l "$3" "$f" 1000 salida $pag 2> tiempo.txt | grep -v motor; fi
+                else LINZE_HILOS=$2 /usr/bin/time -l "$3" "$f" 1000 salida $pag 2> tiempo.txt | grep -v motor; fi
               done
               grep -E "real|maximum resident|page reclaims|page faults|context switches|instructions|cycles" tiempo.txt
             done
-            echo "=== $s · muestras de lince"
+            echo "=== $s · muestras de linze"
             for k in 1 2 3; do
-              lince/bin/lince-arena "$f" 1000 salida $pag > /dev/null & p=$!
+              linze/bin/linze-arena "$f" 1000 salida $pag > /dev/null & p=$!
               sample $p 5 1 -mayDie -file muestra.txt > /dev/null 2>&1 || true
               wait $p
               sed -n '/Sort by top of stack/,/Binary Images/p' muestra.txt | head -30

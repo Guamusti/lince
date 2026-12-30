@@ -1,6 +1,6 @@
 # bench
 
-Evolución del rendimiento de Lince, iteración a iteración, frente a pdf.js 4.10.38 (el motor que
+Evolución del rendimiento de Linze, iteración a iteración, frente a pdf.js 4.10.38 (el motor que
 usa hoy Paper Reader). Todo queda en un solo HTML con la historia completa: `evolucion.html`.
 
 ```sh
@@ -9,8 +9,8 @@ cd bench/pdfjs && npm install && cd ../..
 pip install psutil numpy
 
 # tras cada iteración del motor
-RUSTFLAGS="-C target-cpu=native" cargo build --release -p lince-arena
-python bench/medir.py lince --iteracion "F3 · trazos"     # añade a historial.json
+RUSTFLAGS="-C target-cpu=native" cargo build --release -p linze-arena
+python bench/medir.py linze --iteracion "F3 · trazos"     # añade a historial.json
 python bench/grafica.py                                    # regenera evolucion.html
 
 # solo si cambian la máquina o los PDFs

@@ -20,16 +20,17 @@ def main():
     a = ap.parse_args()
     with open(a.medida, encoding="utf8") as f:
         filas = json.load(f)
-    buenas = [x for x in filas if (x.get("lince") or {}).get("propia")
-              and (x.get("pdfjs") or {}).get("ms") is not None and x["lince"].get("ms") is not None]
+    propio = lambda x: x.get("linze") or x.get("lince") or {}
+    buenas = [x for x in filas if propio(x).get("propia")
+              and (x.get("pdfjs") or {}).get("ms") is not None and propio(x).get("ms") is not None]
     entrada = {"iteracion": a.iteracion, "commit": a.commit,
                "fecha": datetime.datetime.fromtimestamp(os.path.getmtime(a.medida)).isoformat(timespec="minutes"),
                "pdfs": len(filas), "comparados": len(buenas),
-               "respaldo": sum(1 for x in filas if (x.get("lince") or {}).get("respaldo")),
-               "gana_lince": sum(x["lince"]["ms"] < x["pdfjs"]["ms"] for x in buenas)}
-    for motor in ("lince", "pdfjs"):
-        ms = sorted(x[motor]["ms"] for x in buenas)
-        entrada[motor] = {"mediana": round(ms[len(ms) // 2], 2), "p95": round(ms[int(len(ms) * .95)], 2),
+               "respaldo": sum(1 for x in filas if propio(x).get("respaldo")),
+               "gana_linze": sum(propio(x)["ms"] < x["pdfjs"]["ms"] for x in buenas)}
+    for clave, leer in (("linze", lambda x: propio(x)["ms"]), ("pdfjs", lambda x: x["pdfjs"]["ms"])):
+        ms = sorted(leer(x) for x in buenas)
+        entrada[clave] = {"mediana": round(ms[len(ms) // 2], 2), "p95": round(ms[int(len(ms) * .95)], 2),
                           "suma": round(sum(ms), 1)}
     hist = []
     if os.path.exists(HISTORIAL):

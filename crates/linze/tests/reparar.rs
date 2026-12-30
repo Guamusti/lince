@@ -5,7 +5,7 @@ mod comun;
 use std::sync::Arc;
 
 use comun::{Indice, Pdf};
-use lince::{Documento, FuenteMemoria};
+use linze::{Documento, FuenteMemoria};
 
 fn color(pdf: Vec<u8>) -> [u8; 3] {
     let doc = Documento::abrir(Arc::new(FuenteMemoria(pdf))).expect("abrir");

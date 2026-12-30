@@ -1,4 +1,4 @@
-# Mide Lince en un Mac con Apple Silicon, contra Teseo, con los PDFs de la arena recién generados. Las máquinas de
+# Mide Linze en un Mac con Apple Silicon, contra Teseo, con los PDFs de la arena recién generados. Las máquinas de
 # GitHub son un M1 virtual de 3 núcleos y 7 GB: sirven para comparar los dos motores en ARM, no para adelantar los
 # tiempos del M1 Pro de la arena. Solo se lanza a mano: `gh workflow run mac.yml`.
 name: Medir en un Mac
@@ -50,11 +50,11 @@ jobs:
           sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize
           system_profiler SPDisplaysDataType | grep -iE "chipset|metal" || echo "sin GPU a la vista"
           df -h .
-      - name: Compilar Lince
+      - name: Compilar Linze
         run: |
           rustup toolchain install stable --profile minimal && rustup default stable && rustc -V
-          cargo install --path motor-pdf/arena --locked --root lince --bin lince-arena
-      - name: Pruebas de Lince en ARM
+          cargo install --path motor-pdf/arena --locked --root linze --bin linze-arena
+      - name: Pruebas de Linze en ARM
         continue-on-error: true # que un fallo no deje sin medidas
         run: cd motor-pdf && cargo test --workspace --no-fail-fast
       - name: Compilar Teseo, en el commit que fija la arena
@@ -66,12 +66,12 @@ jobs:
       - name: Las 16 sesiones
         run: |
           set -o pipefail
-          python motor-pdf/bench/duelo.py lince=lince/bin/lince-arena teseo=teseo/bin/teseo \
+          python motor-pdf/bench/duelo.py linze=linze/bin/linze-arena teseo=teseo/bin/teseo \
             --veces "$VECES" --json duelo.json | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Interactividad
         run: |
           set -o pipefail
-          for m in lince/bin/lince-arena teseo/bin/teseo; do
+          for m in linze/bin/linze-arena teseo/bin/teseo; do
             echo "== $m"
             python motor-pdf/bench/arena.py --exe "$m" --veces "$VECES" inter
           done | tee interactividad.txt

@@ -6,7 +6,7 @@ mod comun;
 use std::sync::Arc;
 
 use comun::Pdf;
-use lince::{Documento, FuenteMemoria, Opciones};
+use linze::{Documento, FuenteMemoria, Opciones};
 
 /// Un documento con una página de 90,3 × 90,3 que usa `/G` (un grupo con este contenido) y, dentro, `/H`.
 fn abrir(contenido: &str, grupo: &str) -> Documento {

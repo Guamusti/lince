@@ -1,4 +1,4 @@
-//! [`lince::Fuente`] sobre un fichero, con lecturas posicionales (`pread` / `ReadFile` con
+//! [`linze::Fuente`] sobre un fichero, con lecturas posicionales (`pread` / `ReadFile` con
 //! desplazamiento): sin cargarlo entero.
 //!
 //! En Unix, `pread` (`FileExt::read_at`) es seguro entre hilos y no usa ningún cerrojo, así que
@@ -12,7 +12,7 @@ use std::fs::File;
 #[cfg(not(unix))]
 use std::sync::Mutex;
 
-use lince::{Error, Fuente, Resultado};
+use linze::{Error, Fuente, Resultado};
 
 #[cfg(unix)]
 pub struct FuenteFichero {

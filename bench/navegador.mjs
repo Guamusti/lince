@@ -1,4 +1,4 @@
-// Lince y pdf.js dentro de Paper Reader, en un Chrome de verdad: tiempo hasta tener la página en el
+// Linze y pdf.js dentro de Paper Reader, en un Chrome de verdad: tiempo hasta tener la página en el
 // lienzo y diferencia media entre los dos dibujos.
 //   node bench/navegador.mjs SALIDA.json [--lado 1200] [--movil] [--capturas DIR] FICHERO.pdf[:PAG]...
 //   node bench/navegador.mjs SALIDA.json --carpeta DIR
@@ -36,7 +36,7 @@ async function nueva() {
     if (url.host === "banco.test") {
       if (url.pathname === "/") return ruta.fulfill({ contentType: "text/html", body: "<!doctype html>" });
       if (url.pathname.startsWith("/pdf/")) return dar(trabajos[Number(url.pathname.slice(5))].ruta);
-      if (wasm && url.pathname === "/lince.wasm") return dar(wasm);
+      if (wasm && (url.pathname === "/linze.wasm" || url.pathname === "/lince.wasm")) return dar(wasm);
       return dar(join(LECTOR, url.pathname));
     }
     if (url.host.startsWith("cdnjs")) return dar(join(NM, "pdfjs-dist/build", basename(url.pathname)));
@@ -61,7 +61,8 @@ async function nueva() {
         await page.render({ canvasContext, viewport }).promise;
         const datos = canvasContext.getImageData(0, 0, lienzo.width, lienzo.height).data;
         const t2 = performance.now();
-        return { datos, lienzo, abrir: t1 - t0, ms: t2 - t1, respaldo: doc.lince?.respaldos[0] || null, lince: doc.lince?.dibujadas || 0 };
+        const propio = doc.linze || doc.lince;
+        return { datos, lienzo, abrir: t1 - t0, ms: t2 - t1, respaldo: propio?.respaldos[0] || null, linze: propio?.dibujadas || 0 };
       } finally {
         await doc.destroy();
       }
@@ -74,16 +75,16 @@ let pagina = await nueva();
 const medir = (i, frio) => pagina.evaluate(async ({ i, n, lado, foto }) => {
   const blob = await (await fetch(`/pdf/${i}`)).blob();
   const r = {}, dibujos = {};
-  for (const m of ["pdfjs", "lince"]) {
+  for (const m of ["pdfjs", "linze"]) {
     try {
       // La mejor de dos: la primera carga también las tablas de cada motor.
       const a = await window.dibujar(blob, n, lado, m);
       const b = a.ms < 2000 ? await window.dibujar(blob, n, lado, m) : a;
       dibujos[m] = b;
-      r[m] = { ms: Math.min(a.ms, b.ms), respaldo: b.respaldo, propia: b.lince > 0 };
+      r[m] = { ms: Math.min(a.ms, b.ms), respaldo: b.respaldo, propia: b.linze > 0 };
     } catch (e) { r[m] = { error: String(e?.message || e) }; }
   }
-  const { pdfjs: a, lince: b } = dibujos;
+  const { pdfjs: a, linze: b } = dibujos;
   if (a && b && a.datos.length === b.datos.length) {
     let suma = 0;
     for (let k = 0; k < a.datos.length; k++) suma += Math.abs(a.datos[k] - b.datos[k]);
@@ -106,20 +107,20 @@ for (let i = 0; i < trabajos.length; i++) {
     pagina = await nueva();
   }
   clearTimeout(reloj);
-  if (r.fotos) { r.fotos.forEach((f, k) => f && writeFileSync(join(capturas, `${nombre.replace(":", "_")}_${k ? "lince" : "pdfjs"}.png`), Buffer.from(f.split(",")[1], "base64"))); delete r.fotos; }
+  if (r.fotos) { r.fotos.forEach((f, k) => f && writeFileSync(join(capturas, `${nombre.replace(":", "_")}_${k ? "linze" : "pdfjs"}.png`), Buffer.from(f.split(",")[1], "base64"))); delete r.fotos; }
   res.push({ nombre, ...r });
   if (i % 25 === 24) writeFileSync(salida, JSON.stringify(res));
   if (trabajos.length < 40) console.log(nombre, JSON.stringify(r));
 }
 writeFileSync(salida, JSON.stringify(res));
-const bien = res.filter((r) => r.lince?.propia && r.pdfjs?.ms);
+const bien = res.filter((r) => r.linze?.propia && r.pdfjs?.ms);
 const med = (v) => v.sort((a, b) => a - b)[v.length >> 1];
 const cuantil = (v, q) => v.sort((a, b) => a - b)[Math.floor(v.length * q)];
 console.log(JSON.stringify({
-  total: res.length, lince: bien.length, respaldo: res.filter((r) => r.lince?.respaldo).length, sin_resultado: res.filter((r) => r.error).length,
-  mediana_ms: [med(bien.map((r) => r.pdfjs.ms)), med(bien.map((r) => r.lince.ms))],
-  p95_ms: [cuantil(bien.map((r) => r.pdfjs.ms), .95), cuantil(bien.map((r) => r.lince.ms), .95)],
-  suma_ms: [bien.reduce((s, r) => s + r.pdfjs.ms, 0), bien.reduce((s, r) => s + r.lince.ms, 0)],
-  mas_rapido: bien.filter((r) => r.lince.ms < r.pdfjs.ms).length, diferencia_mediana: med(bien.map((r) => r.diferencia ?? 0)),
+  total: res.length, linze: bien.length, respaldo: res.filter((r) => r.linze?.respaldo).length, sin_resultado: res.filter((r) => r.error).length,
+  mediana_ms: [med(bien.map((r) => r.pdfjs.ms)), med(bien.map((r) => r.linze.ms))],
+  p95_ms: [cuantil(bien.map((r) => r.pdfjs.ms), .95), cuantil(bien.map((r) => r.linze.ms), .95)],
+  suma_ms: [bien.reduce((s, r) => s + r.pdfjs.ms, 0), bien.reduce((s, r) => s + r.linze.ms, 0)],
+  mas_rapido: bien.filter((r) => r.linze.ms < r.pdfjs.ms).length, diferencia_mediana: med(bien.map((r) => r.diferencia ?? 0)),
 }));
 process.exit(0);

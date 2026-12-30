@@ -1381,7 +1381,7 @@ pub struct Opciones {
     pub sin_campos: bool,
     /// Capas apagadas, en vez de las que diga el documento.
     pub apagadas: Option<Vec<Ref>>,
-    /// Tareas que `reparto` puede llevar a la vez: lo pone `lince` según su ejecutor. Con 0 o 1, el contenido se
+    /// Tareas que `reparto` puede llevar a la vez: lo pone `linze` según su ejecutor. Con 0 o 1, el contenido se
     /// interpreta en secuencia.
     pub hilos: usize,
     /// Componer los grupos que funden colores en píxeles más finos: la fusión de dos medias no es la media de las
