@@ -43,12 +43,8 @@ impl TrueType {
             if a < d.len() {
                 let tag = [t[0], t[1], t[2], t[3]];
                 let len = (l as usize).min(d.len() - a);
-                if let Some(prev) = tablas.iter_mut().find(|x: &&mut ([u8; 4], usize, usize)| x.0 == tag) {
-                    prev.1 = a;
-                    prev.2 = len;
-                } else {
-                    tablas.push((tag, a, len));
-                }
+                // Admitimos etiquetas repetidas. Buscar al insertar haría cuadrático el directorio.
+                tablas.push((tag, a, len));
             }
         }
         let mut f = TrueType {
@@ -89,7 +85,7 @@ impl TrueType {
     }
 
     pub fn tabla(&self, n: &[u8; 4]) -> Option<&[u8]> {
-        let &(_, a, l) = self.tablas.iter().find(|x| &x.0 == n)?;
+        let &(_, a, l) = self.tablas.iter().rfind(|x| &x.0 == n)?;
         self.d.get(a..a + l)
     }
 
@@ -395,6 +391,24 @@ fn cuadratica(a: [f64; 2], c: [f64; 2], b: [f64; 2]) -> Seg {
 #[cfg(test)]
 mod pruebas {
     use super::*;
+
+    #[test]
+    fn directorio_grande_con_etiquetas_repetidas() {
+        let n = u16::MAX as usize;
+        let fin = 12 + n * 16;
+        let mut d = vec![0; fin + 2];
+        d[4..6].copy_from_slice(&u16::MAX.to_be_bytes());
+        for (i, entrada) in d[12..fin].chunks_exact_mut(16).enumerate() {
+            let tag = if i == 0 || i == n - 1 { *b"CFF " } else { (i as u32).to_be_bytes() };
+            entrada[..4].copy_from_slice(&tag);
+            entrada[8..12].copy_from_slice(&((fin + usize::from(i != 0)) as u32).to_be_bytes());
+            entrada[12..].copy_from_slice(&1u32.to_be_bytes());
+        }
+        d[fin + 1] = 42;
+        let fuente = TrueType::abrir(d.into()).unwrap();
+        assert_eq!(fuente.tabla(b"CFF "), Some(&[42][..]));
+        assert_eq!(fuente.tabla(b"otra"), None);
+    }
 
     #[test]
     fn nombres_numericos_de_glifo() {
