@@ -5,7 +5,7 @@
 //! se ve en cada una de sus partes.
 
 use crate::cobertura::Arista;
-use crate::{Punto, Px, Regla};
+use crate::{Caja, Punto, Px, Regla};
 
 /// Subfilas por fila de píxeles.
 pub const SUBS: usize = 16;
@@ -87,6 +87,8 @@ pub struct Nivel {
     pub x1: usize,
     pub y0: usize,
     pub y1: usize,
+    /// Caja exacta que acota la región viva del recorte en píxeles de la banda.
+    pub caja: Caja,
     /// Profundidad de `Guardar` en que se creó.
     pub prof: u32,
     /// Fracción de cada píxel dentro del recorte.
@@ -497,7 +499,9 @@ impl Nivel {
             }
         }
         let vivas = filas.iter().filter(|f| f.0 < f.1).count();
-        Nivel { x0, x1, y0, y1, prof, vivas, c, fuera, subs, pesos, filas, cambios: vec![[(0, 0); 2]; h] }
+        let caja_v = Caja::new(x0 as f64, y0 as f64, x1 as f64, y1 as f64);
+        let caja = padre.map_or(caja_v, |p| p.caja.cortar(&caja_v));
+        Nivel { x0, x1, y0, y1, caja, prof, vivas, c, fuera, subs, pesos, filas, cambios: vec![[(0, 0); 2]; h] }
     }
 
     /// Devuelve la memoria. `raiz`: si no tenía padre, y solo hay que rehacer lo que cambió.

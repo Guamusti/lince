@@ -21,7 +21,7 @@ use crate::sombreado::{Clase, Sombreado};
 use crate::textura::{Calada, Colocada, Texeles, Textura};
 
 /// Formularios, patrones y máscaras unos dentro de otros.
-const TOPE_NIVEL: usize = 64;
+const TOPE_NIVEL: usize = 1024;
 /// Formularios que se ejecutan por página, como mucho.
 const TOPE_FORMS: usize = 4_000_000;
 /// Un grupo aislado que se ve a menos de estos píxeles se dibuja desde una textura…
@@ -45,7 +45,7 @@ type MallaCache = (usize, Matriz, Marco, usize, Arc<dyn Pintor>);
 /// Lo ya cargado de los recursos, por objeto.
 #[derive(Default)]
 pub struct Cache {
-    contenidos: Guardados,
+    pub(crate) contenidos: Guardados,
     espacios: HashMap<Ref, Option<Arc<Espacio>>>,
     sombreados: HashMap<Ref, Option<Arc<Sombreado>>>,
     patrones: HashMap<Ref, Option<Arc<Patron>>>,
@@ -139,7 +139,7 @@ pub(crate) fn enteros(c: &Caja, marco: Marco) -> Option<Marco> {
     (a < d && b < e).then_some((a as usize, b as usize, (d - a) as usize, (e - b) as usize))
 }
 
-fn cuadro(c: &Caja, m: &Matriz) -> Trayecto {
+pub(crate) fn cuadro(c: &Caja, m: &Matriz) -> Trayecto {
     let mut t = Trayecto::new();
     t.poligono(c.esquinas().map(|p| m.aplicar(p)));
     t
@@ -544,17 +544,23 @@ impl<'a> Interprete<'a> {
     }
 
     /// Ejecuta algo grabando en otro destino y con otro estado, y devuelve el destino.
+    #[inline(never)]
     fn aparte<R>(&mut self, marco: Marco, e: Estado, f: impl FnOnce(&mut Self) -> R) -> Resultado<(Destino, R)> {
         let otro = self.destino.otro(marco);
-        let d = std::mem::replace(&mut self.destino, otro);
-        let e = std::mem::replace(&mut self.estado, e);
-        let pila = std::mem::take(&mut self.pila);
-        let grabado = std::mem::replace(&mut self.grabado, false);
-        let objetivo = self.fuentes.guardar_objetivo();
+        let guardado = Box::new((
+            std::mem::replace(&mut self.destino, otro),
+            std::mem::replace(&mut self.estado, e),
+            std::mem::take(&mut self.pila),
+            std::mem::replace(&mut self.grabado, false),
+            std::mem::replace(&mut self.en_bucle_guardado, false),
+            self.fuentes.guardar_objetivo(),
+        ));
         let r = f(self);
         let cerrada_txt = self.cerrar_texto();
         let cerrada = self.cerrar_pila(0);
+        let (d, e, pila, grabado, en_bucle, objetivo) = *guardado;
         self.fuentes.restaurar_objetivo(objetivo);
+        self.en_bucle_guardado = en_bucle;
         self.grabado = grabado;
         self.pila = pila;
         self.estado = e;
@@ -565,19 +571,22 @@ impl<'a> Interprete<'a> {
     }
 
     /// Ejecuta otro content stream con sus recursos; al volver, todo queda como estaba salvo el estado.
+    #[inline(never)]
     fn anidar(&mut self, f: &Flujo) -> Resultado<()> {
         let recursos = match f.dic.get(b"Resources") {
             Some(o) => Some(self.doc.resolver(o)?.compartido()),
             None => self.recursos.clone(),
         };
-        let recursos = std::mem::replace(&mut self.recursos, recursos);
-        let base = std::mem::replace(&mut self.base, self.estado.ctm);
-        let pila = std::mem::take(&mut self.pila);
-        let grabado = std::mem::replace(&mut self.grabado, false);
-        let perdidos = std::mem::take(&mut self.q_perdidos);
-        let trayecto = std::mem::take(&mut self.trayecto);
-        let recorte = self.recorte.take();
-        let ops = std::mem::take(&mut self.ops);
+        let guardado = Box::new((
+            std::mem::replace(&mut self.recursos, recursos),
+            std::mem::replace(&mut self.base, self.estado.ctm),
+            std::mem::take(&mut self.pila),
+            std::mem::replace(&mut self.grabado, false),
+            std::mem::take(&mut self.q_perdidos),
+            std::mem::take(&mut self.trayecto),
+            self.recorte.take(),
+            std::mem::take(&mut self.ops),
+        ));
         self.nivel += 1;
         let r = {
             let g = self.cache.contenidos.abrir(self.doc, f, &self.fuentes.cache().doc);
@@ -589,6 +598,7 @@ impl<'a> Interprete<'a> {
             r => r,
         };
         self.nivel -= 1;
+        let (recursos, base, pila, grabado, perdidos, trayecto, recorte, ops) = *guardado;
         self.recursos = recursos;
         self.base = base;
         self.pila = pila;
@@ -639,7 +649,19 @@ impl<'a> Interprete<'a> {
         let e = &self.estado;
         let normal = e.alfa_relleno >= 1.0 && e.mezcla == Mezcla::Normal && e.mascara.is_none();
         let r = match grupo {
-            None => self.directo(f, ctm, &bbox),
+            None => {
+                if self.en_bucle_guardado {
+                    self.siguiente_directo = Some(crate::contenido::PendienteDirecto {
+                        clave,
+                        flujo: f.clone(),
+                        ctm,
+                        bbox,
+                        grupo: false,
+                    });
+                    return Ok(());
+                }
+                self.directo(f, ctm, &bbox)
+            }
             Some(g) => {
                 let aislado = booleano(doc, g, b"I");
                 // Un grupo opaco sin fusiones dentro es lo mismo que pintarlo sin agrupar.
@@ -648,6 +670,16 @@ impl<'a> Interprete<'a> {
                 let golpe = booleano(doc, g, b"K");
                 let suelto = !golpe && !self.destino.lista.golpe;
                 if normal && suelto && (sin_fondo || !aislado) {
+                    if self.en_bucle_guardado {
+                        self.siguiente_directo = Some(crate::contenido::PendienteDirecto {
+                            clave,
+                            flujo: f.clone(),
+                            ctm,
+                            bbox,
+                            grupo: true,
+                        });
+                        return Ok(());
+                    }
                     // Dentro de un grupo de transparencia, CA/ca/BM/SMask empiezan reiniciados (ISO 32000-1, 11.6.6).
                     self.directo_con_estado(f, ctm, &bbox, true)
                 } else {
@@ -695,6 +727,7 @@ impl<'a> Interprete<'a> {
         r
     }
 
+    #[inline(never)]
     fn agrupado(
         &mut self,
         f: &Flujo,
@@ -820,6 +853,7 @@ impl<'a> Interprete<'a> {
     }
 
     /// Operador `gs`.
+    #[inline(never)]
     pub fn estado_grafico(&mut self) -> Resultado<()> {
         let Some(o) = self.nombre().and_then(|n| self.recurso(b"ExtGState", &n)) else { return Ok(()) };
         let doc = self.doc;
@@ -959,18 +993,22 @@ impl<'a> Interprete<'a> {
             }
             return Ok(Some(m));
         };
-        let repetida = s.clave.is_some_and(|r| self.activos.contains(&r));
+        let repetida = s.clave.is_some_and(|r| self.mascaras_activas.contains(&r));
         let mut e = Estado::new(s_ctm, caja_de(marco));
         e.alfa_relleno = 1.0;
         let fino_prev = std::mem::replace(&mut self.fino, 1);
         let pintado = if repetida || self.nivel >= TOPE_NIVEL {
             Ok(self.destino.otro(marco))
         } else {
-            self.activos.extend(s.clave);
+            // La máscara se evalúa sin máscara propia en un dibujo independiente: puede dibujar el mismo Form
+            // que se está enmascarando, pero no volver a entrar en una máscara ya en evaluación.
+            let activos_prev = std::mem::replace(&mut self.activos, s.clave.into_iter().collect());
+            self.mascaras_activas.extend(s.clave);
             let r = self.aparte(marco, e, |i| i.directo(f, ctm, &bbox));
             if s.clave.is_some() {
-                self.activos.pop();
+                self.mascaras_activas.pop();
             }
+            self.activos = activos_prev;
             r.and_then(|(d, res)| res.map(|()| d))
         };
         self.fino = fino_prev;
@@ -1020,6 +1058,7 @@ impl<'a> Interprete<'a> {
     // --- Imágenes ---
 
     /// Pinta una imagen en el cuadrado unidad. `datos`: los de una imagen en línea.
+    #[inline(never)]
     pub fn imagen(&mut self, f: &Flujo, clave: Option<Ref>, datos: Option<Vec<u8>>) -> Resultado<()> {
         let ctm = self.estado.ctm;
         let t = cuadro(&Caja::new(0.0, 0.0, 1.0, 1.0), &ctm);
@@ -1152,7 +1191,7 @@ impl<'a> Interprete<'a> {
                     poner_parametro(self.doc, &mut g.dic, b"Indices", Objeto::Bool(true))?;
                 }
                 reducida = Some(g);
-            } else if !f.dic.contiene(b"Mask") && c.niveles > 0 && c.ancho * c.alto >= 1 << 18 {
+            } else if (!f.dic.contiene(b"Mask") || f.dic.contiene(b"SMask")) && c.niveles > 0 && c.ancho * c.alto >= 1 << 18 {
                 // JPEG grande o tira ancha: media exacta por bloques de 2×2, 4×4 u 8×8 si la imagen sobra respecto a la pantalla.
                 let sobra = (c.ancho as f64 / pu).min(c.alto as f64 / pv);
                 let r = ((sobra / 1.25).log2().floor() as i32).clamp(0, c.niveles as i32) as u32;

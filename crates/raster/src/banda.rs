@@ -502,10 +502,21 @@ impl<'a> Banda<'a> {
     fn pintar(&mut self, t: &mut Taller, lista: &Lista, g: &Geo, m: Option<&Matriz>, tinta: &Tinta) {
         let Some(v) = self.dentro(&self.caja_de(g, m)) else { return };
         let vent = self.ventana();
-        let r = self.rect(lista, g, m).or_else(|| {
+        let mut r = self.rect(lista, g, m).or_else(|| {
             self.rect_contiene_ventana(g, m, vent)
                 .then(|| Caja::new(vent.0 as f64, vent.1 as f64, vent.2 as f64, vent.3 as f64))
         });
+        // Si un rectángulo contiene entera la región viva del recorte vigente, su cobertura condicionada al
+        // recorte es exactamente 1.0 (la cobertura real la aplica `restaurar` al mezclar con `fuera`).
+        if let Some(rr) = &mut r
+            && let Some(n) = self.niveles.last()
+            && rr.x0 <= n.caja.x0 + 1e-6
+            && rr.y0 <= n.caja.y0 + 1e-6
+            && rr.x1 >= n.caja.x1 - 1e-6
+            && rr.y1 >= n.caja.y1 - 1e-6
+        {
+            *rr = Caja::new(vent.0 as f64, vent.1 as f64, vent.2 as f64, vent.3 as f64);
+        }
         if let Some(r) = &r
             && tinta.alfa >= 1.0
             && tinta.extra.is_none()
@@ -965,9 +976,11 @@ impl<'a> Banda<'a> {
                         self.pend[y] = None;
                     }
                 }
+                n.caja = Caja::VACIA;
                 self.niveles.push(n);
                 return;
             }
+            n.caja = n.caja.cortar(rect.as_ref().unwrap_or(caja));
             match (rect, g) {
                 (Some(r), _) => t.corte.rect((r.x0, r.x1), (r.y0, r.y1), v.1, alto),
                 (None, Some((g, _))) if g.forma == Forma::Convexa && m.is_none() => {

@@ -112,6 +112,12 @@ impl Interprete<'_> {
             }
             return Ok(());
         }
+        self.recordar_apartado(r, f)
+    }
+
+    #[inline(never)]
+    fn recordar_apartado(&mut self, r: Ref, f: impl Fn(&mut Self) -> Resultado<()>) -> Resultado<()> {
+        let cache = &self.fuentes.cache().formas;
         // Se graba en una lista aparte, sin perder de vista cómo estaba todo por si no se puede.
         let (estado, pila, grabado) = (self.estado.clone(), self.pila.len(), self.grabado);
         let destino = Destino::trozo(self.destino.marco, Lista::default());

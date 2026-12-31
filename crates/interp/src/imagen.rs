@@ -177,10 +177,20 @@ impl Imagen {
         } else {
             Conversion::General(dec)
         };
-        let clave = d.get(b"Mask").and_then(|m| doc.resolver(m).ok()).and_then(|m| {
-            let v: Vec<u32> = m.as_array_numeros(doc)?;
-            (v.len() >= 2 * nc).then(|| v.as_chunks::<2>().0[..nc].iter().map(|p| (p[0], p[1])).collect())
-        });
+        // ISO 32000-1, tabla 89 y §11.6.5.3: si hay `/SMask` (o `/SMaskInData` 1|2), `/Mask` se ignora.
+        let tiene_smask = d
+            .get(b"SMask")
+            .and_then(|o| doc.resolver(o).ok())
+            .is_some_and(|v| matches!(*v, Objeto::Flujo(_)))
+            || matches!(d.get(b"SMaskInData"), Some(Objeto::Entero(1 | 2)));
+        let clave = if tiene_smask {
+            None
+        } else {
+            d.get(b"Mask").and_then(|m| doc.resolver(m).ok()).and_then(|m| {
+                let v: Vec<u32> = m.as_array_numeros(doc)?;
+                (v.len() >= 2 * nc).then(|| v.as_chunks::<2>().0[..nc].iter().map(|p| (p[0], p[1])).collect())
+            })
+        };
         Some(Imagen { ancho, alto, bits, nc, espacio, conv, clave })
     }
 

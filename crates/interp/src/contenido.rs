@@ -137,6 +137,34 @@ pub struct Guardado<'a> {
     resto: Option<Contenidos<'a>>,
 }
 
+impl Guardado<'_> {
+    fn vacio() -> Self {
+        Self { datos: Arc::new(Vec::new()), pos: 0, resto: None }
+    }
+}
+
+/// Formulario directo pendiente de apilarse en el bucle iterativo de [`Interprete::ejecutar_guardado`].
+pub(crate) struct PendienteDirecto {
+    pub clave: Option<Ref>,
+    pub flujo: Flujo,
+    pub ctm: Matriz,
+    pub bbox: Caja,
+    pub grupo: bool,
+}
+
+struct MarcoDirecto<'a> {
+    parser: Parser<Guardado<'a>>,
+    clave: Option<Ref>,
+    recursos: Option<Arc<Objeto>>,
+    base: Matriz,
+    pila: Vec<(Estado, bool)>,
+    grabado: bool,
+    perdidos: usize,
+    trayecto: Trayecto,
+    recorte: Option<Regla>,
+    ops: Operandos,
+}
+
 impl Origen for Guardado<'_> {
     fn leer(&mut self, buf: &mut [u8]) -> Result<usize, ErrorFiltro> {
         let n = buf.len().min(self.datos.len() - self.pos);
@@ -287,6 +315,11 @@ pub struct Interprete<'a> {
     /// Streams abiertos unos dentro de otros, y los objetos de los que salen.
     pub nivel: usize,
     pub activos: Vec<Ref>,
+    /// Grupos de máscara suave en evaluación activa (separado de `activos` para permitir que una máscara dibuje el Form enmascarado).
+    pub mascaras_activas: Vec<Ref>,
+    /// Cuando `ejecutar_guardado` está activo, los Forms directos se ejecutan en su bucle iterativo sin gastar pila de CPU.
+    pub(crate) en_bucle_guardado: bool,
+    pub(crate) siguiente_directo: Option<PendienteDirecto>,
     /// En un mosaico sin color propio, los operadores de color no hacen nada.
     pub sin_color: bool,
     pub cache: Cache,
@@ -359,6 +392,9 @@ impl<'a> Interprete<'a> {
             base,
             nivel: 0,
             activos: Vec::new(),
+            mascaras_activas: Vec::new(),
+            en_bucle_guardado: false,
+            siguiente_directo: None,
             sin_color: false,
             cache: Cache::default(),
             fuentes,
@@ -435,7 +471,13 @@ impl<'a> Interprete<'a> {
         }
         let rgb = c.rgb;
         let lisa = e.mezcla == Mezcla::Normal && e.mascara.is_none();
-        if lisa && !self.destino.celda && self.destino.lista.menudo(t, rgb, alfa) {
+        let caja_t = t.caja();
+        let tapa_recorte = t.es_rectangulo()
+            && caja_t.x0 <= e.visible.x0 + 1e-6
+            && caja_t.y0 <= e.visible.y0 + 1e-6
+            && caja_t.x1 >= e.visible.x1 - 1e-6
+            && caja_t.y1 >= e.visible.y1 - 1e-6;
+        if lisa && !self.destino.celda && !tapa_recorte && self.destino.lista.menudo(t, rgb, alfa) {
             return self.destino.quiza(self.reparto);
         }
         let extra = if e.mezcla != Mezcla::Normal || e.mascara.is_some() {
@@ -938,20 +980,229 @@ impl<'a> Interprete<'a> {
         Ok(())
     }
 
-    pub fn ejecutar_guardado(&mut self, mut g: Guardado) -> Resultado<()> {
-        // Si el contenido entero está ya en memoria, la ruta rápida corre directamente sobre él.
-        if g.resto.is_none() {
+    pub fn ejecutar_guardado(&mut self, mut g: Guardado<'a>) -> Resultado<()> {
+        let prev_bucle = std::mem::replace(&mut self.en_bucle_guardado, true);
+        let mut parser = if g.resto.is_none() {
             let datos = g.datos.clone();
-            let n = self.ventana(&datos)?;
+            let n = match self.ventana(&datos) {
+                Ok(n) => n,
+                Err(e) => {
+                    self.en_bucle_guardado = prev_bucle;
+                    return Err(e);
+                }
+            };
             g.pos = n;
-            if g.pos >= datos.len() {
+            if g.pos >= datos.len() && self.siguiente_directo.is_none() {
+                self.en_bucle_guardado = prev_bucle;
                 return Ok(());
             }
-            let tam = (datos.len() - g.pos + 1).min(64 << 10);
-            let lector = Lector::con_capacidad(g, 0, tam);
-            return self.ejecutar_lector(lector).map(|_| ());
+            let tam = (datos.len().saturating_sub(g.pos) + 1).min(64 << 10);
+            Parser::new(Lexer::new(Lector::con_capacidad(g, 0, tam)), false)
+        } else {
+            Parser::new(Lexer::new(Lector::new(g, 0)), false)
+        };
+        let mut marcos: Vec<MarcoDirecto<'a>> = Vec::new();
+        let res = self.bucle_guardado(&mut parser, &mut marcos);
+        // Si salió por error, desenrolla los marcos abiertos para dejar consistente el intérprete.
+        while let Some(m) = marcos.pop() {
+            self.nivel -= 1;
+            self.recursos = m.recursos;
+            self.base = m.base;
+            self.pila = m.pila;
+            self.grabado = m.grabado;
+            self.q_perdidos = m.perdidos;
+            self.trayecto = m.trayecto;
+            self.recorte = m.recorte;
+            self.ops = m.ops;
+            let _ = self.restaurar();
+            self.salir(m.clave);
         }
-        self.ejecutar_lector(Lector::new(g, 0)).map(|_| ())
+        self.siguiente_directo = None;
+        self.en_bucle_guardado = prev_bucle;
+        res
+    }
+
+    #[inline(never)]
+    fn bucle_guardado(&mut self, p: &mut Parser<Guardado<'a>>, marcos: &mut Vec<MarcoDirecto<'a>>) -> Resultado<()> {
+        loop {
+            if let Some(pend) = self.siguiente_directo.take() {
+                self.guardar();
+                if pend.grupo {
+                    self.estado = Estado::limpio(&self.estado);
+                }
+                self.estado.ctm = pend.ctm;
+                if pend.bbox != Caja::TODO {
+                    self.recortar(&crate::objetos::cuadro(&pend.bbox, &pend.ctm), Regla::NoNulo)?;
+                }
+                let recursos = match pend.flujo.dic.get(b"Resources") {
+                    Some(o) => Some(self.doc.resolver(o)?.compartido()),
+                    None => self.recursos.clone(),
+                };
+                let mut g = self.cache.contenidos.abrir(self.doc, &pend.flujo, &self.fuentes.cache().doc);
+                let tam = if g.resto.is_none() {
+                    (g.datos.len().saturating_sub(g.pos) + 1).min(64 << 10)
+                } else {
+                    64 << 10
+                };
+                let nuevo = if g.resto.is_none() {
+                    let datos = g.datos.clone();
+                    // Primero cambiamos al entorno del Form antes de correr `ventana`.
+                    let padre = std::mem::replace(
+                        p,
+                        Parser::new(Lexer::new(Lector::con_capacidad(Guardado::vacio(), 0, 1)), false),
+                    );
+                    marcos.push(MarcoDirecto {
+                        parser: padre,
+                        clave: pend.clave,
+                        recursos: std::mem::replace(&mut self.recursos, recursos),
+                        base: std::mem::replace(&mut self.base, self.estado.ctm),
+                        pila: std::mem::take(&mut self.pila),
+                        grabado: std::mem::replace(&mut self.grabado, false),
+                        perdidos: std::mem::take(&mut self.q_perdidos),
+                        trayecto: std::mem::take(&mut self.trayecto),
+                        recorte: self.recorte.take(),
+                        ops: std::mem::take(&mut self.ops),
+                    });
+                    self.nivel += 1;
+                    let n = self.ventana(&datos)?;
+                    g.pos = n;
+                    let tam2 = (datos.len().saturating_sub(g.pos) + 1).min(64 << 10);
+                    *p = Parser::new(Lexer::new(Lector::con_capacidad(g, 0, tam2)), false);
+                    continue;
+                } else {
+                    Parser::new(Lexer::new(Lector::con_capacidad(g, 0, tam)), false)
+                };
+                let padre = std::mem::replace(p, nuevo);
+                marcos.push(MarcoDirecto {
+                    parser: padre,
+                    clave: pend.clave,
+                    recursos: std::mem::replace(&mut self.recursos, recursos),
+                    base: std::mem::replace(&mut self.base, self.estado.ctm),
+                    pila: std::mem::take(&mut self.pila),
+                    grabado: std::mem::replace(&mut self.grabado, false),
+                    perdidos: std::mem::take(&mut self.q_perdidos),
+                    trayecto: std::mem::take(&mut self.trayecto),
+                    recorte: self.recorte.take(),
+                    ops: std::mem::take(&mut self.ops),
+                });
+                self.nivel += 1;
+                continue;
+            }
+            if !p.hay_vista() {
+                let n = self.ventana(p.lexer.lector.ventana())?;
+                p.lexer.lector.consumir(n);
+                if self.siguiente_directo.is_some() {
+                    continue;
+                }
+                if self.pausa == Pausa::Ya && marcos.is_empty() {
+                    break;
+                }
+            }
+            let t = match p.token() {
+                Ok(t) => t,
+                Err(_) => {
+                    self.avisos.insert("content stream ilegible: se dibuja hasta el error");
+                    Token::Fin
+                }
+            };
+            match t {
+                Token::Fin => {
+                    self.ops.limpiar();
+                    let Some(m) = marcos.pop() else { break };
+                    let r1 = self.cerrar_pila(0);
+                    let r2 = match r1 {
+                        Ok(()) if self.grabado => self.destino.op(Op::Restaurar, self.reparto),
+                        r => r,
+                    };
+                    self.nivel -= 1;
+                    self.recursos = m.recursos;
+                    self.base = m.base;
+                    self.pila = m.pila;
+                    self.grabado = m.grabado;
+                    self.q_perdidos = m.perdidos;
+                    self.trayecto = m.trayecto;
+                    self.recorte = m.recorte;
+                    self.ops = m.ops;
+                    let r3 = self.restaurar();
+                    self.salir(m.clave);
+                    *p = m.parser;
+                    r2?;
+                    r3?;
+                }
+                Token::Palabra(w) => match w.bytes() {
+                    b"true" => self.ops.poner(Objeto::Bool(true)),
+                    b"false" => self.ops.poner(Objeto::Bool(false)),
+                    b"null" => self.ops.poner(Objeto::Nulo),
+                    b"BI" => {
+                        let Ok(Some((f, datos, ya_decodificado))) = self.leer_en_linea(p) else {
+                            self.ops.limpiar();
+                            if marcos.is_empty() {
+                                break;
+                            }
+                            continue;
+                        };
+                        if !self.oculta {
+                            if ya_decodificado {
+                                self.imagen(&f, None, Some(datos))?;
+                            } else {
+                                match self.doc.filtrar(Box::new(Propio::new(datos)), &f.dic) {
+                                    Ok(mut o) => {
+                                        let v = leer_todo(&mut o, TOPE_EN_LINEA).unwrap_or_default();
+                                        self.imagen(&f, None, Some(v))?;
+                                    }
+                                    Err(_) => {
+                                        self.avisos.insert("imagen en línea que no se puede leer");
+                                    }
+                                }
+                            }
+                        }
+                        self.ops.limpiar();
+                    }
+                    op => {
+                        if !w.es_larga() {
+                            self.ejecutar(op)?;
+                        }
+                        self.ops.limpiar();
+                        if self.pausa == Pausa::Ya && marcos.is_empty() && !p.hay_vista() {
+                            break;
+                        }
+                    }
+                },
+                Token::AbreArray | Token::AbreDic => match p.objeto_desde(t) {
+                    Ok(o) => self.ops.poner(o),
+                    Err(_) => {
+                        self.ops.limpiar();
+                        let Some(m) = marcos.pop() else { break };
+                        let r1 = self.cerrar_pila(0);
+                        let r2 = match r1 {
+                            Ok(()) if self.grabado => self.destino.op(Op::Restaurar, self.reparto),
+                            r => r,
+                        };
+                        self.nivel -= 1;
+                        self.recursos = m.recursos;
+                        self.base = m.base;
+                        self.pila = m.pila;
+                        self.grabado = m.grabado;
+                        self.q_perdidos = m.perdidos;
+                        self.trayecto = m.trayecto;
+                        self.recorte = m.recorte;
+                        self.ops = m.ops;
+                        let r3 = self.restaurar();
+                        self.salir(m.clave);
+                        *p = m.parser;
+                        r2?;
+                        r3?;
+                    }
+                },
+                Token::Entero(i) => self.ops.poner(Objeto::Entero(i)),
+                Token::Real(r) => self.ops.poner(Objeto::Real(r)),
+                Token::Cadena(s) => self.ops.poner(Objeto::Cadena(s)),
+                Token::Nombre(n) => self.ops.poner(Objeto::Nombre(n)),
+                Token::CierraArray | Token::CierraDic | Token::AbreLlave | Token::CierraLlave => {}
+            }
+        }
+        self.ops.limpiar();
+        Ok(())
     }
 
     pub fn ejecutar_origen<O: Origen>(&mut self, origen: O) -> Resultado<O> {
@@ -964,8 +1215,9 @@ impl<'a> Interprete<'a> {
     }
 
     /// Conserva la lectura adelantada para poder reanudar el reparto tras una [`Pausa`].
+    #[inline(never)]
     pub fn ejecutar_hasta<O: Origen>(&mut self, lector: Lector<O>) -> Resultado<Lector<O>> {
-        let mut p = Parser::new(Lexer::new(lector), false);
+        let mut p = Box::new(Parser::new(Lexer::new(lector), false));
         loop {
             if !p.hay_vista() {
                 let n = self.ventana(p.lexer.lector.ventana())?;
@@ -1033,6 +1285,7 @@ impl<'a> Interprete<'a> {
 
     /// Una imagen en línea: su diccionario, sus datos (ya decodificados si el filtro externo se pudo
     /// consumir en streaming) y si queda algún filtro pendiente por aplicar.
+    #[inline(never)]
     fn leer_en_linea<O: Origen>(&mut self, p: &mut Parser<O>) -> Resultado<Option<(Flujo, Vec<u8>, bool)>> {
         let mut dic = Dic::default();
         let mut clave: Option<Nombre> = None;
@@ -1287,6 +1540,7 @@ impl<'a> Interprete<'a> {
     /// Ruta rápida: ejecuta directamente de la ventana del lector los operadores cuyos operandos son
     /// todos números escritos sin rarezas. Se para en lo primero que no lo sea o cuando queda poco,
     /// y devuelve cuántos bytes ha consumido; el camino normal sigue desde ahí.
+    #[inline(never)]
     pub(crate) fn ventana(&mut self, v: &[u8]) -> Resultado<usize> {
         let mut i = 0;
         let Some(tope) = v.len().checked_sub(48) else { return Ok(0) };
@@ -1470,7 +1724,7 @@ impl<'a> Interprete<'a> {
                             | [b'T', b'j'] => self.texto(&v[i..i + 2], true)?,
                             _ => {
                                 self.ejecutar(&v[i..i + 2])?;
-                                if self.pausa == Pausa::Ya {
+                                if self.pausa == Pausa::Ya || self.siguiente_directo.is_some() {
                                     self.ops.limpiar();
                                     return Ok(i + 2);
                                 }

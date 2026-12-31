@@ -192,3 +192,123 @@ fn imagen_en_linea_con_ei_en_crudo_y_en_flate() {
     let der = px(&img, 75, 40);
     assert!(der[2] > 200 && der[0] < 30 && der[1] < 30, "mitad derecha debe decodificar el Flate completo: {der:?}");
 }
+
+#[test]
+fn smask_prevalece_sobre_mask_y_mascara_reusa_form() {
+    // 1. Imagen con /Mask (color-key que borraría todo el rojo) + /SMask opaca: debe mandar /SMask.
+    let mut p = Pdf::new();
+    let cat = p.reservar();
+    let paginas = p.reservar();
+    let pag = p.reservar();
+    let smask = p.flujo(
+        " /Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceGray /BitsPerComponent 8",
+        &[255, 255, 255, 255],
+    );
+    let img_obj = p.flujo(
+        &format!(
+            " /Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceRGB /BitsPerComponent 8 \
+             /Mask [255 255 0 0 0 0] /SMask {smask} 0 R"
+        ),
+        &[255, 0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0],
+    );
+    // 2. Máscara suave cuyo grupo dibuja el mismo Form que se está enmascarando.
+    let form = p.flujo(
+        " /Type /XObject /Subtype /Form /BBox [0 0 50 100] /Resources << >>",
+        b"0 0 1 rg 0 0 50 100 re f",
+    );
+    let grp_m = p.flujo(
+        &format!(
+            " /Type /XObject /Subtype /Form /BBox [0 0 50 100] /Group << /S /Transparency >> \
+             /Resources << /XObject << /F {form} 0 R >> >>"
+        ),
+        b"/F Do",
+    );
+    let cont = p.flujo(
+        "",
+        b"0 1 0 rg 0 0 100 100 re f \
+          q 50 0 0 100 0 0 cm /I Do Q \
+          q 1 0 0 1 50 0 cm /G gs /F Do Q",
+    );
+    p.poner(
+        pag,
+        format!(
+            "<< /Type /Page /Parent {paginas} 0 R /MediaBox [0 0 100 100] \
+             /Resources << /XObject << /I {img_obj} 0 R /F {form} 0 R >> \
+             /ExtGState << /G << /SMask << /S /Alpha /G {grp_m} 0 R >> >> >> >> \
+             /Contents {cont} 0 R >>"
+        ),
+    );
+    p.poner(paginas, format!("<< /Type /Pages /Kids [{pag} 0 R] /Count 1 >>"));
+    p.poner(cat, format!("<< /Type /Catalog /Pages {paginas} 0 R >>"));
+    let img = abrir(p.terminar(cat)).dibujar(1, 60).expect("dibujar mascaras");
+    assert_eq!(px(&img, 15, 30), [255, 0, 0], "/SMask debe ignorar /Mask por color");
+    assert_eq!(px(&img, 45, 30), [0, 0, 255], "la máscara debe poder dibujar el mismo Form enmascarado");
+}
+
+#[test]
+fn grupos_pegados_subpixel_y_quinientos_grupos_anidados() {
+    // 1. 25 grupos de 0.2×0.2 px dentro de cada píxel (sin doble antialiasing entre /BBox y contenido).
+    let mut p = Pdf::new();
+    let cat = p.reservar();
+    let paginas = p.reservar();
+    let pag = p.reservar();
+    let form = p.flujo(
+        " /Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /I true >> /Resources << >>",
+        b"0 0 1 rg 0 0 100 100 re f",
+    );
+    // Dibujaremos a lado 50 (1 px = 2 pt); 1/5 px = 0.4 pt. Llenamos un área de 10×10 px (50×50 grupos).
+    let mut c = String::from("1 1 1 rg 0 0 100 100 re f ");
+    for j in 0..50 {
+        for i in 0..50 {
+            let x = 40.0 + i as f64 * 0.4;
+            let y = 40.0 + j as f64 * 0.4;
+            c.push_str(&format!("q 0.004 0 0 0.004 {x:.3} {y:.3} cm /F Do Q "));
+        }
+    }
+    let cont = p.flujo("", c.as_bytes());
+    p.poner(
+        pag,
+        format!(
+            "<< /Type /Page /Parent {paginas} 0 R /MediaBox [0 0 100 100] \
+             /Resources << /XObject << /F {form} 0 R >> >> /Contents {cont} 0 R >>"
+        ),
+    );
+    p.poner(paginas, format!("<< /Type /Pages /Kids [{pag} 0 R] /Count 1 >>"));
+    p.poner(cat, format!("<< /Type /Catalog /Pages {paginas} 0 R >>"));
+    let img = abrir(p.terminar(cat)).dibujar(1, 50).expect("dibujar grupos pegados");
+    let col = px(&img, 25, 25);
+    assert!(col[2] > 200 && col[0] < 110, "los grupos subpíxel pegados deben cubrir casi todo el píxel: {col:?}");
+
+    // 2. 520 grupos anidados unos dentro de otros (debe terminar sin desbordar pila ni tope).
+    let mut p = Pdf::new();
+    let cat = p.reservar();
+    let paginas = p.reservar();
+    let pag = p.reservar();
+    let n = 520;
+    let ids: Vec<usize> = (0..n).map(|_| p.reservar()).collect();
+    for i in 0..n {
+        let cuerpo = if i + 1 < n { b"/F Do".as_slice() } else { b"0 1 0 rg 0 0 100 100 re f".as_slice() };
+        let rec = if i + 1 < n { format!("/XObject << /F {} 0 R >>", ids[i + 1]) } else { String::new() };
+        let dic = format!(
+            " /Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency >> /Resources << {rec} >>"
+        );
+        let obj = format!("<<{dic} /Length {} >>\nstream\n", cuerpo.len());
+        let mut raw = obj.into_bytes();
+        raw.extend_from_slice(cuerpo);
+        raw.extend_from_slice(b"\nendstream");
+        p.poner(ids[i], raw);
+    }
+    let cont = p.flujo("", b"1 0 0 rg 0 0 100 100 re f /F Do");
+    p.poner(
+        pag,
+        format!(
+            "<< /Type /Page /Parent {paginas} 0 R /MediaBox [0 0 100 100] \
+             /Resources << /XObject << /F {} 0 R >> >> /Contents {cont} 0 R >>",
+            ids[0]
+        ),
+    );
+    p.poner(paginas, format!("<< /Type /Pages /Kids [{pag} 0 R] /Count 1 >>"));
+    p.poner(cat, format!("<< /Type /Catalog /Pages {paginas} 0 R >>"));
+    let img = abrir(p.terminar(cat)).dibujar(1, 30).expect("dibujar 520 grupos");
+    assert_eq!(px(&img, 15, 15), [0, 255, 0], "debe llegar al fondo de 520 grupos anidados");
+}
