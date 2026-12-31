@@ -162,15 +162,15 @@ pub struct Escaner {
     activas: Vec<Activa>,
     trozos: Vec<Trozo>,
     grupos: Vec<(usize, usize)>,
-    delta: Vec<[i16; LINEAS]>,
+    delta: Vec<[i32; LINEAS]>,
     /// Aristas por fila y loseta horizontal (`f * nt + t`).
     compactas: Vec<Vec<Compacta>>,
     /// Aristas que cruzan toda la banda y tocan 1 o 2 losetas, separadas por dirección (`+1`, `-1`) y loseta.
     enteras: [Vec<Vec<[f32; 2]>>; 2],
     /// Vueltas acumuladas a la izquierda de cada loseta por aristas en `enteras`.
-    enteras_v0: Vec<i16>,
+    enteras_v0: Vec<i32>,
     /// Vueltas acumuladas a la izquierda de cada `(fila, loseta)` por aristas en `compactas`.
-    fila_v0: Vec<[i16; LINEAS]>,
+    fila_v0: Vec<[i32; LINEAS]>,
     /// Número de losetas horizontales del último `compactar`.
     losetas_x: usize,
 }
@@ -548,14 +548,14 @@ impl Escaner {
         let wf = w as f64;
 
         for e in &self.aristas {
-            let dir16 = e.dir as i16;
+            let dir32 = e.dir;
             if e.y0 <= 0.0 && e.y1 >= h {
                 let xa = e.x(0.0);
                 let xb = e.x(h);
                 let xmin = xa.min(xb) - margen;
                 let xmax = xa.max(xb) + margen;
                 if xmax <= 0.0 {
-                    self.enteras_v0[0] = self.enteras_v0[0].wrapping_add(dir16);
+                    self.enteras_v0[0] = self.enteras_v0[0].wrapping_add(dir32);
                     continue;
                 }
                 if xmin >= wf {
@@ -571,7 +571,7 @@ impl Escaner {
                         lista.push([((xa - tx0) * k) as f32, m]);
                     }
                     if t1 + 1 < nt {
-                        self.enteras_v0[t1 + 1] = self.enteras_v0[t1 + 1].wrapping_add(dir16);
+                        self.enteras_v0[t1 + 1] = self.enteras_v0[t1 + 1].wrapping_add(dir32);
                     }
                     continue;
                 }
@@ -610,7 +610,7 @@ impl Escaner {
                 if xmax <= 0.0 {
                     let v = &mut self.fila_v0[base_f];
                     for vl in &mut v[a..b] {
-                        *vl = vl.wrapping_add(dir16);
+                        *vl = vl.wrapping_add(dir32);
                     }
                     continue;
                 }
@@ -637,7 +637,7 @@ impl Escaner {
                         });
                         if t + 1 < nt {
                             let v = &mut self.fila_v0[base_f + t + 1][l];
-                            *v = v.wrapping_add(dir16);
+                            *v = v.wrapping_add(dir32);
                         }
                     }
                     continue;
@@ -645,7 +645,7 @@ impl Escaner {
                 if t1 + 1 < nt {
                     let v = &mut self.fila_v0[base_f + t1 + 1];
                     for vl in &mut v[a..b] {
-                        *vl = vl.wrapping_add(dir16);
+                        *vl = vl.wrapping_add(dir32);
                     }
                 }
                 let (x_ref, m_loc) = if b - a == 1 { (xa, 0.0) } else { (e.x(yl), m) };
@@ -675,8 +675,8 @@ impl Escaner {
         let ini = (f * LINEAS) as f32;
         let nt = self.losetas_x;
         let base_f = f * nt;
-        let mut ve = 0i16;
-        let mut vf = [0i16; LINEAS];
+        let mut ve = 0i32;
+        let mut vf = [0i32; LINEAS];
 
         for t in 0..nt {
             ve = ve.wrapping_add(self.enteras_v0[t]);
@@ -684,7 +684,7 @@ impl Escaner {
             for l in 0..LINEAS {
                 vf[l] = vf[l].wrapping_add(fv[l]);
             }
-            let v_ini: [i16; LINEAS] = std::array::from_fn(|l| vf[l].wrapping_add(ve));
+            let v_ini: [i32; LINEAS] = std::array::from_fn(|l| vf[l].wrapping_add(ve));
             let tx0 = t * LOSETA_X;
             let tx1 = (tx0 + LOSETA_X).min(w);
             let tw = tx1 - tx0;
@@ -707,7 +707,7 @@ impl Escaner {
                 let x = if x < tope { x } else { tope };
                 ((x + DOS23).to_bits() & 0x7f_ffff) as usize
             };
-            for (lista, dir) in [(e0, 1i16), (e1, -1i16)] {
+            for (lista, dir) in [(e0, 1i32), (e1, -1i32)] {
                 for &[x0, m] in lista {
                     let x = x0 + m * ini;
                     let mut c = [0usize; LINEAS];
@@ -721,7 +721,7 @@ impl Escaner {
                 }
             }
             for &c in comp {
-                let dir = c.dir as i16;
+                let dir = c.dir as i32;
                 if c.a == 0 && c.b == LINEAS as u8 {
                     let mut idx = [0usize; LINEAS];
                     for l in 0..LINEAS {
@@ -749,18 +749,18 @@ impl Escaner {
 }
 
 /// Cuenta las muestras de dentro de cada píxel y deja las casillas a cero.
-fn sumar_densa<const PAR_IMPAR: bool>(delta: &mut [[i16; LINEAS]], cob: &mut [f32], mut v: [i16; LINEAS]) {
+fn sumar_densa<const PAR_IMPAR: bool>(delta: &mut [[i32; LINEAS]], cob: &mut [f32], mut v: [i32; LINEAS]) {
     for (c, bloque) in cob.iter_mut().zip(delta.as_chunks_mut::<SUB_X>().0) {
-        let mut m = [0i16; LINEAS];
+        let mut m = [0i32; LINEAS];
         for d in bloque.iter_mut() {
             let dv = *d;
             *d = [0; LINEAS];
             for l in 0..LINEAS {
                 v[l] = v[l].wrapping_add(dv[l]);
-                m[l] += if PAR_IMPAR { v[l] & 1 } else { (v[l] != 0) as i16 };
+                m[l] += if PAR_IMPAR { v[l] & 1 } else { (v[l] != 0) as i32 };
             }
         }
-        *c = m.iter().map(|&m| m as i32).sum::<i32>() as f32 * (1.0 / (SUB_X * LINEAS) as f32);
+        *c = m.iter().sum::<i32>() as f32 * (1.0 / (SUB_X * LINEAS) as f32);
     }
     // Lo que cae más allá del borde.
     if let Some(d) = delta.last_mut() {

@@ -312,3 +312,45 @@ fn grupos_pegados_subpixel_y_quinientos_grupos_anidados() {
     let img = abrir(p.terminar(cat)).dibujar(1, 30).expect("dibujar 520 grupos");
     assert_eq!(px(&img, 15, 15), [0, 255, 0], "debe llegar al fondo de 520 grupos anidados");
 }
+
+#[test]
+fn setenta_mil_q_y_vueltas_65536() {
+    // 1. 70.000 `q` anidados + cambio de color + `Q`: debe restaurar el color original (verde).
+    let mut c = String::with_capacity(70_000 * 4 + 128);
+    c.push_str("1 0 0 rg 0 0 100 100 re f 0 1 0 rg ");
+    for _ in 0..70_000 {
+        c.push_str("q ");
+    }
+    c.push_str("0 0 1 rg Q 0 0 100 100 re f ");
+    for _ in 0..69_999 {
+        c.push_str("Q ");
+    }
+    let mut p = Pdf::new();
+    let cat = p.reservar();
+    let paginas = p.reservar();
+    let pag = p.reservar();
+    let cont = p.flujo("", c.as_bytes());
+    p.poner(pag, format!("<< /Type /Page /Parent {paginas} 0 R /MediaBox [0 0 100 100] /Contents {cont} 0 R >>"));
+    p.poner(paginas, format!("<< /Type /Pages /Kids [{pag} 0 R] /Count 1 >>"));
+    p.poner(cat, format!("<< /Type /Catalog /Pages {paginas} 0 R >>"));
+    let img = abrir(p.terminar(cat)).dibujar(1, 20).expect("dibujar 70k q");
+    assert_eq!(px(&img, 10, 10), [0, 255, 0], "70.000 q/Q deben restaurar el color");
+
+    // 2. 65.536 rectángulos idénticos en el mismo path con regla no-nulo: no debe volver a 0 por overflow i16.
+    let mut c2 = String::with_capacity(65_536 * 16 + 64);
+    c2.push_str("1 0 0 rg 0 0 100 100 re f 0 0 1 rg ");
+    for _ in 0..65_536 {
+        c2.push_str("10 10 80 80 re ");
+    }
+    c2.push('f');
+    let mut p = Pdf::new();
+    let cat = p.reservar();
+    let paginas = p.reservar();
+    let pag = p.reservar();
+    let cont = p.flujo("", c2.as_bytes());
+    p.poner(pag, format!("<< /Type /Page /Parent {paginas} 0 R /MediaBox [0 0 100 100] /Contents {cont} 0 R >>"));
+    p.poner(paginas, format!("<< /Type /Pages /Kids [{pag} 0 R] /Count 1 >>"));
+    p.poner(cat, format!("<< /Type /Catalog /Pages {paginas} 0 R >>"));
+    let img = abrir(p.terminar(cat)).dibujar(1, 20).expect("dibujar 65536 vueltas");
+    assert_eq!(px(&img, 10, 10), [0, 0, 255], "65.536 vueltas no-nulo deben pintar dentro");
+}

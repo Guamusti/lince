@@ -23,7 +23,7 @@ use crate::objetos::Cache;
 use crate::texto::Fuentes;
 
 /// Profundidad máxima de `q` anidados; los que pasen se cuentan pero no guardan estado.
-const TOPE_Q: usize = 1 << 16;
+const TOPE_Q: usize = 1 << 18;
 /// Operandos máximos acumulados antes de un operador (los de más se descartan).
 const TOPE_OPERANDOS: usize = 1 << 16;
 /// Subpaths que se trazan de una vez: un path con más se traza por trozos (si es opaco).
