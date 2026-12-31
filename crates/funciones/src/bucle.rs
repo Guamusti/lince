@@ -135,7 +135,7 @@ fn buscar_con_tope(nodos: &[Nodo], salidas: &[Id], tope: usize) -> Vec<Repeticio
             if s <= i || s < piso {
                 break;
             }
-            // Tambi?n cuentan las colisiones y los candidatos que se descartan.
+            // También cuentan las colisiones y los candidatos que se descartan.
             trabajo += 1;
             if trabajo >= tope {
                 break 'fuera;
@@ -402,7 +402,7 @@ fn es_contador(g: &Grafo, r: &Repeticion, j: usize, veces: usize) -> bool {
 fn colisiones_consumen_el_presupuesto_de_busqueda() {
     use crate::ssa::NADIE;
     // Las sumas solo tienen operandos nodo: misma huella, pero el segundo
-    // operando cambia sin periodo. Al fondo hay una repetici?n de control.
+    // operando cambia sin periodo. Al fondo hay una repetición de control.
     let mut nodos = vec![Nodo { op: Op::Neg, a: NADIE, b: NADIE, c: NADIE }];
     let mut z = 12345u32;
     for i in 1..25_000 {
