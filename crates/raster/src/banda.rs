@@ -421,6 +421,51 @@ impl<'a> Banda<'a> {
         Some(Caja::new(c.x0 - self.x0 as f64, c.y0 - self.y0 as f64, c.x1 - self.x0 as f64, c.y1 - self.y0 as f64))
     }
 
+    /// Comprueba de forma exacta si un rectángulo transformado por `m` contiene íntegramente la ventana `v`.
+    /// Por convexidad de la imagen afín de un rectángulo, basta comprobar las cuatro esquinas en el espacio
+    /// original con un margen de seguridad para el redondeo de `m.inversa()`.
+    fn rect_contiene_ventana(&self, g: &Geo, m: Option<&Matriz>, v: (usize, usize, usize, usize)) -> bool {
+        if g.forma != Forma::Rect {
+            return false;
+        }
+        let Some(m) = m else { return false };
+        if v.0 >= v.2 || v.1 >= v.3 {
+            return true;
+        }
+        let det = m.det().abs();
+        let escala = (m.a * m.d).abs() + (m.b * m.c).abs();
+        const ERROR: f64 = 32.0 * f64::EPSILON;
+        if !det.is_normal() || det <= ERROR * escala || !m.es_finita() {
+            return false;
+        }
+        let Some(inv) = m.inversa() else { return false };
+        // Acotar antes de cancelar los productos de la traslación y del determinante.
+        // El extremo superior domina las cuatro esquinas (coordenadas sin signo).
+        let sx = (self.x0 + v.2) as f64 + m.e.abs();
+        let sy = (self.y0 + v.3) as f64 + m.f.abs();
+        let margen = |lado: f64, a: f64, b: f64| {
+            1e-9 * lado.max(1.0)
+                + ERROR * (a.abs() * sx + b.abs() * sy + escala * lado) / det
+                + f64::MIN_POSITIVE / det
+        };
+        let tol_x = margen(g.caja.x0.abs().max(g.caja.x1.abs()), m.d, m.c);
+        let tol_y = margen(g.caja.y0.abs().max(g.caja.y1.abs()), m.b, m.a);
+        let (x0, x1) = (g.caja.x0 + tol_x, g.caja.x1 - tol_x);
+        let (y0, y1) = (g.caja.y0 + tol_y, g.caja.y1 - tol_y);
+        if !(x0 < x1 && y0 < y1) {
+            return false;
+        }
+        let (vx0, vy0) = ((self.x0 + v.0) as f64, (self.y0 + v.1) as f64);
+        let (vx1, vy1) = ((self.x0 + v.2) as f64, (self.y0 + v.3) as f64);
+        for (px, py) in [(vx0, vy0), (vx1, vy0), (vx1, vy1), (vx0, vy1)] {
+            let q = inv.aplicar(Punto::new(px, py));
+            if !(q.x >= x0 && q.x <= x1 && q.y >= y0 && q.y <= y1) {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Carga en el escáner las aristas de un path, relativas a la ventana `v`. `marcas`: si los subpaths
     /// marcados como simples van aparte.
     fn cargar(
@@ -455,16 +500,18 @@ impl<'a> Banda<'a> {
 
     fn pintar(&mut self, t: &mut Taller, lista: &Lista, g: &Geo, m: Option<&Matriz>, tinta: &Tinta) {
         let Some(v) = self.dentro(&self.caja_de(g, m)) else { return };
-        let r = self.rect(lista, g, m);
+        let vent = self.ventana();
+        let r = self.rect(lista, g, m).or_else(|| {
+            self.rect_contiene_ventana(g, m, vent)
+                .then(|| Caja::new(vent.0 as f64, vent.1 as f64, vent.2 as f64, vent.3 as f64))
+        });
         if let Some(r) = &r
             && tinta.alfa >= 1.0
             && tinta.extra.is_none()
             && self.modo == Modo::Normal
+            && r.contiene(&Caja::new(vent.0 as f64, vent.1 as f64, vent.2 as f64, vent.3 as f64))
         {
-            let v = self.ventana();
-            if r.contiene(&Caja::new(v.0 as f64, v.1 as f64, v.2 as f64, v.3 as f64)) {
-                return self.cubrir(tinta.rgb);
-            }
+            return self.cubrir(tinta.rgb);
         }
         self.asentar();
         if let Some(r) = r {
@@ -874,6 +921,12 @@ impl<'a> Banda<'a> {
             && r.contiene(&Caja::new(v.0 as f64, v.1 as f64, v.2 as f64, v.3 as f64))
         {
             return; // no recorta nada
+        }
+        if rect.is_none()
+            && let Some((g, _)) = g
+            && self.rect_contiene_ventana(g, m, v)
+        {
+            return; // el rectángulo transformado contiene entera la ventana visible
         }
         if self.niveles.last().is_none_or(|n| n.prof != self.prof) {
             self.asentar();
@@ -2752,5 +2805,55 @@ mod pruebas_tiras {
     #[test]
     fn tiras_solapadas_conservan_la_composicion_normal() {
         assert_eq!(pintar(0.0), (1.0 - 0.75) * (1.0 - 0.5 * 0.25));
+    }
+
+    #[test]
+    fn traslacion_grande_no_oculta_un_borde_interior() {
+        let mut lista = Lista::default();
+        let mut tr = crate::Trayecto::new();
+        tr.rectangulo(&Caja::new(0.0, -10.0, 20.0, 10.0));
+        let g = lista.geo(&tr, Regla::NoNulo).unwrap();
+        let mut px = [[0.0; 4]; 64];
+        let b = Banda::new(0, 0, 8, 8, &mut px);
+        // x original = x - y + f - e. En (0, 8) el borde entra una milésima.
+        for delta in [-0.001, 0.001] {
+            let m = Matriz::new(1.0, 0.0, 1e12, 1e12, 1e12, 1e12 + 8.0 + delta);
+            assert!(!b.rect_contiene_ventana(&g, Some(&m), (0, 0, 8, 8)));
+        }
+        let m = Matriz::new(1.0, 0.0, 1e12, 1e12, 1e12, 1e12 + 9.0);
+        assert!(b.rect_contiene_ventana(&g, Some(&m), (0, 0, 8, 8)));
+    }
+
+    #[test]
+    fn rectangulo_girado_recorta_solo_si_no_contiene_la_ventana() {
+        let mut lista = Lista::default();
+        let mut tr = crate::Trayecto::new();
+        tr.rectangulo(&Caja::new(-10.0, -10.0, 10.0, 10.0));
+        let g = lista.geo(&tr, Regla::NoNulo).expect("rectángulo");
+        let (s, c) = (0.3f64.sin(), 0.3f64.cos());
+        let giro_grande = Matriz::new(2.0 * c, 2.0 * s, -2.0 * s, 2.0 * c, 4.0, 4.0);
+        let giro_chico = Matriz::new(0.2 * c, 0.2 * s, -0.2 * s, 0.2 * c, 4.0, 4.0);
+        let singular = Matriz::new(1.0, 0.0, 1.0, 0.0, 0.0, 0.0);
+
+        let mut px = [[0.0; 4]; 64];
+        let mut b = Banda::new(0, 0, 8, 8, &mut px);
+        let mut t = Taller::default();
+        // Contiene entera la banda 8×8: no debe crear ningún nivel de recorte.
+        assert!(b.rect_contiene_ventana(&g, Some(&giro_grande), (0, 0, 8, 8)));
+        let caja_g = b.caja_de(&g, Some(&giro_grande));
+        b.recortar(&mut t, &lista, Some((&g, Regla::NoNulo)), &caja_g, Some(&giro_grande));
+        assert!(b.niveles.is_empty());
+
+        // No contiene las esquinas ni con matriz singular: vuelve al camino normal.
+        assert!(!b.rect_contiene_ventana(&g, Some(&giro_chico), (0, 0, 8, 8)));
+        assert!(!b.rect_contiene_ventana(&g, Some(&singular), (0, 0, 8, 8)));
+        let caja_c = b.caja_de(&g, Some(&giro_chico));
+        b.recortar(&mut t, &lista, Some((&g, Regla::NoNulo)), &caja_c, Some(&giro_chico));
+        assert_eq!(b.niveles.len(), 1);
+        b.pintar(&mut t, &lista, &g, Some(&giro_grande), &Tinta::lisa([1.0, 0.0, 0.0], 1.0));
+        b.terminar(&mut t);
+        // Centro pintado de rojo y esquina (0, 0) fuera del rectángulo chico.
+        assert_eq!(px[4 * 8 + 4], [1.0, 0.0, 0.0, 1.0]);
+        assert_eq!(px[0], [0.0; 4]);
     }
 }
