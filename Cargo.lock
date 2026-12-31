@@ -18,6 +18,9 @@ dependencies = [
 [[package]]
 name = "fuentes"
 version = "0.1.0"
+dependencies = [
+ "filtros",
+]
 
 [[package]]
 name = "funciones"
