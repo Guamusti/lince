@@ -22,7 +22,7 @@ pub struct Estilo {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn japonesa() -> Option<Arc<Programa>> {
     static FUENTE: OnceLock<Option<Arc<Programa>>> = OnceLock::new();
-    FUENTE.get_or_init(|| Programa::abrir(include_bytes!("../datos/BIZUDGothic-Regular.ttf").to_vec()).map(Arc::new)).clone()
+    FUENTE.get_or_init(|| Programa::abrir_estatico(include_bytes!("../datos/BIZUDGothic-Regular.ttf")).map(Arc::new)).clone()
 }
 
 /// El lector web puede recurrir a pdf.js sin descargar 4,7 MB de fuente en cada instalación.
@@ -92,7 +92,7 @@ fn programa(i: usize) -> Option<Arc<Programa>> {
         "FoxitSymbol.pfb"
     );
     static T: [OnceLock<Option<Arc<Programa>>>; 14] = [const { OnceLock::new() }; 14];
-    T.get(i)?.get_or_init(|| Programa::abrir(BYTES[i].to_vec()).map(Arc::new)).clone()
+    T.get(i)?.get_or_init(|| Programa::abrir_estatico(BYTES[i]).map(Arc::new)).clone()
 }
 
 #[cfg(test)]
@@ -145,6 +145,7 @@ mod pruebas {
                 if let Some(c) = p.contorno(g).caja() {
                     assert!(c.iter().all(|v| v.abs() < 3.0), "fuente {i}, glifo {g}: {c:?}");
                 }
+                let _ = p.avance(g);
             }
         }
     }

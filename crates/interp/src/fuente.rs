@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use fuentes::{CMap, Codificacion, Contorno, Estilo, Programa, Seg, estandar, unicode_de, unicode_de_glifo};
+use fuentes::{CMap, Codificacion, Contorno, Estilo, Programa, Seg, estandar, unicode_de_glifo, unicode_primer_de};
 use raster::{GlifoRaster, Matriz, Punto, Regla, Talleres, Trayecto, cobertura_de, vueltas_de};
 
 static SIG_FUENTE: AtomicU64 = AtomicU64::new(1);
@@ -552,10 +552,11 @@ fn simple(doc: &Documento, d: &Dic) -> Option<(Simple, Arc<Programa>, Option<Arc
         let i = c as usize;
         let n = dif.get(&c).map(String::as_str).or_else(|| base.and_then(|b| b.nombre(c)));
         let por_nombre = |n: &str| {
-            let u = unicode_de(n).and_then(|s| s.chars().next()).map(|c| c as u32);
-            p.por_nombre(n)
-                .or_else(|| p.por_unicode(u?))
-                .or_else(|| respaldo.as_ref()?.por_unicode(u?).map(|g| g | GLIFO_RESPALDO))
+            p.por_nombre(n).or_else(|| {
+                let u = unicode_primer_de(n)?;
+                p.por_unicode(u)
+                    .or_else(|| respaldo.as_ref()?.por_unicode(u).map(|g| g | GLIFO_RESPALDO))
+            })
         };
         let g = if p.es_truetype() && !sustituida {
             let n = n.or_else(|| if simbolica { None } else { Codificacion::Estandar.nombre(c) });

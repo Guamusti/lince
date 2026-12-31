@@ -2,12 +2,13 @@
 
 mod instrucciones;
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use crate::carta::{Carta, cartas};
 use crate::lee::{i16_en, u8_en, u16_en, u32_en};
-use crate::nombres::{Codificacion, mac, unicode_de};
+use crate::nombres::{Codificacion, mac, unicode_primer_de};
 use crate::{Contorno, Seg};
 
 /// Glifos compuestos unos dentro de otros, y componentes en total por glifo.
@@ -15,22 +16,22 @@ const TOPE_NIVEL: usize = 8;
 const TOPE_COMPONENTES: usize = 512;
 
 pub struct TrueType {
-    d: Vec<u8>,
-    tablas: HashMap<[u8; 4], (usize, usize)>,
+    d: Cow<'static, [u8]>,
+    tablas: Vec<([u8; 4], usize, usize)>,
     cartas: Vec<Carta>,
     n: usize,
     em: f64,
     loca_larga: bool,
     metricas: usize,
     funciones: OnceLock<Option<instrucciones::Funciones>>,
-    nombres: OnceLock<HashMap<String, u32>>,
+    nombres: OnceLock<HashMap<Cow<'static, str>, u32>>,
 }
 
 impl TrueType {
-    pub fn abrir(d: Vec<u8>) -> Option<TrueType> {
+    pub fn abrir(d: Cow<'static, [u8]>) -> Option<TrueType> {
         let base = if d.starts_with(b"ttcf") { u32_en(&d, 12)? as usize } else { 0 };
         let n = u16_en(&d, base + 4)? as usize;
-        let mut tablas = HashMap::new();
+        let mut tablas = Vec::with_capacity(n.min(64));
         for i in 0..n {
             let e = base + 12 + 16 * i;
             let Some(t) = d.get(e..e + 4) else { break };
@@ -40,7 +41,10 @@ impl TrueType {
             let a = a as usize;
             // Una tabla cortada se usa hasta donde llegue.
             if a < d.len() {
-                tablas.insert([t[0], t[1], t[2], t[3]], (a, (l as usize).min(d.len() - a)));
+                let tag = [t[0], t[1], t[2], t[3]];
+                let len = (l as usize).min(d.len() - a);
+                // Admitimos etiquetas repetidas. Buscar al insertar haría cuadrático el directorio.
+                tablas.push((tag, a, len));
             }
         }
         let mut f = TrueType {
@@ -76,12 +80,12 @@ impl TrueType {
         }
         f.metricas = f.tabla(b"hhea").and_then(|t| u16_en(t, 34)).unwrap_or(0) as usize;
         f.cartas = f.tabla(b"cmap").map(cartas).unwrap_or_default();
-        let hay = |t: &[u8; 4]| f.tablas.contains_key(t);
+        let hay = |t: &[u8; 4]| f.tablas.iter().any(|x| &x.0 == t);
         ((hay(b"glyf") && hay(b"loca") && hay(b"head")) || hay(b"CFF ")).then_some(f)
     }
 
     pub fn tabla(&self, n: &[u8; 4]) -> Option<&[u8]> {
-        let &(a, l) = self.tablas.get(n)?;
+        let &(_, a, l) = self.tablas.iter().rfind(|x| &x.0 == n)?;
         self.d.get(a..a + l)
     }
 
@@ -119,8 +123,8 @@ impl TrueType {
     pub fn simple(&self, codigo: u8, nombre: Option<&str>, simbolica: bool) -> Option<u32> {
         let por_nombre = || {
             let n = nombre?;
-            let u = || unicode_de(n)?.chars().next().map(|c| c as u32);
-            u().and_then(|u| self.por_unicode(u))
+            unicode_primer_de(n)
+                .and_then(|u| self.por_unicode(u))
                 .or_else(|| Codificacion::Mac.codigo(n).and_then(|c| self.carta(1, 0, c as u32)))
                 .or_else(|| self.por_nombre(n))
                 .or_else(|| glifo_numerico(n, self.n))
@@ -143,11 +147,11 @@ impl TrueType {
             .copied()
     }
 
-    fn leer_post(&self) -> Option<HashMap<String, u32>> {
+    fn leer_post(&self) -> Option<HashMap<Cow<'static, str>, u32>> {
         let t = self.tabla(b"post")?;
         let mut m = HashMap::new();
         match u32_en(t, 0)? {
-            0x10000 => m.extend(mac().iter().enumerate().map(|(i, n)| (n.to_string(), i as u32))),
+            0x10000 => m.extend(mac().iter().enumerate().map(|(i, &n)| (Cow::Borrowed(n), i as u32))),
             0x20000 => {
                 let n = u16_en(t, 32)? as usize;
                 let mut cadenas = Vec::new();
@@ -157,11 +161,12 @@ impl TrueType {
                     cadenas.push(s);
                     i += 1 + l as usize;
                 }
+                m.reserve(n);
                 for g in 0..n {
                     let k = u16_en(t, 34 + 2 * g)? as usize;
                     let s = match k.checked_sub(258) {
-                        None => mac().get(k).map(|s| s.to_string()),
-                        Some(k) => cadenas.get(k).map(|s| String::from_utf8_lossy(s).into_owned()),
+                        None => mac().get(k).map(|&s| Cow::Borrowed(s)),
+                        Some(k) => cadenas.get(k).map(|s| Cow::Owned(String::from_utf8_lossy(s).into_owned())),
                     };
                     if let Some(s) = s {
                         m.entry(s).or_insert(g as u32);
@@ -386,6 +391,24 @@ fn cuadratica(a: [f64; 2], c: [f64; 2], b: [f64; 2]) -> Seg {
 #[cfg(test)]
 mod pruebas {
     use super::*;
+
+    #[test]
+    fn directorio_grande_con_etiquetas_repetidas() {
+        let n = u16::MAX as usize;
+        let fin = 12 + n * 16;
+        let mut d = vec![0; fin + 2];
+        d[4..6].copy_from_slice(&u16::MAX.to_be_bytes());
+        for (i, entrada) in d[12..fin].as_chunks_mut::<16>().0.iter_mut().enumerate() {
+            let tag = if i == 0 || i == n - 1 { *b"CFF " } else { (i as u32).to_be_bytes() };
+            entrada[..4].copy_from_slice(&tag);
+            entrada[8..12].copy_from_slice(&((fin + usize::from(i != 0)) as u32).to_be_bytes());
+            entrada[12..].copy_from_slice(&1u32.to_be_bytes());
+        }
+        d[fin + 1] = 42;
+        let fuente = TrueType::abrir(d.into()).expect("directorio con CFF");
+        assert_eq!(fuente.tabla(b"CFF "), Some(&[42][..]));
+        assert_eq!(fuente.tabla(b"otra"), None);
+    }
 
     #[test]
     fn nombres_numericos_de_glifo() {
