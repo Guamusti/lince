@@ -30,6 +30,10 @@ const MARGEN_ENTERO: u128 = 256 << 20;
 const EXTRA: usize = 1 << 17;
 /// Sitio para la salida de un trozo con el que se empieza.
 const SALIDA: usize = 4 << 20;
+/// Holgura fija al reservar la salida de una tanda.
+const SITIO_DE_MAS: usize = 1 << 20;
+/// Lo que se reserva como mucho para una tanda antes de saber qué sale.
+const TOPE_SITIO: usize = 256 << 20;
 /// Salida de un trozo a partir de la que no compensa.
 const TOPE_SALIDA: usize = 24 << 20;
 /// Desde qué tamaño comprimido merece la pena.
@@ -64,8 +68,6 @@ struct Trozo {
     inf: Inflador,
     /// Donde se completa en [`FlateParalelo::tuberia`].
     sal: Vec<u8>,
-    /// Tabla reutilizada al resolver marcas en paralelo.
-    tabla: Option<Box<Tabla>>,
 }
 
 impl Trozo {
@@ -82,7 +84,6 @@ impl Trozo {
             como: Como::Nada,
             inf: Inflador::new(),
             sal: vec![],
-            tabla: None,
         }
     }
 
@@ -184,27 +185,6 @@ impl Trozo {
             self.fin = base * 8 + self.inf.bit(pos) as u64;
             return;
         }
-    }
-
-    /// Escribe la salida con la ventana de verdad, reutilizando la tabla del trozo si hay marcas.
-    fn completar_con(&mut self, ventana: Option<&[u8]>, sal: &mut [u8]) {
-        if self.nm <= VENTANA {
-            sal.copy_from_slice(&self.bytes[self.v8..self.n8]);
-            return;
-        }
-        let tabla = self.tabla.get_or_insert_with(tabla_vacia);
-        poner(tabla, ventana.unwrap_or(&[]));
-        let m = &self.marcas[VENTANA..self.nm];
-        let (a, b) = sal.split_at_mut(m.len());
-        let (ma, ra) = a.as_chunks_mut::<4>();
-        let (mm, rm) = m.as_chunks::<4>();
-        for (s, &[a, b, c, d]) in ma.iter_mut().zip(mm) {
-            let v = a as u64 | (b as u64) << 16 | (c as u64) << 32 | (d as u64) << 48;
-            let de = |i: u32| tabla[(v >> i) as u16 as usize] as u32;
-            *s = (de(0) | de(16) << 8 | de(32) << 16 | de(48) << 24).to_le_bytes();
-        }
-        ra.iter_mut().zip(rm).for_each(|(s, &m)| *s = tabla[m as usize]);
-        b.copy_from_slice(&self.bytes[self.v8..self.n8]);
     }
 
     /// Escribe la salida con la ventana de verdad.
@@ -339,6 +319,36 @@ struct Turno {
     acabado: bool,
 }
 
+/// Lo que pasa de un trozo al siguiente en [`FlateParalelo::tanda`].
+struct Cola<'a> {
+    /// A qué trozo le toca.
+    toca: usize,
+    bit: u64,
+    ventana: Vec<u8>,
+    /// Lo que queda por repartir de la salida; nada desde que una pieza no cabe.
+    libre: Option<&'a mut [u8]>,
+    puestos: usize,
+    /// En orden, las piezas que no han cabido.
+    tardias: Vec<Vec<u8>>,
+    /// Trozos que han valido.
+    buenos: usize,
+    parado: bool,
+    acabado: bool,
+    desmesurado: bool,
+}
+
+/// Como [`Aviso`], para [`Cola`].
+struct AvisoCola<'a, 'b>(&'a Mutex<Cola<'b>>, &'a Condvar);
+
+impl Drop for AvisoCola<'_, '_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.lock().unwrap_or_else(|e| e.into_inner()).parado = true;
+            self.1.notify_all();
+        }
+    }
+}
+
 /// Si un hilo entra en pánico, que los demás no lo esperen.
 struct Aviso<'a>(&'a Mutex<Turno>, &'a Condvar);
 
@@ -370,6 +380,8 @@ pub struct FlateParalelo {
     previos: Vec<(u64, Vec<u8>)>,
     /// Si va a ir todo a un solo búfer.
     entero: bool,
+    /// Bytes que entraron y que salieron en la última tanda.
+    razon: Option<(u64, u64)>,
     serie: Option<Flate<Resto>>,
 }
 
@@ -408,6 +420,7 @@ impl FlateParalelo {
             malas: 0,
             previos: vec![],
             entero: false,
+            razon: None,
             serie: None,
         })
     }
@@ -532,81 +545,144 @@ impl FlateParalelo {
     }
 
     /// Descomprime otra tanda en `sal` a partir de `desde`, y da cuántos bytes ha puesto.
+    ///
+    /// Cada hilo usa un solo [`Trozo`] para todas las piezas que le tocan: las decodifica, espera su turno para recibir
+    /// la ventana y las completa en su sitio. Así solo hay tantos trozos en memoria como hilos.
     fn tanda(&mut self, sal: &mut Vec<u8>, desde: usize) -> usize {
         let base = self.bit / 8;
         let quedan = self.largo.saturating_sub(base) as usize;
         let por = (quedan / (2 * self.hilos)).clamp(TROZO_MINIMO, TROZO);
         let n = quedan.div_ceil(por).clamp(1, 3 * self.hilos);
-        while self.trozos.len() < n {
+        let hilos = self.hilos.min(n);
+        while self.trozos.len() < hilos {
             self.trozos.push(Mutex::new(Trozo::new()));
         }
-        let (leer, largo, bit, ventana, trozos) = (&self.leer, self.largo, self.bit, &self.ventana, &self.trozos);
-        (self.repartir)(n, &|i| {
-            let Ok(mut t) = trozos[i].lock() else { return };
-            let ini = base + (i * por) as u64;
-            let fin = (ini + por as u64).min(largo);
-            if i == 0 {
-                t.decodificar(leer, bit, fin, largo, Some(ventana));
-            } else {
-                t.decodificar(leer, ini * 8, fin, largo, None);
-            }
-        });
-        // Los que casan uno detrás de otro; solo se guarda la ventana previa si el trozo tiene marcas.
-        let mut buenos: Vec<(usize, usize, Option<Vec<u8>>)> = Vec::new();
-        let mut tabla: Option<Box<Tabla>> = None;
-        let (mut total, mut i) = (0, 0);
-        let mut desmesurado = false;
-        while i < n {
-            let Ok(t) = self.trozos[i].lock() else { break };
-            if i > 0 && (t.como == Como::Nada || t.ini != self.bit) {
-                // Un bloque más largo que un trozo se salta los que caen dentro.
-                i += 1;
-                continue;
-            }
-            if t.como == Como::Desmesurado {
-                desmesurado = i == 0;
-                break;
-            }
-            let necesita_marcas = t.nm > VENTANA;
-            buenos.push((i, t.salida(), necesita_marcas.then(|| self.ventana.clone())));
-            total += t.salida();
-            self.bit = t.fin;
-            if t.nm == 0 || t.v8 > 0 {
-                self.ventana = t.bytes[t.n8.saturating_sub(VENTANA)..t.n8].to_vec();
-            } else {
-                let tb = tabla.get_or_insert_with(tabla_vacia);
-                poner(tb, &self.ventana);
-                t.ventana(tb, &mut self.ventana);
-            }
-            if t.como == Como::Fin {
-                self.acabado = true;
-                break;
-            }
-            i += 1;
-        }
-        let mut largo = desde + total;
+        // Sitio para lo que se espera que salga, con holgura: lo que no se escribe no ocupa memoria. Lo que aun así
+        // no quepa va aparte y se añade al final.
+        let entrada = (n * por).min(quedan);
+        let sitio = match self.razon {
+            Some((e, s)) => (entrada as u128 * s as u128 / e.max(1) as u128 * 5 / 4) as usize + SITIO_DE_MAS,
+            None => entrada.saturating_mul(4).saturating_add(SITIO_DE_MAS),
+        };
+        let mut largo = desde.saturating_add(sitio.min(TOPE_SITIO));
         if self.entero && sal.capacity() < largo {
-            // Lo que faltará si lo demás se comprime como esto: sin tocarla, la memoria de más no cuesta.
-            let (usados, quedan) = (self.bit / 8 - base, self.largo.saturating_sub(self.bit / 8));
-            let faltara = total as u128 * quedan as u128 / usados.max(1) as u128;
+            // Y para lo que faltará después, si lo demás se comprime como lo que se lleva visto.
+            let (e, s) = self.razon.unwrap_or((1, 4));
+            let faltara = (quedan - entrada) as u128 * s as u128 / e.max(1) as u128;
             largo += faltara.min(MARGEN_ENTERO) as usize;
         }
         alargar(sal, desde, largo);
-        let mut resto = &mut sal[desde..desde + total];
-        let mut partes = Vec::new();
-        for b in &buenos {
-            let (a, r) = resto.split_at_mut(b.1);
-            partes.push(Mutex::new(a));
-            resto = r;
-        }
-        let trozos = &self.trozos;
-        (self.repartir)(buenos.len(), &|k| {
-            let (i, _, vent) = &buenos[k];
-            if let (Ok(mut t), Ok(mut s)) = (trozos[*i].lock(), partes[k].lock()) {
-                t.completar_con(vent.as_deref(), &mut s);
+        let cola = Mutex::new(Cola {
+            toca: 0,
+            bit: self.bit,
+            ventana: std::mem::take(&mut self.ventana),
+            libre: Some(&mut sal[desde..]),
+            puestos: 0,
+            tardias: vec![],
+            buenos: 0,
+            parado: false,
+            acabado: false,
+            desmesurado: false,
+        });
+        let hay = Condvar::new();
+        let siguiente = AtomicUsize::new(0);
+        let (leer, largo, bit, trozos) = (&self.leer, self.largo, self.bit, &self.trozos);
+        let ventana = cola.lock().map(|c| c.ventana.clone()).unwrap_or_default();
+        (self.repartir)(hilos, &|h| {
+            let Ok(mut t) = trozos[h].lock() else { return };
+            let _aviso = AvisoCola(&cola, &hay);
+            let mut tabla = tabla_vacia();
+            loop {
+                // Quien toma una pieza la acaba: las siguientes la esperan.
+                let i = siguiente.fetch_add(1, Ordering::Relaxed);
+                if i >= n || cola.lock().map_or(true, |c| c.parado) {
+                    break;
+                }
+                let ini = base + (i * por) as u64;
+                let fin = (ini + por as u64).min(largo);
+                if i == 0 {
+                    t.decodificar(leer, bit, fin, largo, Some(&ventana));
+                } else {
+                    t.decodificar(leer, ini * 8, fin, largo, None);
+                }
+                let Ok(mut c) = cola.lock() else { return };
+                while c.toca != i && !c.parado {
+                    let Ok(d) = hay.wait(c) else { return };
+                    c = d;
+                }
+                if c.parado {
+                    break;
+                }
+                c.toca += 1;
+                if i > 0 && (t.como == Como::Nada || t.ini != c.bit) {
+                    // Un bloque más largo que un trozo se salta los que caen dentro.
+                    drop(c);
+                    hay.notify_all();
+                    continue;
+                }
+                if t.como == Como::Desmesurado {
+                    c.desmesurado = i == 0;
+                    c.parado = true;
+                    drop(c);
+                    hay.notify_all();
+                    break;
+                }
+                // Con marcas hace falta la ventana de antes; la siguiente se saca ya, para que espere lo menos posible.
+                if t.nm > 0 {
+                    poner(&mut tabla, &c.ventana);
+                }
+                t.ventana(&tabla, &mut c.ventana);
+                c.bit = t.fin;
+                c.buenos += 1;
+                if t.como == Como::Fin {
+                    (c.acabado, c.parado) = (true, true);
+                }
+                let salen = t.salida();
+                let sitio = match c.libre.take() {
+                    Some(l) if l.len() >= salen => {
+                        let (a, r) = l.split_at_mut(salen);
+                        c.libre = Some(r);
+                        c.puestos += salen;
+                        Ok(a)
+                    }
+                    // Desde la primera que no cabe, todas aparte: van seguidas.
+                    _ => {
+                        c.tardias.push(vec![]);
+                        Err(c.tardias.len() - 1)
+                    }
+                };
+                drop(c);
+                hay.notify_all();
+                match sitio {
+                    Ok(s) => t.completar(&tabla, s),
+                    Err(k) => {
+                        let mut v = vec![0; salen];
+                        t.completar(&tabla, &mut v);
+                        if let Ok(mut c) = cola.lock() {
+                            c.tardias[k] = v;
+                        }
+                    }
+                }
             }
         });
-        let mala = n > 4 && buenos.len() * 4 < n && !self.acabado;
+        let c = cola.into_inner().unwrap_or_else(|e| e.into_inner());
+        let (puestos, tardias) = (c.puestos, c.tardias);
+        (self.bit, self.ventana, self.acabado) = (c.bit, c.ventana, c.acabado);
+        let (buenos, desmesurado) = (c.buenos, c.desmesurado);
+        let total = puestos + tardias.iter().map(Vec::len).sum::<usize>();
+        if !tardias.is_empty() {
+            alargar(sal, desde + puestos, desde + total);
+            let mut p = desde + puestos;
+            for v in &tardias {
+                sal[p..p + v.len()].copy_from_slice(v);
+                p += v.len();
+            }
+        }
+        let usados = self.bit / 8 - base;
+        if usados > 0 {
+            self.razon = Some((usados, total as u64));
+        }
+        let mala = n > 4 && buenos * 4 < n && !self.acabado;
         self.malas = if mala { self.malas + 1 } else { 0 };
         if desmesurado || self.malas > 2 {
             let resto = Resto { leer: self.leer.clone(), pos: self.bit / 8, largo: self.largo };
@@ -744,6 +820,32 @@ mod tests {
         let s = leer_todo(&mut Flate::new(crate::EnMemoria::new(&c)), usize::MAX).expect("serie");
         assert!(s.len() > 6 << 20 && t.starts_with(&s));
         assert!(paralelo(c) == s);
+    }
+
+    /// Si la salida se dispara a mitad, las piezas que no caben en lo reservado van aparte y en su orden.
+    #[test]
+    fn tanda_que_sale_mucho_mayor_de_lo_esperado() {
+        let mut x = 1u32;
+        let mut azar = || {
+            x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+            x >> 16
+        };
+        // Se comprime a la mitad, y luego unas treinta veces.
+        let mut t: Vec<u8> = (0..10 << 20).map(|_| b'a' + (azar() & 15) as u8).collect();
+        while t.len() < 90 << 20 {
+            let i = t.len() - 100 - azar() as usize % 30_000;
+            let trozo = t[i..i + 96].to_vec();
+            t.extend(trozo);
+        }
+        let c = miniz_oxide::deflate::compress_to_vec_zlib(&t, 6);
+        assert!(c.len() > 5 << 20 && c.len() < 12 << 20, "{}", c.len());
+        assert!(paralelo(c.clone()) == t);
+        // La primera tanda ya con lo que salió de otra que no se parece.
+        let mut f = abrir(c);
+        f.razon = Some((1000, 1));
+        let mut v = Vec::new();
+        let n = f.tanda(&mut v, 0);
+        assert!(n > SITIO_DE_MAS * 2 && v[..n] == t[..n]);
     }
 
     #[test]
