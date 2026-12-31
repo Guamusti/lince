@@ -87,7 +87,7 @@ fn cargar_funcion_en(doc: &Documento, o: &Objeto, nivel: usize, presupuesto: &mu
     let clase = match entero(doc, d, b"FunctionType")? {
         0 => {
             let tam: Vec<usize> = numeros(doc, d.get(b"Size")).iter().map(|&v| v.max(0.0) as usize).collect();
-            if tam.len() != dominio.len() || rango.is_empty() || tam.len() > 8 || tam.contains(&0) {
+            if tam.len() != dominio.len() || rango.is_empty() || tam.len() > TOPE_DIM || tam.contains(&0) {
                 return None;
             }
             let n = tam.iter().try_fold(rango.len(), |a, &t| a.checked_mul(t))?;
@@ -506,27 +506,53 @@ fn de_lab(c: [f64; 3], r: &[f64; 4]) -> [f32; 3] {
     de_xyz([x, y, z])
 }
 
+/// Espacios por defecto vigentes (`/DefaultGray`, `/DefaultRGB`, `/DefaultCMYK`, ISO 32000-1, 8.6.5.6).
+#[derive(Clone, Default)]
+pub struct Defectos {
+    pub gris: Option<Arc<Espacio>>,
+    pub rgb: Option<Arc<Espacio>>,
+    pub cmyk: Option<Arc<Espacio>>,
+}
+
+impl Defectos {
+    pub fn hay_alguno(&self) -> bool {
+        self.gris.is_some() || self.rgb.is_some() || self.cmyk.is_some()
+    }
+
+    pub fn sustituir(&self, n: &[u8]) -> Option<Arc<Espacio>> {
+        match n {
+            b"DeviceGray" => self.gris.clone(),
+            b"DeviceRGB" => self.rgb.clone(),
+            b"DeviceCMYK" => self.cmyk.clone(),
+            _ => None,
+        }
+    }
+}
+
 impl Espacio {
     /// Lee un espacio: un nombre de dispositivo o un array. Los nombres de recursos los resuelve quien llama.
-    pub fn cargar(doc: &Documento, o: &Objeto, nivel: usize) -> Option<Espacio> {
+    pub fn cargar(doc: &Documento, o: &Objeto, nivel: usize, defectos: &Defectos) -> Option<Arc<Espacio>> {
         if nivel > TOPE_NIVEL {
             return None;
         }
         let v = doc.resolver(o).ok()?;
         if let Some(n) = v.como_nombre() {
-            return Espacio::de_nombre(n.bytes());
+            if let Some(e) = defectos.sustituir(n.bytes()) {
+                return Some(e);
+            }
+            return Espacio::de_nombre(n.bytes()).map(Arc::new);
         }
         let a = v.como_array()?;
         let tipo = doc.resolver(a.first()?).ok()?;
         let tipo = tipo.como_nombre()?.bytes();
         let dic = |i: usize| a.get(i).and_then(|o| doc.dic(o).ok().flatten());
-        Some(match tipo {
+        Some(Arc::new(match tipo {
             b"ICCBased" => {
                 let v = dic(1)?;
                 let d = v.como_dic()?;
-                let alt = d.get(b"Alternate").and_then(|o| Espacio::cargar(doc, o, nivel + 1));
+                let alt = d.get(b"Alternate").and_then(|o| Espacio::cargar(doc, o, nivel + 1, defectos));
                 match (entero(doc, d, b"N"), alt) {
-                    (_, Some(e @ Espacio::Lab { .. })) => e,
+                    (_, Some(e)) if matches!(*e, Espacio::Lab { .. }) => return Some(e),
                     (Some(1), _) => Espacio::Gris,
                     (Some(3), _) => {
                         let perfil = doc.resolver(a.get(1)?).ok()?;
@@ -534,12 +560,12 @@ impl Espacio {
                             && let Ok(datos) = doc.decodificar_entero(f, 64 << 10)
                             && let Some(e) = perfil_rgb(&datos)
                         {
-                            return Some(e);
+                            return Some(Arc::new(e));
                         }
                         Espacio::Rgb
                     }
                     (Some(4), _) => Espacio::Cmyk,
-                    (_, Some(e)) => e,
+                    (_, Some(e)) => return Some(e),
                     _ => return None,
                 }
             }
@@ -554,7 +580,7 @@ impl Espacio {
                 }
             }
             b"Indexed" | b"I" => {
-                let base = Espacio::cargar(doc, a.get(1)?, nivel + 1)?;
+                let base = Espacio::cargar(doc, a.get(1)?, nivel + 1, defectos)?;
                 let tope = doc.numero(a.get(2)?)?.clamp(0.0, 255.0) as usize;
                 let t = doc.resolver(a.get(3)?).ok()?;
                 let bytes = match &*t {
@@ -584,24 +610,29 @@ impl Espacio {
                     o => (1, o.es_nombre(b"None")),
                 };
                 let f = cargar_funcion(doc, a.get(3)?, 0)?;
-                let alterno = Arc::new(Espacio::cargar(doc, a.get(2)?, nivel + 1)?);
+                let alterno = Espacio::cargar(doc, a.get(2)?, nivel + 1, defectos)?;
                 if n == 0 || n > TOPE_DIM || f.dominio.len() < n || f.salidas() < alterno.componentes() {
                     return None;
                 }
                 Espacio::Tintas { n, alterno, f: Arc::new(f), nada }
             }
             b"Pattern" => {
-                Espacio::Patron(a.get(1).and_then(|o| Espacio::cargar(doc, o, nivel + 1)).map(Arc::new))
+                Espacio::Patron(a.get(1).and_then(|o| Espacio::cargar(doc, o, nivel + 1, defectos)))
             }
-            otro => return Espacio::de_nombre(otro),
-        })
+            otro => {
+                if let Some(e) = defectos.sustituir(otro) {
+                    return Some(e);
+                }
+                return Espacio::de_nombre(otro).map(Arc::new);
+            }
+        }))
     }
 
     pub fn de_nombre(n: &[u8]) -> Option<Espacio> {
         Some(match n {
-            b"DeviceGray" | b"G" | b"CalGray" => Espacio::Gris,
-            b"DeviceRGB" | b"RGB" | b"CalRGB" => Espacio::Rgb,
-            b"DeviceCMYK" | b"CMYK" | b"CalCMYK" => Espacio::Cmyk,
+            b"DeviceGray" => Espacio::Gris,
+            b"DeviceRGB" => Espacio::Rgb,
+            b"DeviceCMYK" => Espacio::Cmyk,
             b"Pattern" => Espacio::Patron(None),
             _ => return None,
         })

@@ -654,14 +654,28 @@ impl<'a> Interprete<'a> {
         Ok(())
     }
 
-    /// Pone un color de un espacio de dispositivo.
+    /// Pone un color de un espacio de dispositivo (aplicando `/Default*` si los hay en `/Resources`).
     fn color(&mut self, espacio: Espacio, trazo: bool) {
         if self.sin_color {
             return;
         }
+        let def = self.defectos();
+        let sust = match espacio {
+            Espacio::Gris => def.gris,
+            Espacio::Rgb => def.rgb,
+            Espacio::Cmyk => def.cmyk,
+            _ => None,
+        };
         let c = if trazo { &mut self.estado.trazo } else { &mut self.estado.relleno };
-        let k = espacio.componentes();
         let n = &self.ops.nums;
+        if let Some(e) = sust {
+            let k = e.componentes();
+            c.rgb = e.rgb(&n[n.len().saturating_sub(k)..]);
+            c.espacio = e;
+            c.patron = None;
+            return;
+        }
+        let k = espacio.componentes();
         c.rgb = espacio.rgb(&n[n.len().saturating_sub(k)..]);
         c.patron = None;
         // Casi siempre se repite el espacio: no hace falta reservar otro.
@@ -1045,6 +1059,23 @@ impl<'a> Interprete<'a> {
             if let Some(o) = dic.get(corta).cloned() {
                 dic.poner(Nombre::new(larga), o);
             }
+        }
+        // Abreviaturas de espacios de color válidas solo dentro de imágenes en línea (ISO 32000-1, tabla 94).
+        if let Some(cs) = dic.get(b"ColorSpace").cloned() {
+            let expandir = |o: &Objeto| -> Objeto {
+                match o.como_nombre().map(|n| n.bytes()) {
+                    Some(b"G") => Objeto::Nombre(Nombre::new(b"DeviceGray")),
+                    Some(b"RGB") => Objeto::Nombre(Nombre::new(b"DeviceRGB")),
+                    Some(b"CMYK") => Objeto::Nombre(Nombre::new(b"DeviceCMYK")),
+                    Some(b"I") => Objeto::Nombre(Nombre::new(b"Indexed")),
+                    _ => o.clone(),
+                }
+            };
+            let nuevo = match &cs {
+                Objeto::Array(a) => Objeto::Array(a.iter().map(expandir).collect()),
+                _ => expandir(&cs),
+            };
+            dic.poner(Nombre::new(b"ColorSpace"), nuevo);
         }
         // Sin filtros se sabe cuánto ocupa; si no, se busca `EI` entre blancos.
         let sin_filtro = !dic.contiene(b"F") && !dic.contiene(b"Filter");

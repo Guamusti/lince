@@ -11,7 +11,7 @@ use raster::{
 };
 use sintaxis::{Cabecera, Dic, Documento, Flujo, Nombre, Objeto, Ref, Resultado};
 
-use crate::color::{Espacio, booleano, cargar_funcion, entero, numeros};
+use crate::color::{Defectos, Espacio, booleano, cargar_funcion, entero, numeros};
 use crate::contenido::{Guardados, Interprete};
 use crate::estado::Estado;
 use crate::fuente::ClaveImagen;
@@ -69,6 +69,9 @@ pub struct Cache {
     /// Caché de visibilidad de propiedades `/OC` por nombre para los `/Resources` vigentes.
     pub(crate) oc_rec: Option<Arc<Objeto>>,
     pub(crate) oc_props: HashMap<Nombre, bool>,
+    /// Espacios por defecto (`/DefaultGray`, `/DefaultRGB`, `/DefaultCMYK`) de los `/Resources` vigentes.
+    def_rec: Option<Arc<Objeto>>,
+    defectos: Defectos,
 }
 
 /// Patrón, escala (potencia de dos) y color si no lleva el suyo.
@@ -173,35 +176,73 @@ impl<'a> Interprete<'a> {
         }
     }
 
-    /// Un espacio de color: de dispositivo, con nombre de recurso o escrito ahí mismo.
+    /// Espacios `/DefaultGray`, `/DefaultRGB` y `/DefaultCMYK` de los `/Resources` vigentes (ISO 32000-1, 8.6.5.6).
+    pub(crate) fn defectos(&mut self) -> Defectos {
+        let mismo = match (&self.recursos, &self.cache.def_rec) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        if !mismo {
+            self.cache.def_rec = self.recursos.clone();
+            let ninguno = Defectos::default();
+            let cargar_def = |k: &[u8]| -> Option<Arc<Espacio>> {
+                let o = self.recurso(b"ColorSpace", k)?;
+                Espacio::cargar(self.doc, &o, 0, &ninguno)
+            };
+            self.cache.defectos = Defectos {
+                gris: cargar_def(b"DefaultGray"),
+                rgb: cargar_def(b"DefaultRGB"),
+                cmyk: cargar_def(b"DefaultCMYK"),
+            };
+        }
+        self.cache.defectos.clone()
+    }
+
+    /// Un espacio de color: de dispositivo (con sustitución por defecto), con nombre de recurso o escrito ahí mismo.
     pub fn espacio_de(&mut self, o: &Objeto) -> Option<Arc<Espacio>> {
+        let defectos = self.defectos();
         if let Some(n) = o.como_nombre() {
+            if let Some(e) = defectos.sustituir(n.bytes()) {
+                return Some(e);
+            }
             if let Some(e) = Espacio::de_nombre(n.bytes()) {
                 return Some(Arc::new(e));
             }
             let r = self.recurso(b"ColorSpace", n.bytes())?;
             if let Some(n) = r.como_nombre() {
+                if let Some(e) = defectos.sustituir(n.bytes()) {
+                    return Some(e);
+                }
                 return Espacio::de_nombre(n.bytes()).map(Arc::new);
             }
             return self.espacio_de(&r);
         }
-        let Some(r) = o.como_ref() else { return Espacio::cargar(self.doc, o, 0).map(Arc::new) };
-        if let Some(e) = self.cache.espacios.get(&r) {
-            return e.clone();
+        let hay_def = defectos.hay_alguno();
+        let Some(r) = o.como_ref() else { return Espacio::cargar(self.doc, o, 0, &defectos) };
+        if !hay_def {
+            if let Some(e) = self.cache.espacios.get(&r) {
+                return e.clone();
+            }
+            let doc_cache = &self.fuentes.cache().doc;
+            if let Some(e) = doc_cache.espacio(r) {
+                self.cache.espacios.insert(r, e.clone());
+                return e;
+            }
         }
-        let doc_cache = &self.fuentes.cache().doc;
-        if let Some(e) = doc_cache.espacio(r) {
+        let e = Espacio::cargar(self.doc, o, 0, &defectos);
+        if !hay_def {
+            self.fuentes.cache().doc.guardar_espacio(r, e.clone());
             self.cache.espacios.insert(r, e.clone());
-            return e;
         }
-        let e = Espacio::cargar(self.doc, o, 0).map(Arc::new);
-        doc_cache.guardar_espacio(r, e.clone());
-        self.cache.espacios.insert(r, e.clone());
         e
     }
 
     fn sombreado(&mut self, o: &Objeto) -> Option<Arc<Sombreado>> {
-        if let Some(r) = o.como_ref() {
+        let hay_def = self.defectos().hay_alguno();
+        if !hay_def
+            && let Some(r) = o.como_ref()
+        {
             if let Some(s) = self.cache.sombreados.get(&r) {
                 return s.clone();
             }
@@ -211,7 +252,7 @@ impl<'a> Interprete<'a> {
             }
         }
         let (doc, reparto) = (self.doc, self.reparto);
-        let mut cs_ajeno = false;
+        let mut cs_ajeno = hay_def;
         let s = Sombreado::cargar(
             doc,
             o,
@@ -1160,8 +1201,9 @@ impl<'a> Interprete<'a> {
             });
             Textura { niveles: n.collect() }
         };
+        let hay_def = self.defectos().hay_alguno();
         let cs_propio = alfa.is_some()
-            || cs.is_none_or(|o| o.como_nombre().is_none_or(|n| Espacio::de_nombre(n.bytes()).is_some()));
+            || (!hay_def && cs.is_none_or(|o| o.como_nombre().is_none_or(|n| Espacio::de_nombre(n.bytes()).is_some())));
         let cacheable_doc = datos.is_none() && cs_propio;
         let repetida_img = clave.is_some_and(|r| {
             !self.cache.vistas_img.insert(r)
@@ -1189,7 +1231,7 @@ impl<'a> Interprete<'a> {
         // Entera si es pequeña; si no (>= 512 Kpx), a unos dos texeles por píxel (y cacheable si se repite).
         let entre = |n: usize, p: f64| if w * h >= 1 << 19 { ((n as f64 / (2.0 * p)) as usize).max(1) } else { 1 };
         let entre = (entre(w, pu), entre(h, pv));
-        let clave_img = clave.map(|r| (r, alfa, red, entre.0, entre.1));
+        let clave_img = clave.filter(|_| !hay_def || alfa.is_some()).map(|r| (r, alfa, red, entre.0, entre.1));
         let t = match clave_img.and_then(|k| self.cache.imagenes.get(&k)) {
             Some(t) => t.clone(),
             None => {
