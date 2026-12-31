@@ -26,6 +26,11 @@ impl<O: Origen> Bytes<O> {
         self.i += 1;
         Ok(Some(self.b[self.i - 1]))
     }
+
+    /// Bytes ya leídos del origen pero aún no consumidos.
+    pub fn sobrante(&self) -> &[u8] {
+        &self.b[self.i..self.n]
+    }
 }
 
 /// Un filtro que produce su salida a golpes de pocos bytes.
@@ -67,6 +72,12 @@ impl<G: Golpe> Origen for PorGolpes<G> {
 
 pub struct Hex<O: Origen>(pub Bytes<O>);
 
+impl<O: Origen> Hex<O> {
+    pub fn sobrante(&self) -> Vec<u8> {
+        self.0.sobrante().to_vec()
+    }
+}
+
 impl<O: Origen> Golpe for Hex<O> {
     fn golpe(&mut self, sal: &mut Vec<u8>) -> Result<bool, ErrorFiltro> {
         let mut alto = None;
@@ -96,6 +107,12 @@ impl<O: Origen> Golpe for Hex<O> {
 
 pub struct A85<O: Origen>(pub Bytes<O>);
 
+impl<O: Origen> A85<O> {
+    pub fn sobrante(&self) -> Vec<u8> {
+        self.0.sobrante().to_vec()
+    }
+}
+
 impl<O: Origen> Golpe for A85<O> {
     fn golpe(&mut self, sal: &mut Vec<u8>) -> Result<bool, ErrorFiltro> {
         let (mut v, mut n) = (0u32, 0);
@@ -113,7 +130,17 @@ impl<O: Origen> Golpe for A85<O> {
                         return Ok(true);
                     }
                 }
-                None | Some(b'~') => {
+                None => {
+                    if n > 1 {
+                        for _ in n..5 {
+                            v = v.wrapping_mul(85).wrapping_add(84);
+                        }
+                        sal.extend(&v.to_be_bytes()[..n - 1]);
+                    }
+                    return Ok(false);
+                }
+                Some(b'~') => {
+                    let _ = self.0.uno()?; // consumir el `>` de `~>` si está
                     if n > 1 {
                         for _ in n..5 {
                             v = v.wrapping_mul(85).wrapping_add(84);
@@ -129,6 +156,12 @@ impl<O: Origen> Golpe for A85<O> {
 }
 
 pub struct Tiradas<O: Origen>(pub Bytes<O>);
+
+impl<O: Origen> Tiradas<O> {
+    pub fn sobrante(&self) -> Vec<u8> {
+        self.0.sobrante().to_vec()
+    }
+}
 
 impl<O: Origen> Golpe for Tiradas<O> {
     fn golpe(&mut self, sal: &mut Vec<u8>) -> Result<bool, ErrorFiltro> {
@@ -186,6 +219,16 @@ impl<O: Origen> Lzw<O> {
             c = p;
         }
         sal[ini]
+    }
+
+    pub fn sobrante(&self) -> Vec<u8> {
+        let n_bytes = (self.hay / 8) as usize;
+        let mut sal = Vec::with_capacity(n_bytes + self.o.sobrante().len());
+        for j in (0..n_bytes).rev() {
+            sal.push(((self.acum >> (j * 8)) & 0xff) as u8);
+        }
+        sal.extend_from_slice(self.o.sobrante());
+        sal
     }
 }
 

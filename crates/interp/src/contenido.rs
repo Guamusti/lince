@@ -4,11 +4,14 @@ use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
-use filtros::{ErrorFiltro, FlateParalelo, Origen, Propio, leer_todo};
+use filtros::{
+    A85, Bytes, ErrorFiltro, Fax, FlateParalelo, Golpe, Hex, Lzw, Origen, Parametros, ParametrosFax, Predictor, Propio,
+    Tiradas, inflar_con_sobrante, leer_todo,
+};
 use raster::{
     Caja, Extra, Matriz, Mezcla, Op, Pluma, Punto, Regla, Remate, Reparto, Taller, Tinta, Trayecto, Union, trazar,
 };
-use sintaxis::{Dic, Documento, Flujo, Lector, Lexer, Nombre, Objeto, Pagina, Parser, Ref, Resultado, Token};
+use sintaxis::{ComoOrigen, Dic, Documento, Flujo, Lector, Lexer, Nombre, Objeto, Pagina, Parser, Ref, Resultado, Token};
 
 use crate::capas::Ocultos;
 use crate::color::Espacio;
@@ -985,15 +988,19 @@ impl<'a> Interprete<'a> {
                     b"false" => self.ops.poner(Objeto::Bool(false)),
                     b"null" => self.ops.poner(Objeto::Nulo),
                     b"BI" => {
-                        let Ok(Some((f, datos))) = self.leer_en_linea(&mut p) else { break };
+                        let Ok(Some((f, datos, ya_decodificado))) = self.leer_en_linea(&mut p) else { break };
                         if !self.oculta {
-                            match self.doc.filtrar(Box::new(Propio::new(datos)), &f.dic) {
-                                Ok(mut o) => {
-                                    let v = leer_todo(&mut o, TOPE_EN_LINEA).unwrap_or_default();
-                                    self.imagen(&f, None, Some(v))?;
-                                }
-                                Err(_) => {
-                                    self.avisos.insert("imagen en línea que no se puede leer");
+                            if ya_decodificado {
+                                self.imagen(&f, None, Some(datos))?;
+                            } else {
+                                match self.doc.filtrar(Box::new(Propio::new(datos)), &f.dic) {
+                                    Ok(mut o) => {
+                                        let v = leer_todo(&mut o, TOPE_EN_LINEA).unwrap_or_default();
+                                        self.imagen(&f, None, Some(v))?;
+                                    }
+                                    Err(_) => {
+                                        self.avisos.insert("imagen en línea que no se puede leer");
+                                    }
                                 }
                             }
                         }
@@ -1024,8 +1031,9 @@ impl<'a> Interprete<'a> {
         Ok(p.lexer.lector)
     }
 
-    /// Una imagen en línea: su diccionario y sus datos crudos.
-    fn leer_en_linea<O: Origen>(&mut self, p: &mut Parser<O>) -> Resultado<Option<(Flujo, Vec<u8>)>> {
+    /// Una imagen en línea: su diccionario, sus datos (ya decodificados si el filtro externo se pudo
+    /// consumir en streaming) y si queda algún filtro pendiente por aplicar.
+    fn leer_en_linea<O: Origen>(&mut self, p: &mut Parser<O>) -> Resultado<Option<(Flujo, Vec<u8>, bool)>> {
         let mut dic = Dic::default();
         let mut clave: Option<Nombre> = None;
         loop {
@@ -1077,23 +1085,185 @@ impl<'a> Interprete<'a> {
             };
             dic.poner(Nombre::new(b"ColorSpace"), nuevo);
         }
-        // Sin filtros se sabe cuánto ocupa; si no, se busca `EI` entre blancos.
-        let sin_filtro = !dic.contiene(b"F") && !dic.contiene(b"Filter");
-        let mut exacto = 0;
-        if sin_filtro {
-            let cs = if imagen::es_mascara(self.doc, &dic) { None } else { dic.get(b"CS").or_else(|| dic.get(b"ColorSpace")) };
-            let e = cs.cloned().and_then(|o| self.espacio_de(&o));
-            exacto = imagen::Imagen::new(self.doc, &dic, e, None).map_or(0, |i| i.por_fila() * i.alto).min(TOPE_EN_LINEA);
-        }
-        let fax_g4 = dic.get(b"Filter").is_some_and(|o| o.es_nombre(b"CCF") || o.es_nombre(b"CCITTFaxDecode"))
-            && dic.get(b"DecodeParms").and_then(Objeto::como_dic).and_then(|d| d.get(b"K")).and_then(Objeto::como_entero)
-                .is_some_and(|k| k < 0);
+
+        // Lista de filtros y sus parámetros (ISO 32000-1, 8.9.7).
+        let filtros: Vec<Objeto> = match dic.get(b"Filter").and_then(|o| self.doc.resolver(o).ok()) {
+            None => vec![],
+            Some(v) => match &*v {
+                Objeto::Nulo => vec![],
+                Objeto::Nombre(_) => vec![(*v).clone()],
+                Objeto::Array(a) => a.clone(),
+                _ => vec![],
+            },
+        };
+        let parms: Vec<Option<Objeto>> = match dic.get(b"DecodeParms").and_then(|o| self.doc.resolver(o).ok()) {
+            Some(v) => match &*v {
+                Objeto::Array(a) => a.iter().cloned().map(Some).collect(),
+                _ => vec![Some((*v).clone())],
+            },
+            None => vec![],
+        };
+
+        let cs = if imagen::es_mascara(self.doc, &dic) { None } else { dic.get(b"ColorSpace") };
+        let e = cs.cloned().and_then(|o| self.espacio_de(&o));
+        let info_img = imagen::Imagen::new(self.doc, &dic, e, None);
+        let exacto = info_img.as_ref().map_or(0, |i| i.por_fila().saturating_mul(i.alto)).min(TOPE_EN_LINEA);
+
         let lx = &mut p.lexer.lector;
-        lx.siguiente()?;
+        lx.siguiente()?; // blanco obligatorio tras `ID`
+
+        // Sin filtros: sabemos exactamente cuántos bytes ocupa la imagen cruda.
+        if filtros.is_empty() {
+            let mut v = vec![0u8; exacto];
+            let leidos = lx.leer_exacto(&mut v)?;
+            v.truncate(leidos);
+            if leidos < exacto {
+                return Ok(None);
+            }
+            consumir_ei(lx, 64)?;
+            return Ok(Some((Flujo { dic, inicio: 0, objeto: None }, v, true)));
+        }
+
+        // Con filtros autodelimitados (Flate, CCITT, Hex, A85, RL, LZW): decodificamos en streaming
+        // directamente desde `lx` hasta el final real del filtro, devolviendo el sobrante a `lx`.
+        // Así cualquier ` EI ` dentro de los datos comprimidos se ignora en tiempo O(N).
+        let primero = filtros[0].como_nombre().map(|n| n.bytes().to_vec());
+        let dp0 = parms.first().and_then(|o| o.as_ref()).and_then(|o| self.doc.resolver(o).ok());
+        let dp0 = dp0.as_deref().and_then(Objeto::como_dic);
+        let ent = |k: &[u8], def: i64| {
+            dp0.and_then(|d| d.get(k))
+                .and_then(|o| self.doc.resolver(o).ok())
+                .and_then(|v| v.como_entero())
+                .unwrap_or(def)
+        };
+        let si = |k: &[u8]| {
+            dp0.and_then(|d| d.get(k))
+                .and_then(|o| self.doc.resolver(o).ok())
+                .is_some_and(|v| matches!(*v, Objeto::Bool(true)))
+        };
+
+        let consumir_golpe = |g: &mut dyn Golpe, tope: usize| -> Result<Vec<u8>, ErrorFiltro> {
+            let mut sal = Vec::new();
+            while g.golpe(&mut sal)? {
+                if sal.len() > tope {
+                    return Err(ErrorFiltro(format!("el stream pasa del tope de {tope} bytes")));
+                }
+            }
+            Ok(sal)
+        };
+
+        let streamed: Option<(Vec<u8>, Vec<u8>, usize)> = match primero.as_deref() {
+            Some(b"FlateDecode" | b"Fl") => match inflar_con_sobrante(ComoOrigen(lx), TOPE_EN_LINEA) {
+                Ok((mut sal, sob)) => {
+                    let pred = Parametros {
+                        predictor: ent(b"Predictor", 1),
+                        colores: ent(b"Colors", 1).clamp(1, 1 << 16) as usize,
+                        bits: ent(b"BitsPerComponent", 8).clamp(0, 64) as usize,
+                        columnas: ent(b"Columns", 1).clamp(1, 1 << 30) as usize,
+                    };
+                    if pred.predictor > 1 {
+                        let tmp = std::mem::take(&mut sal);
+                        if let Ok(mut pr) = Predictor::new(Propio::new(tmp), pred) {
+                            sal = leer_todo(&mut pr, TOPE_EN_LINEA).unwrap_or_default();
+                        }
+                    }
+                    Some((sal, sob, 64))
+                }
+                Err(_) => return Ok(None),
+            },
+            Some(b"CCITTFaxDecode" | b"CCF") => {
+                let (w_img, h_img) = info_img.as_ref().map_or((1728, 0), |i| (i.ancho, i.alto));
+                let filas_dp = ent(b"Rows", 0).max(0) as usize;
+                let cols_dp = dp0
+                    .and_then(|d| d.get(b"Columns"))
+                    .and_then(|o| self.doc.resolver(o).ok())
+                    .and_then(|v| v.como_entero());
+                let mut fax = Fax::new(
+                    ComoOrigen(lx),
+                    ParametrosFax {
+                        k: ent(b"K", 0),
+                        columnas: cols_dp.unwrap_or(w_img as i64).clamp(1, 1 << 20) as usize,
+                        filas: if filas_dp > 0 { filas_dp } else { h_img },
+                        negro_es_uno: si(b"BlackIs1"),
+                        alinear: si(b"EncodedByteAlign"),
+                    },
+                );
+                match consumir_golpe(&mut fax, TOPE_EN_LINEA) {
+                    Ok(sal) => {
+                        let sob = fax.sobrante().unwrap_or_default();
+                        Some((sal, sob, 64))
+                    }
+                    Err(_) => return Ok(None),
+                }
+            }
+            Some(b"ASCIIHexDecode" | b"AHx") => {
+                let mut h = Hex(Bytes::new(ComoOrigen(lx)));
+                match consumir_golpe(&mut h, TOPE_EN_LINEA) {
+                    Ok(sal) => Some((sal, h.sobrante(), 64)),
+                    Err(_) => return Ok(None),
+                }
+            }
+            Some(b"ASCII85Decode" | b"A85") => {
+                let mut a = A85(Bytes::new(ComoOrigen(lx)));
+                match consumir_golpe(&mut a, TOPE_EN_LINEA) {
+                    Ok(sal) => Some((sal, a.sobrante(), 64)),
+                    Err(_) => return Ok(None),
+                }
+            }
+            Some(b"RunLengthDecode" | b"RL") => {
+                let mut r = Tiradas(Bytes::new(ComoOrigen(lx)));
+                match consumir_golpe(&mut r, TOPE_EN_LINEA) {
+                    Ok(sal) => Some((sal, r.sobrante(), 64)),
+                    Err(_) => return Ok(None),
+                }
+            }
+            Some(b"LZWDecode" | b"LZW") => {
+                let mut l = Lzw::new(ComoOrigen(lx), ent(b"EarlyChange", 1) != 0);
+                match consumir_golpe(&mut l, TOPE_EN_LINEA) {
+                    Ok(mut sal) => {
+                        let sob = l.sobrante();
+                        let pred = Parametros {
+                            predictor: ent(b"Predictor", 1),
+                            colores: ent(b"Colors", 1).clamp(1, 1 << 16) as usize,
+                            bits: ent(b"BitsPerComponent", 8).clamp(0, 64) as usize,
+                            columnas: ent(b"Columns", 1).clamp(1, 1 << 30) as usize,
+                        };
+                        if pred.predictor > 1 {
+                            let tmp = std::mem::take(&mut sal);
+                            if let Ok(mut pr) = Predictor::new(Propio::new(tmp), pred) {
+                                sal = leer_todo(&mut pr, TOPE_EN_LINEA).unwrap_or_default();
+                            }
+                        }
+                        Some((sal, sob, 64))
+                    }
+                    Err(_) => return Ok(None),
+                }
+            }
+            _ => None,
+        };
+
+        if let Some((datos, sobrante, max_salto)) = streamed {
+            lx.devolver(&sobrante);
+            consumir_ei(lx, max_salto)?;
+            if filtros.len() <= 1 {
+                return Ok(Some((Flujo { dic, inicio: 0, objeto: None }, datos, true)));
+            }
+            // Quedan filtros interiores en la cadena: se aplicarán sobre `datos`.
+            let resto_f: Vec<Objeto> = filtros.into_iter().skip(1).collect();
+            dic.poner(Nombre::new(b"Filter"), Objeto::Array(resto_f));
+            let resto_dp: Vec<Objeto> = parms.into_iter().skip(1).map(|o| o.unwrap_or(Objeto::Nulo)).collect();
+            if !resto_dp.is_empty() {
+                dic.poner(Nombre::new(b"DecodeParms"), Objeto::Array(resto_dp));
+            }
+            return Ok(Some((Flujo { dic, inicio: 0, objeto: None }, datos, false)));
+        }
+
+        // Respaldo (p. ej. DCTDecode en línea): leer hasta `EI` delimitado (en JPEG, saltando marcadores hasta EOI).
         let mut v = Vec::new();
-        while v.len() < exacto {
-            let Some(c) = lx.siguiente()? else { return Ok(None) };
-            v.push(c);
+        if matches!(primero.as_deref(), Some(b"DCTDecode" | b"DCT")) {
+            leer_jpeg_en_linea(lx, &mut v)?;
+            consumir_ei(lx, 64)?;
+            return Ok(Some((Flujo { dic, inicio: 0, objeto: None }, v, false)));
         }
         loop {
             let Some(c) = lx.siguiente()? else { return Ok(None) };
@@ -1101,12 +1271,9 @@ impl<'a> Interprete<'a> {
                 return Ok(None);
             }
             let previo = v.last().copied().unwrap_or(b' ');
-            if c == b'E'
-                && lx.mirar()? == Some(b'I')
-                && (es_blanco(previo) || v.len() == exacto || (fax_g4 && fin_fax_g4(&v)))
-            {
+            if c == b'E' && lx.mirar()? == Some(b'I') && es_blanco(previo) {
                 lx.avanzar();
-                if lx.mirar()?.is_none_or(es_blanco) {
+                if lx.mirar()?.is_none_or(|b| !es_regular(b)) {
                     break;
                 }
                 v.extend(b"EI");
@@ -1114,7 +1281,7 @@ impl<'a> Interprete<'a> {
             }
             v.push(c);
         }
-        Ok(Some((Flujo { dic, inicio: 0, objeto: None }, v)))
+        Ok(Some((Flujo { dic, inicio: 0, objeto: None }, v, false)))
     }
 
     /// Ruta rápida: ejecuta directamente de la ventana del lector los operadores cuyos operandos son
@@ -1417,13 +1584,55 @@ pub fn numero(v: &[u8]) -> Option<(f64, usize)> {
     Some((if neg { -x } else { x }, i))
 }
 
-/// Algunas imágenes CCITT G4 no dejan un blanco antes de EI. Exigir el fin
-/// de bloque (dos códigos EOL de 12 bits) y solo el relleno hasta el byte.
-fn fin_fax_g4(datos: &[u8]) -> bool {
-    let n = datos.len().min(4);
-    let cola = datos[datos.len() - n..].iter().fold(0u32, |v, &b| (v << 8) | u32::from(b));
-    let ceros = cola.trailing_zeros();
-    ceros < 8 && n * 8 >= 24 + ceros as usize && (cola >> ceros) & 0xff_ffff == 0x001001
+/// Salta blancos y posible relleno corto de cierre hasta consumir `EI` tras una imagen en línea.
+fn consumir_ei<O: Origen>(lx: &mut Lector<O>, max_salto: usize) -> Resultado<()> {
+    let mut saltados = 0usize;
+    while saltados <= max_salto {
+        let Some(c) = lx.siguiente()? else { return Ok(()) };
+        if c == b'E' && lx.mirar()? == Some(b'I') {
+            lx.avanzar();
+            if lx.mirar()?.is_none_or(|b| !es_regular(b)) {
+                return Ok(());
+            }
+        } else if !es_blanco(c) {
+            saltados += 1;
+        }
+    }
+    Ok(())
+}
+
+/// Lee un flujo JPEG en línea desde SOI (`FF D8`) hasta EOI (`FF D9`), saltando longitudes de segmento.
+fn leer_jpeg_en_linea<O: Origen>(lx: &mut Lector<O>, v: &mut Vec<u8>) -> Resultado<()> {
+    while v.len() < TOPE_EN_LINEA {
+        let Some(b) = lx.siguiente()? else { break };
+        v.push(b);
+        if b != 0xff {
+            continue;
+        }
+        let m = loop {
+            let Some(x) = lx.siguiente()? else { return Ok(()) };
+            v.push(x);
+            if x != 0xff {
+                break x;
+            }
+        };
+        if m == 0x00 || (0xd0..=0xd7).contains(&m) || m == 0xd8 || m == 0x01 {
+            continue;
+        }
+        if m == 0xd9 {
+            return Ok(());
+        }
+        let (Some(hi), Some(lo)) = (lx.siguiente()?, lx.siguiente()?) else { return Ok(()) };
+        v.push(hi);
+        v.push(lo);
+        let len = u16::from_be_bytes([hi, lo]) as usize;
+        if len >= 2 {
+            let mut resto = vec![0u8; (len - 2).min(TOPE_EN_LINEA.saturating_sub(v.len()))];
+            let k = lx.leer_exacto(&mut resto)?;
+            v.extend_from_slice(&resto[..k]);
+        }
+    }
+    Ok(())
 }
 
 /// Qué se dibuja de una página. Por defecto, lo que se ve al abrirla.

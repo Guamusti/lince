@@ -40,6 +40,67 @@ pub fn inflar(datos: &[u8], tope: usize) -> Result<Vec<u8>, ErrorFiltro> {
     Ok(sal)
 }
 
+fn adler32(datos: &[u8]) -> u32 {
+    let (mut s1, mut s2) = (1u32, 0u32);
+    for trozo in datos.chunks(5552) {
+        for &b in trozo {
+            s1 += b as u32;
+            s2 += s1;
+        }
+        s1 %= 65521;
+        s2 %= 65521;
+    }
+    (s2 << 16) | s1
+}
+
+/// Descomprime un flujo zlib en streaming desde `o` hasta su bloque final, devolviendo
+/// `(datos_descomprimidos, bytes_leidos_de_mas)` para que un lector de imágenes en línea
+/// pueda continuar justo en el byte posterior al flujo sin buscar `EI` en los datos.
+pub fn inflar_con_sobrante<O: Origen>(o: O, tope: usize) -> Result<(Vec<u8>, Vec<u8>), ErrorFiltro> {
+    let mut f = Flate::new(o);
+    let mut sal = Vec::new();
+    let mut buf = [0u8; 32 << 10];
+    loop {
+        let n = f.leer(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        if sal.len() + n > tope {
+            return Err(ErrorFiltro(format!("el stream pasa del tope de {tope} bytes")));
+        }
+        sal.extend_from_slice(&buf[..n]);
+    }
+    let mut fin = f.inf.bit(f.pos).div_ceil(8).min(f.e.len());
+    // Asegurar hasta 4 bytes por delante para comprobar el cierre Adler-32 de RFC 1950.
+    while f.e.len().saturating_sub(fin) < 4 && !f.todo {
+        let prev = f.e.len();
+        f.e.resize(prev + 4, 0);
+        match f.origen.leer(&mut f.e[prev..]) {
+            Ok(0) | Err(_) => {
+                f.e.truncate(prev);
+                f.todo = true;
+            }
+            Ok(k) => f.e.truncate(prev + k),
+        }
+    }
+    if f.e.len().saturating_sub(fin) >= 4 {
+        let cola = u32::from_be_bytes([f.e[fin], f.e[fin + 1], f.e[fin + 2], f.e[fin + 3]]);
+        if cola == adler32(&sal) {
+            fin += 4;
+        } else {
+            let resto = &f.e[fin..];
+            let es_ei = resto
+                .iter()
+                .position(|&b| !matches!(b, 0 | 9 | 10 | 12 | 13 | 32))
+                .is_some_and(|k| resto[k..].starts_with(b"EI"));
+            if !es_ei {
+                fin += 4;
+            }
+        }
+    }
+    Ok((sal, f.e[fin..].to_vec()))
+}
+
 /// Descomprime Flate de otro origen, trozo a trozo.
 pub struct Flate<O: Origen> {
     origen: O,

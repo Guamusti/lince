@@ -127,6 +127,18 @@ impl<O: Origen> Fax<O> {
         Ok((self.hay.saturating_sub(self.falsos) / 8) as usize)
     }
 
+    /// Bytes de entrada ya leídos del origen pero no consumidos tras terminar la decodificación.
+    pub fn sobrante(&mut self) -> Result<Vec<u8>, ErrorFiltro> {
+        let en_acum = self.terminar()?;
+        let resto = self.o.sobrante();
+        let mut sal = Vec::with_capacity(en_acum + resto.len());
+        for j in (0..en_acum).rev() {
+            sal.push(((self.acum >> (self.falsos + (j as u32) * 8)) & 0xff) as u8);
+        }
+        sal.extend_from_slice(resto);
+        Ok(sal)
+    }
+
     /// Una tirada entera: composiciones y terminación. `None` si el código no existe.
     fn tirada(&mut self, negro: bool) -> Result<Option<usize>, ErrorFiltro> {
         let mut n = 0;

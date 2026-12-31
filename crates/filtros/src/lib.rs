@@ -20,12 +20,12 @@ mod simples;
 
 pub use ccitt::{Fax, ParametrosFax};
 pub use dct::{Dct, cabecera_jpeg};
-pub use flate::{Flate, inflar};
+pub use flate::{Flate, inflar, inflar_con_sobrante};
 pub use jbig2::Jbig2;
 pub use jpx::{Jpx, ParametrosJpx, cabecera_jpx};
 pub use paralelo::{FlateParalelo, LeerEn, MINIMO as MINIMO_PARALELO, Repartir};
 pub use predictor::{Parametros, Predictor};
-pub use simples::{A85, Bytes, Hex, Lzw, PorGolpes, Tiradas};
+pub use simples::{A85, Bytes, Golpe, Hex, Lzw, PorGolpes, Tiradas};
 
 /// Lo que dice la cabecera de una imagen JPEG o JPEG 2000.
 #[derive(Clone, Copy, Debug)]

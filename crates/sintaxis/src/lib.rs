@@ -26,7 +26,7 @@ pub use documento::{Documento, Topes, Valor};
 pub use ejecutor::{Ejecutor, Secuencial};
 pub use error::{Error, Resultado};
 pub use fuente::{Fuente, FuenteMemoria, Tramo};
-pub use lector::Lector;
+pub use lector::{ComoOrigen, Lector};
 pub use lexer::{Lexer, Palabra, Token};
 pub use objeto::{Dic, Flujo, Nombre, Objeto, Ref};
 pub use paginas::Pagina;

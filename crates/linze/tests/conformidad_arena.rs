@@ -133,3 +133,62 @@ fn espacios_por_defecto_nombre_abreviado_y_funcion_muestreada_trece_entradas() {
     let img = abrir(p.terminar(cat)).dibujar(1, 30).expect("dibujar dn13");
     assert_eq!(px(&img, 15, 15), [0, 255, 0], "DeviceN con función muestreada de 13 entradas");
 }
+
+#[test]
+fn imagen_en_linea_con_ei_en_crudo_y_en_flate() {
+    // Construye un flujo zlib válido compuesto por dos bloques almacenados (sin compresión):
+    // el primero contiene " EI " (bytes 0x20, 0x45, 0x49, 0x20) y el segundo completa una imagen 4x1 RGB.
+    fn zlib_almacenado(bloques: &[&[u8]]) -> Vec<u8> {
+        let mut sal = vec![0x78, 0x01];
+        let mut s1 = 1u32;
+        let mut s2 = 0u32;
+        for (i, b) in bloques.iter().enumerate() {
+            let fin = u8::from(i + 1 == bloques.len());
+            sal.push(fin); // BTYPE=00 (almacenado)
+            let len = b.len() as u16;
+            sal.extend_from_slice(&len.to_le_bytes());
+            sal.extend_from_slice(&(!len).to_le_bytes());
+            sal.extend_from_slice(b);
+            for &byte in *b {
+                s1 = (s1 + byte as u32) % 65521;
+                s2 = (s2 + s1) % 65521;
+            }
+        }
+        sal.extend_from_slice(&((s2 << 16) | s1).to_be_bytes());
+        sal
+    }
+
+    // 1. Imagen RGB 4x1 sin filtro cuyos píxeles contienen literalmente " EI " seguido de verde.
+    let crudo: [u8; 12] = [b' ', b'E', b'I', b' ', 0, 255, 0, 255, 0, 0, 255, 0];
+    // 2. Imagen RGB 4x1 con /F /Fl cuyo primer bloque contiene " EI " y el segundo es azul puro.
+    let flate = zlib_almacenado(&[b" EI \x00\x00", &[0, 0, 255, 0, 0, 255]]);
+
+    let mut flujo = Vec::new();
+    flujo.extend_from_slice(b"q 50 0 0 100 0 0 cm BI /W 4 /H 1 /CS /RGB /BPC 8 ID ");
+    flujo.extend_from_slice(&crudo);
+    flujo.extend_from_slice(b" EI Q q 50 0 0 100 50 0 cm BI /W 4 /H 1 /CS /RGB /BPC 8 /F /Fl ID ");
+    flujo.extend_from_slice(&flate);
+    flujo.extend_from_slice(b" EI Q");
+
+    let mut p = Pdf::new();
+    let cat = p.reservar();
+    let paginas = p.reservar();
+    let pag = p.reservar();
+    let cont = p.flujo("", &flujo);
+    p.poner(
+        pag,
+        format!(
+            "<< /Type /Page /Parent {paginas} 0 R /MediaBox [0 0 100 100] /Contents {cont} 0 R >>"
+        ),
+    );
+    p.poner(paginas, format!("<< /Type /Pages /Kids [{pag} 0 R] /Count 1 >>"));
+    p.poner(cat, format!("<< /Type /Catalog /Pages {paginas} 0 R >>"));
+
+    let img = abrir(p.terminar(cat)).dibujar(1, 80).expect("dibujar BI/EI");
+    // Píxel en el 4º cuarto de la mitad izquierda (x ~ 35): [0, 255, 0]
+    let izq = px(&img, 35, 40);
+    assert!(izq[1] > 200 && izq[0] < 30 && izq[2] < 30, "mitad izquierda debe terminar el BI crudo: {izq:?}");
+    // Píxel en el 4º cuarto de la mitad derecha (x ~ 75): [0, 0, 255]
+    let der = px(&img, 75, 40);
+    assert!(der[2] > 200 && der[0] < 30 && der[1] < 30, "mitad derecha debe decodificar el Flate completo: {der:?}");
+}

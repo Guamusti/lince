@@ -127,4 +127,34 @@ impl<O: Origen> Lector<O> {
         debug_assert!(self.ini + n <= self.fin);
         self.ini += n;
     }
+
+    /// Devuelve `datos` al frente del búfer para volver a leerlos a continuación.
+    pub fn devolver(&mut self, datos: &[u8]) {
+        if datos.is_empty() {
+            return;
+        }
+        let resto = self.fin - self.ini;
+        let total = datos.len() + resto;
+        if total <= self.buf.len() {
+            self.buf.copy_within(self.ini..self.fin, datos.len());
+            self.buf[..datos.len()].copy_from_slice(datos);
+        } else {
+            let mut nuevo = vec![0u8; total.max(TAM)].into_boxed_slice();
+            nuevo[..datos.len()].copy_from_slice(datos);
+            nuevo[datos.len()..total].copy_from_slice(&self.buf[self.ini..self.fin]);
+            self.buf = nuevo;
+        }
+        self.base = (self.base + self.ini as u64).saturating_sub(datos.len() as u64);
+        self.ini = 0;
+        self.fin = total;
+    }
+}
+
+/// Adaptador para leer en streaming desde un [`Lector`] como [`Origen`] de filtros.
+pub struct ComoOrigen<'a, O: Origen>(pub &'a mut Lector<O>);
+
+impl<O: Origen> Origen for ComoOrigen<'_, O> {
+    fn leer(&mut self, buf: &mut [u8]) -> Result<usize, filtros::ErrorFiltro> {
+        self.0.leer_exacto(buf).map_err(|e| filtros::ErrorFiltro(e.to_string()))
+    }
 }
