@@ -798,13 +798,13 @@ mod tests {
         let fila: Vec<_> = (0..=u16::MAX).flat_map(|i| [i as u8, (i >> 8) as u8, (i % 251) as u8]).collect();
         for dec in [[(0.0, 1.0); 3], [(1.0, 0.0), (-0.2, 1.2), (0.25, 0.8)]] {
             let mut sal = Vec::new();
-            Calibrado8::nuevo(&espacio, &dec, 8).unwrap().convertir(&fila, &mut sal);
-            for (p, s) in fila.chunks_exact(3).zip(sal.chunks_exact(3)) {
+            Calibrado8::nuevo(&espacio, &dec, 8).expect("espacio calibrado").convertir(&fila, &mut sal);
+            for (p, s) in fila.as_chunks::<3>().0.iter().zip(sal.as_chunks::<3>().0) {
                 let v: [f64; 3] = std::array::from_fn(|i| {
                     let (a, b) = dec[i];
                     a + p[i] as f64 * (b - a) / 255.0
                 });
-                assert_eq!(s, espacio.rgb(&v).map(|x| (x * 255.0 + 0.5) as u8));
+                assert_eq!(*s, espacio.rgb(&v).map(|x| (x * 255.0 + 0.5) as u8));
             }
             assert!(Calibrado8::nuevo(&espacio, &dec, 16).is_none());
             assert!(Calibrado8::nuevo(&Espacio::Rgb, &dec, 8).is_none());
