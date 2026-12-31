@@ -161,7 +161,7 @@ fn escaneo_en_serie_con_herencia_y_cuenta_incorrecta() {
         let normal = abrir(&pdf, false);
         let serie = abrir(&pdf, false).con_topes(Topes { escaneo_desde: 0, ..Topes::default() });
         for i in [1100, 800, 42] {
-            assert_eq!(serie.pagina(i).unwrap().tamano_pt(), normal.paginas().unwrap()[i].tamano_pt());
+            assert_eq!(serie.pagina(i).expect("página en serie").tamano_pt(), normal.paginas().expect("páginas")[i].tamano_pt());
         }
     }
 }

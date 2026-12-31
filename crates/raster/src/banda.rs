@@ -2878,7 +2878,7 @@ mod pruebas_tiras {
         let mut lista = Lista::default();
         let mut tr = crate::Trayecto::new();
         tr.rectangulo(&Caja::new(0.0, -10.0, 20.0, 10.0));
-        let g = lista.geo(&tr, Regla::NoNulo).unwrap();
+        let g = lista.geo(&tr, Regla::NoNulo).expect("geometría");
         let mut px = [[0.0; 4]; 64];
         let b = Banda::new(0, 0, 8, 8, &mut px);
         // x original = x - y + f - e. En (0, 8) el borde entra una milésima.
