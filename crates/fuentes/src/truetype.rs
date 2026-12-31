@@ -398,14 +398,14 @@ mod pruebas {
         let fin = 12 + n * 16;
         let mut d = vec![0; fin + 2];
         d[4..6].copy_from_slice(&u16::MAX.to_be_bytes());
-        for (i, entrada) in d[12..fin].chunks_exact_mut(16).enumerate() {
+        for (i, entrada) in d[12..fin].as_chunks_mut::<16>().0.iter_mut().enumerate() {
             let tag = if i == 0 || i == n - 1 { *b"CFF " } else { (i as u32).to_be_bytes() };
             entrada[..4].copy_from_slice(&tag);
             entrada[8..12].copy_from_slice(&((fin + usize::from(i != 0)) as u32).to_be_bytes());
             entrada[12..].copy_from_slice(&1u32.to_be_bytes());
         }
         d[fin + 1] = 42;
-        let fuente = TrueType::abrir(d.into()).unwrap();
+        let fuente = TrueType::abrir(d.into()).expect("directorio con CFF");
         assert_eq!(fuente.tabla(b"CFF "), Some(&[42][..]));
         assert_eq!(fuente.tabla(b"otra"), None);
     }
