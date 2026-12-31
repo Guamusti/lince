@@ -66,6 +66,9 @@ pub struct Cache {
     con_fusion: HashMap<Ref, bool>,
     celdas: HashMap<ClaveCelda, Option<Arc<Celda>>>,
     forms: usize,
+    /// Caché de visibilidad de propiedades `/OC` por nombre para los `/Resources` vigentes.
+    pub(crate) oc_rec: Option<Arc<Objeto>>,
+    pub(crate) oc_props: HashMap<Nombre, bool>,
 }
 
 /// Patrón, escala (potencia de dos) y color si no lleva el suyo.
@@ -575,6 +578,9 @@ impl<'a> Interprete<'a> {
     }
 
     pub fn formulario(&mut self, f: &Flujo, clave: Option<Ref>) -> Resultado<()> {
+        if self.oculto(&f.dic) {
+            return Ok(());
+        }
         let doc = self.doc;
         let ctm = self.estado.ctm.tras(&matriz(doc, &f.dic));
         let bbox = caja(doc, &f.dic).unwrap_or(Caja::TODO);

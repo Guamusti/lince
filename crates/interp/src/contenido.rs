@@ -750,7 +750,28 @@ impl<'a> Interprete<'a> {
         let oculta = match &self.ops.objs[..] {
             [Objeto::Nombre(t), o] if t.es(b"OC") => match o {
                 Objeto::Nombre(n) => {
-                    self.recurso(b"Properties", n.bytes()).is_some_and(|o| self.ocultos.oculta(self.doc, &o))
+                    let mismo_rec = match (&self.recursos, &self.cache.oc_rec) {
+                        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                        (None, None) => true,
+                        _ => false,
+                    };
+                    if !mismo_rec {
+                        self.cache.oc_rec = self.recursos.clone();
+                        self.cache.oc_props.clear();
+                    }
+                    if let Some(&v) = self.cache.oc_props.get(n) {
+                        self.mirar_ajenos();
+                        v
+                    } else {
+                        let nombre = n.clone();
+                        let v = self
+                            .recurso(b"Properties", nombre.bytes())
+                            .is_some_and(|o| self.ocultos.oculta(self.doc, &o));
+                        if self.cache.oc_props.len() < 4096 {
+                            self.cache.oc_props.insert(nombre, v);
+                        }
+                        v
+                    }
                 }
                 o => self.ocultos.oculta(self.doc, o),
             },
@@ -1425,7 +1446,7 @@ pub fn dibujar_pagina<const N: usize>(
             it.grabado = false;
         }
         it.estado = Estado::new(base, Caja::new(0.0, 0.0, ancho as f64, alto as f64));
-        it.recursos = None;
+        it.recursos = pagina.recursos.clone();
         it.anotaciones(d, pagina.giro, opciones.sin_campos)?;
         it.cerrar_pila(0)?;
     }
