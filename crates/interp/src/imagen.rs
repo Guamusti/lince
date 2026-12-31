@@ -794,11 +794,14 @@ impl Imagen {
             }
             let sigue = y0 + n < self.alto && !fin;
             let resto = if sigue { hay - n * por } else { 0 };
-            if otro.len() < resto {
-                otro.resize(resto, 0);
-            }
-            otro[..resto].copy_from_slice(&actual[n * por..][..resto]);
+            // Mientras se reduce un bloque se lee el siguiente en otro búfer, salvo si leer ya ocupa todos los hilos.
             let a_la_vez = sigue && !o.reparte();
+            if a_la_vez {
+                if otro.len() < resto {
+                    otro.resize(resto, 0);
+                }
+                otro[..resto].copy_from_slice(&actual[n * por..][..resto]);
+            }
             let leido = Mutex::new((&mut o, &mut otro, (0, true)));
             let parte = (n / 32).clamp(8, 64);
             let partes = n.div_ceil(parte);
@@ -861,8 +864,13 @@ impl Imagen {
                 break;
             }
             let Ok((o, b, r)) = leido.into_inner() else { break };
-            (hay, fin) = if a_la_vez { r } else { lee(o, b, resto) };
-            std::mem::swap(&mut actual, &mut otro);
+            if a_la_vez {
+                (hay, fin) = r;
+                std::mem::swap(&mut actual, b);
+            } else {
+                actual.copy_within(n * por..n * por + resto, 0);
+                (hay, fin) = lee(o, &mut actual, resto);
+            }
             y0 += n;
         }
         if suma.iter().any(Mutex::is_poisoned) {
@@ -937,11 +945,14 @@ impl Imagen {
             }
             let sigue = y0 + n < self.alto && !fin;
             let resto = if sigue { hay - n * por } else { 0 };
-            if otro.len() < resto {
-                otro.resize(resto, 0);
-            }
-            otro[..resto].copy_from_slice(&actual[n * por..][..resto]);
+            // Mientras se reduce un bloque se lee el siguiente en otro búfer, salvo si leer ya ocupa todos los hilos.
             let a_la_vez = sigue && !o.reparte();
+            if a_la_vez {
+                if otro.len() < resto {
+                    otro.resize(resto, 0);
+                }
+                otro[..resto].copy_from_slice(&actual[n * por..][..resto]);
+            }
             let leido = Mutex::new((&mut o, &mut otro, (0, true)));
             let parte = (n / 32).clamp(8, 64);
             let partes = n.div_ceil(parte);
@@ -1008,8 +1019,13 @@ impl Imagen {
                 break;
             }
             let Ok((o, b, r)) = leido.into_inner() else { break };
-            (hay, fin) = if a_la_vez { r } else { lee(o, b, resto) };
-            std::mem::swap(&mut actual, &mut otro);
+            if a_la_vez {
+                (hay, fin) = r;
+                std::mem::swap(&mut actual, b);
+            } else {
+                actual.copy_within(n * por..n * por + resto, 0);
+                (hay, fin) = lee(o, &mut actual, resto);
+            }
             y0 += n;
         }
         if suma.iter().any(Mutex::is_poisoned) {
@@ -1079,11 +1095,14 @@ impl Imagen {
             }
             let sigue = y0 + n < self.alto && !fin;
             let resto = if sigue { hay - n * por } else { 0 };
-            if otro.len() < resto {
-                otro.resize(resto, 0);
-            }
-            otro[..resto].copy_from_slice(&actual[n * por..][..resto]);
+            // Mientras se reduce un bloque se lee el siguiente en otro búfer, salvo si leer ya ocupa todos los hilos.
             let a_la_vez = sigue && !o.reparte();
+            if a_la_vez {
+                if otro.len() < resto {
+                    otro.resize(resto, 0);
+                }
+                otro[..resto].copy_from_slice(&actual[n * por..][..resto]);
+            }
             let leido = Mutex::new((&mut o, &mut otro, (0, true)));
             let parte = (n / 32).clamp(8, 64);
             let partes = n.div_ceil(parte);
@@ -1167,8 +1186,13 @@ impl Imagen {
                 break;
             }
             let Ok((o, b, r)) = leido.into_inner() else { break };
-            (hay, fin) = if a_la_vez { r } else { lee(o, b, resto) };
-            std::mem::swap(&mut actual, &mut otro);
+            if a_la_vez {
+                (hay, fin) = r;
+                std::mem::swap(&mut actual, b);
+            } else {
+                actual.copy_within(n * por..n * por + resto, 0);
+                (hay, fin) = lee(o, &mut actual, resto);
+            }
             y0 += n;
         }
         if suma.iter().any(Mutex::is_poisoned) {
