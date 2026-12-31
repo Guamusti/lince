@@ -189,22 +189,43 @@ impl Interprete<'_> {
                 }
             }
             b"Line" | b"PolyLine" | b"Polygon" | b"Ink" => {
+                const TOPE_PUNTOS_ANOT: usize = 2_000_000;
                 self.borde(d);
-                let trazos: Vec<Vec<f64>> = match tipo {
-                    b"Line" => vec![numeros(doc, d.get(b"L"))],
-                    b"Ink" => {
-                        let Some(v) = d.get(b"InkList").and_then(|o| doc.resolver(o).ok()) else { return Ok(()) };
-                        v.como_array().unwrap_or_default().iter().map(|o| numeros(doc, Some(o))).collect()
-                    }
-                    _ => vec![numeros(doc, d.get(b"Vertices"))],
-                };
-                for v in trazos {
+                let mut total_pts = 0usize;
+                let mut anadir = |v: &[f64]| -> bool {
                     for (i, q) in v.as_chunks::<2>().0.iter().enumerate() {
+                        if total_pts >= TOPE_PUNTOS_ANOT {
+                            break;
+                        }
                         let q = p(q[0], q[1]);
                         if i == 0 { t.mover(q) } else { t.linea(q) }
+                        total_pts += 1;
                     }
                     if tipo == b"Polygon" {
                         t.cerrar();
+                    }
+                    total_pts < TOPE_PUNTOS_ANOT
+                };
+                match tipo {
+                    b"Line" => {
+                        anadir(&numeros(doc, d.get(b"L")));
+                    }
+                    b"Ink" => {
+                        let Some(v) = d.get(b"InkList").and_then(|o| doc.resolver(o).ok()) else { return Ok(()) };
+                        let mut vistas = std::collections::HashSet::new();
+                        for o in v.como_array().unwrap_or_default() {
+                            if let Some(r) = o.como_ref()
+                                && !vistas.insert(r)
+                            {
+                                continue;
+                            }
+                            if !anadir(&numeros(doc, Some(o))) {
+                                break;
+                            }
+                        }
+                    }
+                    _ => {
+                        anadir(&numeros(doc, d.get(b"Vertices")));
                     }
                 }
             }

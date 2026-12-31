@@ -1,5 +1,6 @@
 //! Lo que se pinta con recursos: formularios, grupos, máscaras suaves, imágenes, sombreados y patrones.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -24,6 +25,10 @@ use crate::textura::{Calada, Colocada, Texeles, Textura};
 const TOPE_NIVEL: usize = 1024;
 /// Formularios que se ejecutan por página, como mucho.
 const TOPE_FORMS: usize = 4_000_000;
+/// Formularios anidados a profundidad >= 4 (corta explosiones exponenciales como 10^15 o 4^12).
+const TOPE_FORMS_PROFUNDOS: usize = 100_000;
+/// Puntos generados dentro de formularios a profundidad >= 4 antes de cortar explosiones de geometría.
+const TOPE_PUNTOS_PROFUNDOS: usize = 2_000_000;
 /// Un grupo aislado que se ve a menos de estos píxeles se dibuja desde una textura…
 const LADO_TEXTURA: f64 = 256.0;
 /// Lo mismo dentro de un grupo que se compone en píxeles más finos.
@@ -41,6 +46,7 @@ const LADO_CELDA: f64 = 240.0;
 
 type Marco = (usize, usize, usize, usize);
 type MallaCache = (usize, Matriz, Marco, usize, Arc<dyn Pintor>);
+type MapaRecursos = HashMap<(usize, &'static [u8]), (Arc<Objeto>, HashMap<Vec<u8>, Objeto>)>;
 
 /// Lo ya cargado de los recursos, por objeto.
 #[derive(Default)]
@@ -66,6 +72,11 @@ pub struct Cache {
     con_fusion: HashMap<Ref, bool>,
     celdas: HashMap<ClaveCelda, Option<Arc<Celda>>>,
     forms: usize,
+    forms_profundos: usize,
+    /// Índice O(1) para subdiccionarios grandes (>= 64 claves) dentro de `/Resources`.
+    rec_mapas: RefCell<MapaRecursos>,
+    /// `/Resources` ya resueltos por `Ref` de formulario (evita clonar diccionarios enormes en cada `Do`).
+    pub(crate) form_rec: HashMap<Ref, Option<Arc<Objeto>>>,
     /// Caché de visibilidad de propiedades `/OC` por nombre para los `/Resources` vigentes.
     pub(crate) oc_rec: Option<Arc<Objeto>>,
     pub(crate) oc_props: HashMap<Nombre, bool>,
@@ -160,11 +171,29 @@ fn finura((_, _, w, h): Marco) -> usize {
 
 impl<'a> Interprete<'a> {
     /// Un recurso de la página o del formulario, por categoría y nombre, sin resolver.
-    pub fn recurso(&self, categoria: &[u8], nombre: &[u8]) -> Option<Objeto> {
+    pub fn recurso(&self, categoria: &'static [u8], nombre: &[u8]) -> Option<Objeto> {
         let r = self.recursos.as_ref()?;
         self.mirar_ajenos();
+        let clave = (Arc::as_ptr(r) as usize, categoria);
+        if let Some((_, mapa)) = self.cache.rec_mapas.borrow().get(&clave) {
+            return mapa.get(nombre).cloned();
+        }
         let c = self.doc.resolver(r.como_dic()?.get(categoria)?).ok()?;
-        c.como_dic()?.get(nombre).cloned()
+        let dic = c.como_dic()?;
+        if dic.0.len() >= 64 {
+            let mut mapa = HashMap::with_capacity(dic.0.len());
+            for (k, v) in &dic.0 {
+                mapa.insert(k.bytes().to_vec(), v.clone());
+            }
+            let res = mapa.get(nombre).cloned();
+            let mut cache = self.cache.rec_mapas.borrow_mut();
+            if cache.len() >= 32 {
+                cache.clear();
+            }
+            cache.insert(clave, (r.clone(), mapa));
+            return res;
+        }
+        dic.get(nombre).cloned()
     }
 
     /// Si se está grabando un formulario para otras páginas, apunta si usa los recursos de esta.
@@ -570,13 +599,28 @@ impl<'a> Interprete<'a> {
         Ok((d, r))
     }
 
+    /// Resuelve `/Resources` de un flujo, cacheando por `f.objeto` para no clonar diccionarios directos en cada uso.
+    pub(crate) fn recursos_de(&mut self, f: &Flujo) -> Resultado<Option<Arc<Objeto>>> {
+        let Some(o) = f.dic.get(b"Resources") else {
+            return Ok(self.recursos.clone());
+        };
+        if let Some(r) = f.objeto {
+            if let Some(ya) = self.cache.form_rec.get(&r) {
+                return Ok(ya.clone());
+            }
+            let res = Some(self.doc.resolver(o)?.compartido());
+            if self.cache.form_rec.len() < 4096 {
+                self.cache.form_rec.insert(r, res.clone());
+            }
+            return Ok(res);
+        }
+        Ok(Some(self.doc.resolver(o)?.compartido()))
+    }
+
     /// Ejecuta otro content stream con sus recursos; al volver, todo queda como estaba salvo el estado.
     #[inline(never)]
     fn anidar(&mut self, f: &Flujo) -> Resultado<()> {
-        let recursos = match f.dic.get(b"Resources") {
-            Some(o) => Some(self.doc.resolver(o)?.compartido()),
-            None => self.recursos.clone(),
-        };
+        let recursos = self.recursos_de(f)?;
         let guardado = Box::new((
             std::mem::replace(&mut self.recursos, recursos),
             std::mem::replace(&mut self.base, self.estado.ctm),
@@ -694,11 +738,17 @@ impl<'a> Interprete<'a> {
     /// Apunta que se empieza a ejecutar un objeto. `false` si ya se está dentro de él o si son demasiados.
     pub fn entrar(&mut self, clave: Option<Ref>) -> bool {
         let repetido = clave.is_some_and(|r| self.activos.contains(&r));
-        if repetido || self.nivel >= TOPE_NIVEL || self.cache.forms >= TOPE_FORMS {
+        let explotando = self.nivel >= 4
+            && (self.cache.forms_profundos >= TOPE_FORMS_PROFUNDOS
+                || self.destino.pts_totales() >= TOPE_PUNTOS_PROFUNDOS);
+        if repetido || self.nivel >= TOPE_NIVEL || self.cache.forms >= TOPE_FORMS || explotando {
             self.avisos.insert("contenidos que se contienen a sí mismos o demasiado anidados");
             return false;
         }
         self.cache.forms += 1;
+        if self.nivel >= 4 {
+            self.cache.forms_profundos += 1;
+        }
         self.activos.extend(clave);
         true
     }

@@ -23,6 +23,8 @@ pub struct Destino {
     talleres: Arc<Talleres>,
     /// Píxeles que ocupa: x0, y0, ancho, alto.
     pub marco: (usize, usize, usize, usize),
+    /// Puntos ya volcados en listas cerradas (para acotar trabajo en explosiones de Forms anidados).
+    pts_cerrados: usize,
     /// Donde se pinta lo que ya no cabe en listas. Empieza con el primer volcado, o con una tubería.
     obra: Option<Obra>,
     tope: usize,
@@ -48,6 +50,7 @@ impl Destino {
             libres: Vec::new(),
             talleres: Arc::default(),
             marco,
+            pts_cerrados: 0,
             obra: None,
             tope: TOPE_LISTA,
             celda: false,
@@ -73,11 +76,17 @@ impl Destino {
     /// Cierra la lista en curso y la pone con las ya cerradas.
     fn cerrar(&mut self) {
         if !self.lista.is_empty() {
+            self.pts_cerrados = self.pts_cerrados.saturating_add(self.lista.pts.len());
             let i = Indice::new(&self.lista, self.marco.1, self.marco.3);
             let nueva = Lista { fija: self.lista.fija, funde: self.lista.funde, golpe: self.lista.golpe, ..self.libres.pop().unwrap_or_default() };
             let l = std::mem::replace(&mut self.lista, nueva);
             self.poner(Arc::new((l, i)));
         }
+    }
+
+    /// Puntos totales acumulados en este destino (lista abierta + listas ya cerradas).
+    pub fn pts_totales(&self) -> usize {
+        self.pts_cerrados.saturating_add(self.lista.pts.len())
     }
 
     fn poner(&mut self, l: Cerrada) {

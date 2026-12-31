@@ -1034,10 +1034,7 @@ impl<'a> Interprete<'a> {
                 if pend.bbox != Caja::TODO {
                     self.recortar(&crate::objetos::cuadro(&pend.bbox, &pend.ctm), Regla::NoNulo)?;
                 }
-                let recursos = match pend.flujo.dic.get(b"Resources") {
-                    Some(o) => Some(self.doc.resolver(o)?.compartido()),
-                    None => self.recursos.clone(),
-                };
+                let recursos = self.recursos_de(&pend.flujo)?;
                 let mut g = self.cache.contenidos.abrir(self.doc, &pend.flujo, &self.fuentes.cache().doc);
                 let tam = if g.resto.is_none() {
                     (g.datos.len().saturating_sub(g.pos) + 1).min(64 << 10)
