@@ -17,7 +17,17 @@ struct Lapiz {
 impl Lapiz {
     fn mover(&mut self, dx: f64, dy: f64) {
         (self.x, self.y) = (self.x + dx, self.y + dy);
-        self.c.segs.push(Seg::Mover([self.x, self.y]));
+        // Colapsar desplazamientos consecutivos evita acumular cientos de miles de `Mover` vacíos.
+        if let Some(Seg::Mover(p)) = self.c.segs.last_mut() {
+            *p = [self.x, self.y];
+        } else {
+            self.c.segs.push(Seg::Mover([self.x, self.y]));
+        }
+    }
+    fn terminar(&mut self) {
+        if matches!(self.c.segs.last(), Some(Seg::Mover(_))) {
+            self.c.segs.pop();
+        }
     }
     fn linea(&mut self, dx: f64, dy: f64) {
         (self.x, self.y) = (self.x + dx, self.y + dy);
@@ -69,6 +79,7 @@ pub fn type2<'a>(d: &[u8], e: &'a Entorno<'a>) -> (Contorno, Option<f64>) {
         en_acento: false,
     };
     let _ = m.correr::<false>(d, 0);
+    m.l.terminar();
     (m.l.c, m.ancho)
 }
 
@@ -412,6 +423,7 @@ pub fn type1<'a>(d: &[u8], e: &'a EntornoT1<'a>) -> (Contorno, Option<f64>) {
         en_acento: false,
     };
     let _ = m.correr::<false>(d, 0);
+    m.l.terminar();
     (m.l.c, m.ancho)
 }
 

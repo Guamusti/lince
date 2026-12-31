@@ -41,6 +41,37 @@ struct ObjStm {
     objetos: Vec<(u32, usize)>,
 }
 
+/// Caché de object streams acotada en memoria para evitar que unos pocos streams inflados llenen la RAM.
+const TOPE_CACHE_OBJSTMS: usize = 128 << 20;
+
+#[derive(Default)]
+struct CacheObjStms {
+    mapa: HashMap<u32, Option<Arc<ObjStm>>>,
+    bytes: usize,
+}
+
+impl CacheObjStms {
+    fn get(&self, stm: u32) -> Option<&Option<Arc<ObjStm>>> {
+        self.mapa.get(&stm)
+    }
+
+    fn insert(&mut self, stm: u32, v: Option<Arc<ObjStm>>) {
+        let peso = v.as_ref().map_or(0, |s| s.datos.len() + s.objetos.len() * 16);
+        if peso > TOPE_CACHE_OBJSTMS {
+            // Un solo object stream que supera todo el presupuesto se usa al vuelo y se libera en seguida.
+            return;
+        }
+        if self.bytes.saturating_add(peso) > TOPE_CACHE_OBJSTMS {
+            self.mapa.clear();
+            self.bytes = 0;
+        }
+        if let Some(Some(prev)) = self.mapa.insert(stm, v) {
+            self.bytes = self.bytes.saturating_sub(prev.datos.len() + prev.objetos.len() * 16);
+        }
+        self.bytes = self.bytes.saturating_add(peso);
+    }
+}
+
 pub struct Documento {
     fuente: Arc<dyn Fuente>,
     xref: Xref,
@@ -48,7 +79,7 @@ pub struct Documento {
     reparada: OnceLock<Option<Xref>>,
     cifrado: Option<Cifrado>,
     cache: Mutex<HashMap<u32, Arc<Objeto>>>,
-    objstms: Mutex<HashMap<u32, Option<Arc<ObjStm>>>>,
+    objstms: Mutex<CacheObjStms>,
     paginas: OnceLock<Result<Vec<Pagina>, crate::Error>>,
     /// Fichas del árbol de páginas sacadas en paralelo (solo en documentos grandes): primero las de los object
     /// streams y, si no bastan, las de todos los objetos.
@@ -331,7 +362,7 @@ impl Documento {
             reparada: OnceLock::new(),
             cifrado: None,
             cache: Mutex::new(HashMap::new()),
-            objstms: Mutex::new(HashMap::new()),
+            objstms: Mutex::new(CacheObjStms::default()),
             paginas: OnceLock::new(),
             arbol: OnceLock::new(),
             arbol_entero: OnceLock::new(),
@@ -495,7 +526,7 @@ impl Documento {
     }
 
     fn objstm(&self, stm: u32) -> Resultado<Arc<ObjStm>> {
-        if let Some(s) = self.objstms.lock().map_err(|_| error!("caché envenenada"))?.get(&stm) {
+        if let Some(s) = self.objstms.lock().map_err(|_| error!("caché envenenada"))?.get(stm) {
             return s.clone().ok_or_else(|| error!("object stream {stm} no válido"));
         }
         match self.decodificar_objstm(stm) {
@@ -620,7 +651,7 @@ impl Documento {
             match &tareas[i] {
                 Tarea::Stm(stm) => {
                     // Si ya estaba decodificado se aprovecha; si no, se decodifica sin guardarlo.
-                    let ya = self.objstms.lock().ok().and_then(|c| c.get(stm).cloned());
+                    let ya = self.objstms.lock().ok().and_then(|c| c.get(*stm).cloned());
                     let s = match ya {
                         Some(Some(s)) => s,
                         Some(None) => return,

@@ -17,10 +17,12 @@ const TOPE_AREA: u64 = 1 << 28;
 /// Píxeles que se decodifican o se componen entre todos los segmentos.
 const TOPE_TRABAJO: u64 = 1 << 32;
 /// Símbolos de un diccionario, o instancias de una región de texto.
-const TOPE_SIMBOLOS: usize = 1 << 22;
+const TOPE_SIMBOLOS: usize = 1 << 20;
+const TOPE_SIMBOLOS_TOTAL: usize = 2 << 20;
 const TOPE_DATOS: usize = 1 << 28;
 
 type R<T> = Result<T, ErrorFiltro>;
+type EntradasSeg = (Vec<Rc<Mapa>>, Vec<Rc<Tabla>>);
 
 fn error<T>(s: &str) -> R<T> {
     Err(ErrorFiltro(format!("JBIG2: {s}")))
@@ -778,6 +780,8 @@ struct Lector {
     /// Alto que aún no se sabe: crece con las bandas. Con qué píxel.
     crece: Option<u8>,
     trabajo: Trabajo,
+    /// Entradas de símbolos retenidas en total entre todos los diccionarios de la página.
+    total_simbolos: usize,
 }
 
 fn leer_region(l: &mut Lee) -> R<Region> {
@@ -933,16 +937,21 @@ impl Lector {
         Ok(())
     }
 
-    fn entrada(&self, c: &Cabecera) -> (Vec<Rc<Mapa>>, Vec<Rc<Tabla>>) {
+    fn entrada(&self, c: &Cabecera) -> R<EntradasSeg> {
         let (mut s, mut t) = (vec![], vec![]);
         for r in &c.refs {
             match self.hechos.get(r) {
-                Some(Hecho::Simbolos(d)) => s.extend(d.simbolos.iter().cloned()),
+                Some(Hecho::Simbolos(d)) => {
+                    if s.len().saturating_add(d.simbolos.len()) > TOPE_SIMBOLOS {
+                        return error("demasiados símbolos heredados");
+                    }
+                    s.extend(d.simbolos.iter().cloned());
+                }
                 Some(Hecho::Tabla(x)) => t.push(x.clone()),
                 _ => {}
             }
         }
-        (s, t)
+        Ok((s, t))
     }
 
     /// Diccionario de símbolos (6.5 y 7.4.2).
@@ -953,9 +962,14 @@ impl Lector {
         let at = if huffman { vec![] } else { leer_at(l, ADAPTABLES[plantilla].len())? };
         let rat = if agrega && rplantilla == 0 { leer_at(l, 2)? } else { vec![] };
         let (exporta, nuevos) = (l.u32()? as usize, l.u32()? as usize);
-        let (mut todos, propias) = self.entrada(c);
+        let (mut todos, propias) = self.entrada(c)?;
         let entran = todos.len();
-        if nuevos > TOPE_SIMBOLOS || exporta > entran + nuevos {
+        if nuevos > TOPE_SIMBOLOS
+            || entran.saturating_add(nuevos) > TOPE_SIMBOLOS
+            || exporta > entran.saturating_add(nuevos)
+            || exporta > TOPE_SIMBOLOS
+            || self.total_simbolos.saturating_add(exporta) > TOPE_SIMBOLOS_TOTAL
+        {
             return error("diccionario con demasiados símbolos");
         }
         let mut propias = Propias(propias.iter());
@@ -1103,11 +1117,17 @@ impl Lector {
                 return error("tiradas de exportación vacías");
             }
             if si {
+                if simbolos.len().saturating_add(n) > TOPE_SIMBOLOS
+                    || self.total_simbolos.saturating_add(simbolos.len() + n) > TOPE_SIMBOLOS_TOTAL
+                {
+                    return error("demasiados símbolos exportados");
+                }
                 simbolos.extend_from_slice(&todos[i..i + n]);
             }
             i += n;
             si = !si;
         }
+        self.total_simbolos = self.total_simbolos.saturating_add(simbolos.len());
         Ok(Diccionario { simbolos, contextos: (f & 0x200 != 0).then_some((gcx, rcx)) })
     }
 
@@ -1120,7 +1140,7 @@ impl Lector {
         let hf = if huffman { l.u16()? } else { 0 };
         let rat = if refina && rplantilla == 0 { leer_at(l, 2)? } else { vec![] };
         let n = l.u32()? as usize;
-        let (simbolos, propias) = self.entrada(c);
+        let (simbolos, propias) = self.entrada(c)?;
         let t = Texto {
             w: g.w,
             h: g.h,
@@ -1307,7 +1327,13 @@ fn codigos_de_simbolo(l: &mut Lee, n: usize) -> R<Tabla> {
 
 /// Decodifica la página: filas de 1 bit, con el 0 negro como quiere PDF.
 fn decodificar(globales: &[u8], d: &[u8]) -> R<Vec<u8>> {
-    let mut l = Lector { hechos: HashMap::new(), pagina: None, crece: None, trabajo: Trabajo(TOPE_TRABAJO) };
+    let mut l = Lector {
+        hechos: HashMap::new(),
+        pagina: None,
+        crece: None,
+        trabajo: Trabajo(TOPE_TRABAJO),
+        total_simbolos: 0,
+    };
     l.segmentos(globales)?;
     // Con un segmento roto se queda lo que haya salido bien.
     let r = l.segmentos(d);

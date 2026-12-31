@@ -278,48 +278,58 @@ struct Envoltorio {
 
 impl Envoltorio {
     fn cajas(&mut self, d: &[u8]) -> R<()> {
-        let mut l = Lee(d);
-        while l.0.len() >= 8 {
-            let (n, tipo) = (l.u32()?, l.tomar(4)?);
-            let largo = match n {
-                0 => l.0.len(),
-                1 => {
-                    l.u32()?;
-                    (l.u32()? as usize).saturating_sub(16)
+        const TOPE_PROF_CAJAS: usize = 16;
+        const TOPE_CAJAS: usize = 65_536;
+        let mut pila: Vec<(&[u8], usize)> = vec![(d, 0)];
+        let mut vistas = 0usize;
+        while let Some((bloque, prof)) = pila.pop() {
+            let mut l = Lee(bloque);
+            while l.0.len() >= 8 {
+                vistas += 1;
+                if vistas > TOPE_CAJAS {
+                    return Ok(());
                 }
-                n => (n as usize).saturating_sub(8),
-            };
-            let mut c = Lee(l.tomar(largo.min(l.0.len()))?);
-            match tipo {
-                b"jp2h" => self.cajas(c.0)?,
-                b"colr" if self.espacio == 0 && c.u8()? == 1 => {
-                    c.u16()?;
-                    self.espacio = c.u32()?;
-                }
-                b"pclr" => {
-                    let (n, k) = (c.u16()? as usize, c.u8()? as usize);
-                    let bits = (0..k).map(|_| c.u8().map(|b| (b & 127) + 1)).collect::<R<Vec<_>>>()?;
-                    let mut p = vec![Vec::with_capacity(n); k];
-                    for _ in 0..n {
-                        for (s, &b) in p.iter_mut().zip(&bits) {
-                            s.push(a_8(c.n(b.div_ceil(8) as usize)?, b));
+                let (n, tipo) = (l.u32()?, l.tomar(4)?);
+                let largo = match n {
+                    0 => l.0.len(),
+                    1 => {
+                        l.u32()?;
+                        (l.u32()? as usize).saturating_sub(16)
+                    }
+                    n => (n as usize).saturating_sub(8),
+                };
+                let mut c = Lee(l.tomar(largo.min(l.0.len()))?);
+                match tipo {
+                    b"jp2h" if prof < TOPE_PROF_CAJAS => pila.push((c.0, prof + 1)),
+                    b"colr" if self.espacio == 0 && c.u8()? == 1 => {
+                        c.u16()?;
+                        self.espacio = c.u32()?;
+                    }
+                    b"pclr" => {
+                        let (n, k) = (c.u16()? as usize, c.u8()? as usize);
+                        let bits = (0..k).map(|_| c.u8().map(|b| (b & 127) + 1)).collect::<R<Vec<_>>>()?;
+                        let mut p = vec![Vec::with_capacity(n); k];
+                        for _ in 0..n {
+                            for (s, &b) in p.iter_mut().zip(&bits) {
+                                s.push(a_8(c.n(b.div_ceil(8) as usize)?, b));
+                            }
+                        }
+                        self.paleta = p;
+                    }
+                    b"cmap" => {
+                        while c.0.len() >= 4 {
+                            let (i, t, k) = (c.u16()? as usize, c.u8()?, c.u8()? as usize);
+                            self.mapa.push((i, (t == 1).then_some(k)));
                         }
                     }
-                    self.paleta = p;
-                }
-                b"cmap" => {
-                    while c.0.len() >= 4 {
-                        let (i, t, k) = (c.u16()? as usize, c.u8()?, c.u8()? as usize);
-                        self.mapa.push((i, (t == 1).then_some(k)));
+                    b"cdef" => {
+                        c.u16()?;
+                        while c.0.len() >= 6 {
+                            self.canales.push((c.u16()? as usize, c.u16()?, c.u16()?));
+                        }
                     }
+                    _ => {}
                 }
-                b"cdef" => {
-                    c.u16()?;
-                    while c.0.len() >= 6 {
-                        self.canales.push((c.u16()? as usize, c.u16()?, c.u16()?));
-                    }
-                }
-                _ => {}
             }
         }
         Ok(())

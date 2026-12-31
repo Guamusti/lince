@@ -7,6 +7,8 @@ use crate::{Dic, Lexer, Nombre, Objeto, Ref, Resultado, Token, error};
 
 /// Profundidad máxima de arrays y diccionarios anidados.
 pub const TOPE_ANIDAMIENTO: usize = 1024;
+/// Nodos máximos en un solo objeto PDF (evita explosiones de memoria con millones de elementos).
+const TOPE_NODOS: usize = 4_000_000;
 
 enum Marco {
     Array(Vec<Objeto>),
@@ -71,6 +73,7 @@ impl<O: Origen> Parser<O> {
     /// Lee un objeto que empieza por el token `t`, ya leído.
     pub fn objeto_desde(&mut self, mut t: Token) -> Resultado<Objeto> {
         let mut pila: Vec<Marco> = Vec::new();
+        let mut nodos = 0usize;
         loop {
             let valor: Objeto = match t {
                 Token::Fin => {
@@ -90,10 +93,14 @@ impl<O: Origen> Parser<O> {
                     if pila.len() >= TOPE_ANIDAMIENTO {
                         return Err(error!("objetos anidados a más de {TOPE_ANIDAMIENTO} niveles"));
                     }
+                    nodos += 1;
+                    if nodos > TOPE_NODOS {
+                        return Err(error!("objeto con más de {TOPE_NODOS} nodos"));
+                    }
                     pila.push(if t == Token::AbreArray {
                         Marco::Array(Vec::new())
                     } else {
-                        Marco::Dic(Dic(Vec::with_capacity(CAPACIDAD_DIC)), None)
+                        Marco::Dic(Dic(Vec::new()), None)
                     });
                     t = self.token()?;
                     continue;
@@ -151,7 +158,13 @@ impl<O: Origen> Parser<O> {
             };
             match pila.last_mut() {
                 None => return Ok(valor),
-                Some(m) => meter(m, valor),
+                Some(m) => {
+                    nodos += 1;
+                    if nodos > TOPE_NODOS {
+                        return Err(error!("objeto con más de {TOPE_NODOS} nodos"));
+                    }
+                    meter(m, valor);
+                }
             }
             t = self.token()?;
         }
@@ -162,7 +175,12 @@ fn meter(m: &mut Marco, v: Objeto) {
     match m {
         Marco::Array(a) => a.push(v),
         Marco::Dic(d, clave) => match clave.take() {
-            Some(k) => d.insertar(k, v),
+            Some(k) => {
+                if d.0.is_empty() {
+                    d.0.reserve(CAPACIDAD_DIC);
+                }
+                d.insertar(k, v);
+            }
             None => {
                 if let Objeto::Nombre(n) = v {
                     *clave = Some(n);
