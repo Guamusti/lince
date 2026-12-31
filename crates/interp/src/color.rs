@@ -369,17 +369,64 @@ pub fn cmyk8_a_rgb8(fila: &[u8], inv: bool, sal: &mut Vec<u8>) {
     }
 }
 
-/// De XYZ con blanco D65 a sRGB.
-fn de_xyz([x, y, z]: [f64; 3]) -> [f32; 3] {
-    let s = |v: f64| {
-        let v = v.clamp(0.0, 1.0);
-        (if v <= 0.003_130_8 { 12.92 * v } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 }) as f32
-    };
+fn curva_srgb(v: f64) -> f32 {
+    let v = v.clamp(0.0, 1.0);
+    (if v <= 0.003_130_8 { 12.92 * v } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 }) as f32
+}
+
+fn rgb_lineal([x, y, z]: [f64; 3]) -> [f64; 3] {
     [
-        s(3.240_454_2 * x - 1.537_138_5 * y - 0.498_531_4 * z),
-        s(-0.969_266 * x + 1.876_010_8 * y + 0.041_556 * z),
-        s(0.055_643_4 * x - 0.204_025_9 * y + 1.057_225_2 * z),
+        3.240_454_2 * x - 1.537_138_5 * y - 0.498_531_4 * z,
+        -0.969_266 * x + 1.876_010_8 * y + 0.041_556 * z,
+        0.055_643_4 * x - 0.204_025_9 * y + 1.057_225_2 * z,
     ]
+}
+
+/// De XYZ con blanco D65 a sRGB.
+fn de_xyz(xyz: [f64; 3]) -> [f32; 3] {
+    rgb_lineal(xyz).map(curva_srgb)
+}
+
+/// Contribuciones XYZ de cada muestra. El orden de suma y el redondeo a f32
+/// antes de elevar a gamma son los mismos que en Espacio::rgb.
+pub(crate) struct Calibrado8([[[f64; 3]; 256]; 3]);
+
+impl Calibrado8 {
+    pub fn nuevo(espacio: &Espacio, dec: &[(f64, f64)], bits: u32) -> Option<Box<Self>> {
+        let Espacio::Calibrado { gris: false, gamma, m } = espacio else { return None };
+        if bits != 8 || dec.len() != 3 {
+            return None;
+        }
+        let mut tabla = Box::new(Self([[[0.0; 3]; 256]; 3]));
+        for (i, &(a, b)) in dec.iter().enumerate() {
+            for (j, xyz) in tabla.0[i].iter_mut().enumerate() {
+                let v = (a + j as f64 * (b - a) / 255.0).clamp(0.0, 1.0) as f32;
+                let c = (v as f64).powf(gamma[i]);
+                *xyz = std::array::from_fn(|k| m[3 * i + k] * c);
+            }
+        }
+        Some(tabla)
+    }
+
+    pub fn convertir(&self, fila: &[u8], sal: &mut Vec<u8>) {
+        // La curva cuantizada es monótona. Si ambos extremos dan el mismo
+        // byte, todo el intervalo lo da. En las fronteras se evalúa la curva.
+        const N: usize = 8192;
+        let byte = |v| (curva_srgb(v) * 255.0 + 0.5) as u8;
+        static LIMITES: std::sync::LazyLock<[u8; N + 1]> = std::sync::LazyLock::new(|| {
+            std::array::from_fn(|i| (curva_srgb(i as f64 / N as f64) * 255.0 + 0.5) as u8)
+        });
+        let limites = &*LIMITES;
+        sal.resize(fila.len(), 0);
+        for (&[r, g, b], dst) in fila.as_chunks::<3>().0.iter().zip(sal.as_chunks_mut::<3>().0) {
+            let [a, b, c] = [self.0[0][r as usize], self.0[1][g as usize], self.0[2][b as usize]];
+            let xyz = std::array::from_fn(|i| a[i] + b[i] + c[i]);
+            *dst = rgb_lineal(xyz).map(|v| {
+                let i = ((v * N as f64) as usize).min(N - 1);
+                if limites[i] == limites[i + 1] { limites[i] } else { byte(v) }
+            });
+        }
+    }
 }
 
 /// Perfiles ICC RGB de matriz con curvas de potencia. El PCS de ICC es XYZ D50.
@@ -739,6 +786,29 @@ mod tests {
         let gris: Vec<f32> = (0..=50).map(|k| Espacio::Cmyk.rgb(&[0.0, 0.0, 0.0, k as f64 / 50.0])[1]).collect();
         assert!(gris.windows(2).all(|g| g[1] < g[0]));
         assert!((gris[50] * 255.0 - 31.0).abs() < 2.0);
+    }
+
+    #[test]
+    fn calibrado_de_ocho_bits_respeta_decode_y_redondeo() {
+        let espacio = Espacio::Calibrado {
+            gris: false,
+            gamma: [2.2, 1.8, 1.0],
+            m: [0.41, 0.21, 0.02, 0.36, 0.72, 0.12, 0.18, 0.07, 0.95],
+        };
+        let fila: Vec<_> = (0..=u16::MAX).flat_map(|i| [i as u8, (i >> 8) as u8, (i % 251) as u8]).collect();
+        for dec in [[(0.0, 1.0); 3], [(1.0, 0.0), (-0.2, 1.2), (0.25, 0.8)]] {
+            let mut sal = Vec::new();
+            Calibrado8::nuevo(&espacio, &dec, 8).unwrap().convertir(&fila, &mut sal);
+            for (p, s) in fila.chunks_exact(3).zip(sal.chunks_exact(3)) {
+                let v: [f64; 3] = std::array::from_fn(|i| {
+                    let (a, b) = dec[i];
+                    a + p[i] as f64 * (b - a) / 255.0
+                });
+                assert_eq!(s, espacio.rgb(&v).map(|x| (x * 255.0 + 0.5) as u8));
+            }
+            assert!(Calibrado8::nuevo(&espacio, &dec, 16).is_none());
+            assert!(Calibrado8::nuevo(&Espacio::Rgb, &dec, 8).is_none());
+        }
     }
 
     #[test]

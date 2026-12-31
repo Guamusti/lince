@@ -50,6 +50,7 @@ enum Conversion {
     Cmyk8 { inv: bool },
     /// Un componente de hasta 8 bits: una tabla.
     Tabla(Vec<[u8; 3]>),
+    Calibrado8(Box<crate::color::Calibrado8>),
     /// Caso general.
     General(Vec<(f64, f64)>),
 }
@@ -169,6 +170,10 @@ impl Imagen {
             let max = ((1u32 << bits) - 1) as f64;
             let (a, b) = dec[0];
             Conversion::Tabla((0..1usize << bits).map(|i| espacio.rgb(&[a + i as f64 * (b - a) / max]).map(a8)).collect())
+        } else if ancho.saturating_mul(alto) >= 4096
+            && let Some(tabla) = crate::color::Calibrado8::nuevo(&espacio, &dec, bits)
+        {
+            Conversion::Calibrado8(tabla)
         } else {
             Conversion::General(dec)
         };
@@ -241,6 +246,7 @@ impl Imagen {
         match &self.conv {
             Conversion::Directa => sal.extend_from_slice(&fila[..self.ancho * 3]),
             Conversion::Cmyk8 { inv } => crate::color::cmyk8_a_rgb8(&fila[..self.ancho * 4], *inv, sal),
+            Conversion::Calibrado8(t) => t.convertir(&fila[..self.ancho * 3], sal),
             Conversion::Tabla(t) => {
                 sal.reserve(self.ancho * 3);
                 match bits {
