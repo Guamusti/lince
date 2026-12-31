@@ -175,12 +175,14 @@ pub struct Estampa {
     pub mascara: u32,
 }
 
-/// Algo que cae entero en un píxel: cuál, y qué parte de él cubre.
+/// Algo que cae entero en un píxel: cuál, qué parte de él cubre y (si es un rectángulo) su caja 8×8 subpíxel.
 #[derive(Debug, Clone, Copy)]
 pub struct Mota {
     pub x: u32,
     pub y: u32,
     pub cubre: f32,
+    /// Bit 15 = válida; bits 0..3 = x0, 3..6 = dx-1, 6..9 = y0, 9..12 = dy-1 en octavos de píxel.
+    pub sub: u16,
 }
 
 #[derive(Default)]

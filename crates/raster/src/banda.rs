@@ -50,6 +50,8 @@ pub struct Taller {
     intervalos: Vec<(f64, f64)>,
     tinta_tiras: Vec<f32>,
     rgba_tiras: Vec<Px>,
+    motas_acc: Vec<(u64, f32)>,
+    motas_tocados: Vec<usize>,
     pares: Vec<(u32, u32)>,
     /// Los píxeles de la banda, si no son de una capa.
     px: Vec<Px>,
@@ -714,6 +716,61 @@ impl<'a> Banda<'a> {
             }
         });
         t.esc = esc;
+    }
+
+    fn acumular_motas(&self, t: &mut Taller, motas: &[Mota]) {
+        let (x0, y0, x1, y1) = self.ventana();
+        for m in motas {
+            let (x, y) = ((m.x as usize).wrapping_sub(self.x0), (m.y as usize).wrapping_sub(self.y0));
+            if x < x0 || y < y0 || x >= x1 || y >= y1 {
+                continue;
+            }
+            let (e0, e1) = self.filas(y);
+            if x < e0 || x >= e1 {
+                continue;
+            }
+            let idx = y * self.ancho + x;
+            let (mask, area) = &mut t.motas_acc[idx];
+            let nm = mascara_sub(m.sub);
+            if *area == 0.0 {
+                t.motas_tocados.push(idx);
+                *area = m.cubre;
+                *mask = nm;
+            } else if nm != 0 && *mask != 0 {
+                let libres = nm & !*mask;
+                if libres == nm {
+                    *area = (*area + m.cubre).min(1.0);
+                    *mask |= nm;
+                } else if libres != 0 {
+                    *area = (*area + m.cubre * (libres.count_ones() as f32 / nm.count_ones() as f32)).min(1.0);
+                    *mask |= nm;
+                }
+            } else if nm == 0 && *mask != 0 {
+                // Desborde minúsculo de borde (< 1/16 px): sumar sin ocupar bits de subpíxel.
+                *area = (*area + m.cubre).min(1.0);
+            } else {
+                *area += (1.0 - *area) * m.cubre;
+                *mask |= nm;
+            }
+        }
+    }
+
+    fn volcar_motas(&mut self, t: &mut Taller, rgb: [f32; 3], alfa: f32) {
+        for idx in t.motas_tocados.drain(..) {
+            let (_, a) = std::mem::take(&mut t.motas_acc[idx]);
+            let (y, x) = (idx / self.ancho, idx % self.ancho);
+            self.volcar_en(y, x, x + 1);
+            normal(&mut self.px[idx], rgb, a * alfa);
+        }
+    }
+
+    fn preparar_motas(&mut self, t: &mut Taller) {
+        self.asentar();
+        let n = self.ancho * self.alto;
+        if t.motas_acc.len() < n {
+            t.motas_acc.resize(n, (0, 0.0));
+        }
+        t.motas_tocados.clear();
     }
 
     fn motas(&mut self, motas: &[Mota], tinta: &Tinta) {
@@ -1539,6 +1596,30 @@ impl<'a> Banda<'a> {
 
     fn ejecutar_pares(&mut self, t: &mut Taller, listas: Listas, mut pares: &[(u32, u32)], m: Option<&Matriz>) {
         while !pares.is_empty() {
+            if self.modo == Modo::Normal
+                && let Op::Motas(_, _, tinta0) = &listas[pares[0].0 as usize].0.ops[pares[0].1 as usize]
+                && tinta0.alfa >= 1.0
+            {
+                let rgb = tinta0.rgb;
+                let mut n = 1;
+                while n < pares.len() {
+                    let Op::Motas(_, _, ti) = &listas[pares[n].0 as usize].0.ops[pares[n].1 as usize] else { break };
+                    if ti.rgb != rgb || ti.alfa < 1.0 {
+                        break;
+                    }
+                    n += 1;
+                }
+                self.preparar_motas(t);
+                for &(lk, ok) in &pares[..n] {
+                    let lista = &listas[lk as usize].0;
+                    if let Op::Motas(i, f, _) = &lista.ops[ok as usize] {
+                        self.acumular_motas(t, &lista.motas[*i as usize..*f as usize]);
+                    }
+                }
+                self.volcar_motas(t, rgb, 1.0);
+                pares = &pares[n..];
+                continue;
+            }
             let (n, tipo) = if pares.len() >= 2 {
                 crate::costuras::tiras_multi(listas, pares, self.ancho / self.escala_fina, &mut t.intervalos)
             } else {
@@ -1885,6 +1966,28 @@ impl<'a> Banda<'a> {
             // Con índice, la única transformación posible es la escala del sobremuestreo.
             Some(mut v) if self.modo == Modo::Normal && self.ancho != 0 => {
                 while !v.is_empty() {
+                    if let Op::Motas(_, _, tinta0) = &lista.ops[v[0] as usize]
+                        && tinta0.alfa >= 1.0
+                    {
+                        let rgb = tinta0.rgb;
+                        let mut n = 1;
+                        while n < v.len() {
+                            let Op::Motas(_, _, ti) = &lista.ops[v[n] as usize] else { break };
+                            if ti.rgb != rgb || ti.alfa < 1.0 {
+                                break;
+                            }
+                            n += 1;
+                        }
+                        self.preparar_motas(t);
+                        for &id in &v[..n] {
+                            if let Op::Motas(i, f, _) = &lista.ops[id as usize] {
+                                self.acumular_motas(t, &lista.motas[*i as usize..*f as usize]);
+                            }
+                        }
+                        self.volcar_motas(t, rgb, 1.0);
+                        v = &v[n..];
+                        continue;
+                    }
                     let (n, tipo) = if v.len() >= 2 {
                         crate::costuras::tiras(lista, v, self.ancho / self.escala_fina, &mut t.intervalos)
                     } else {
@@ -2124,6 +2227,24 @@ fn cuadrante(a: f32, b: f32, r: f32, area: f32, casquete: &impl Fn(f32) -> f32) 
     // Con la esquina en la mitad de abajo, más allá de `x` la cuerda entera queda por encima de `b`.
     let resto = if b < 0.0 { casquete(x) } else { 0.0 };
     f(x) - f(a) - b * (x - a) + resto
+}
+
+/// Reconstruye la máscara de 8×8 subpíxeles de una [`Mota`] rectangular.
+#[inline]
+fn mascara_sub(sub: u16) -> u64 {
+    if sub & 0x8000 == 0 {
+        return 0;
+    }
+    let x0 = (sub & 7) as u32;
+    let dx = ((sub >> 3) & 7) as u32 + 1;
+    let y0 = ((sub >> 6) & 7) as u32;
+    let dy = ((sub >> 9) & 7) as u32 + 1;
+    let fila: u64 = (((1u64 << dx) - 1) << x0) & 0xFF;
+    let mut m = 0u64;
+    for r in y0..(y0 + dy).min(8) {
+        m |= fila << (r * 8);
+    }
+    m
 }
 
 /// Perfil 1D de un mosaico muy estrecho en un eje pero visible en el otro.

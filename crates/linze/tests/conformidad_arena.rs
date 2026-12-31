@@ -432,3 +432,38 @@ fn mosaicos_diminutos_estrecho_solapado_e_imagenes_en_tiras() {
     assert_eq!(px(&img, 80, 50), [255, 0, 0], "tiras subpíxel izquierda deben ser rojo puro");
     assert_eq!(px(&img, 94, 50), [0, 0, 255], "tiras subpíxel derecha deben ser azul puro");
 }
+
+#[test]
+fn guiones_fase_desde_lejos_y_tinta_diminuta_en_motas() {
+    // 1. 250 líneas con guiones [2 2] que empiezan en x=-5000 hasta +5000:
+    //    solo se cuenta la longitud visible en el tope, conservando la fase exacta.
+    let mut c = String::from("1 0 0 rg 0 0 100 100 re f 0 1 0 RG 1 w [2 2] 0 d ");
+    for i in 0..50 {
+        let y = 1.0 + i as f64 * 1.0;
+        c.push_str(&format!("-5000 {y:.1} m 5000 {y:.1} l "));
+    }
+    c.push_str("S ");
+    // 2. En la mitad superior (y=55..75, x=20..40), motas de 1/8 px (0.125 pt en lado 100 -> 1/8 px) pegadas en azul.
+    c.push_str("0 0 1 rg ");
+    for i in 0..80 {
+        for j in 0..80 {
+            let x = 20.0 + i as f64 * 0.125;
+            let y = 55.0 + j as f64 * 0.125;
+            c.push_str(&format!("{x:.3} {y:.3} 0.125 0.125 re f "));
+        }
+    }
+    let mut p = Pdf::new();
+    let cat = p.reservar();
+    let paginas = p.reservar();
+    let pag = p.reservar();
+    let cont = p.flujo("", c.as_bytes());
+    p.poner(pag, format!("<< /Type /Page /Parent {paginas} 0 R /MediaBox [0 0 100 100] /Contents {cont} 0 R >>"));
+    p.poner(paginas, format!("<< /Type /Pages /Kids [{pag} 0 R] /Count 1 >>"));
+    p.poner(cat, format!("<< /Type /Catalog /Pages {paginas} 0 R >>"));
+    let img = abrir(p.terminar(cat)).dibujar(1, 100).expect("dibujar guiones y motas");
+    // En x=21 (dentro de [20..22] que es guion ON con periodo 4 desde -5000): verde puro; en x=23 (hueco OFF): rojo.
+    assert_eq!(px(&img, 21, 75), [0, 255, 0], "guiones desde x=-5000 deben mantener fase ON exacta");
+    assert_eq!(px(&img, 23, 75), [255, 0, 0], "guiones desde x=-5000 deben mantener fase OFF exacta");
+    // En el cuadrado de motas (x=25, y_pdf=60 -> y_img=40): azul puro sin transparentar fondo rojo.
+    assert_eq!(px(&img, 25, 40), [0, 0, 255], "motas disjuntas de 1/8 px deben sumar cobertura 1.0");
+}

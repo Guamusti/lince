@@ -599,14 +599,38 @@ pub fn trazar(
         usa_guiones = periodo > 0.0 && periodo.is_finite();
     }
     if usa_guiones {
+        // Solo contamos la longitud que cae cerca de la caja visible: `tz.guiones()` salta en O(1)
+        // todo lo que queda fuera, así que un tramo larguísimo que empieza lejos no genera millones de guiones.
+        let p_px = periodo * esc;
+        let margen_vis = (if fina { 0.5 } else { grosor * escala * 0.5 }) * pluma.limite_inglete.clamp(1.5, 16.0) + p_px;
+        let vis_px = visible.crecer(margen_vis);
         let mut tot = 0.0;
         for &(i, f, _) in &t.subs[subs.clone()] {
             let pts = &t.puntos[i..f];
             for w in pts.windows(2) {
-                tot += largo(w[1].x - w[0].x, w[1].y - w[0].y).min(1e5);
+                let (a, b) = (w[0], w[1]);
+                let (dx, dy) = (b.x - a.x, b.y - a.y);
+                let l = largo(dx, dy);
+                if !l.is_finite() || l == 0.0 {
+                    continue;
+                }
+                let (mut t0, mut t1) = (0.0f64, 1.0f64);
+                let mut ok = true;
+                for (o, d, lo, hi) in [(a.x, dx, vis_px.x0, vis_px.x1), (a.y, dy, vis_px.y0, vis_px.y1)] {
+                    if d != 0.0 {
+                        let (u0, u1) = ((lo - o) / d, (hi - o) / d);
+                        t0 = t0.max(u0.min(u1));
+                        t1 = t1.min(u0.max(u1));
+                    } else if o < lo || o > hi {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok && t0 < t1 {
+                    tot += (l * (t1 - t0)).min(1e5);
+                }
             }
         }
-        let p_px = periodo * esc;
         if p_px < PERIODO_MIN || tot / p_px * (g.len() as f64) > TOPE_GUIONES {
             // Los remates redondo y cuadrado alargan cada guion medio grosor por lado.
             let extra = if pluma.remate == Remate::Plano { 0.0 } else { 2.0 * r };

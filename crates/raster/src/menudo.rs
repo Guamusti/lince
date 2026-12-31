@@ -73,6 +73,10 @@ impl Menudo {
 
     /// Lo pinta todo de una vez con un color liso.
     pub fn pintar(&self, l: &mut Lista, rgb: [f32; 3], alfa: f32) {
+        self.pintar_con_caja(l, rgb, alfa, None);
+    }
+
+    fn pintar_con_caja(&self, l: &mut Lista, rgb: [f32; 3], alfa: f32, rect: Option<Caja>) {
         let ini = l.motas.len() as u32;
         for (j, fila) in self.acc[..self.alto].iter().enumerate() {
             let y = self.y0 + j as f64;
@@ -82,7 +86,22 @@ impl Menudo {
                 let x = self.x0 + i as f64;
                 let cubre = s.abs() as f32;
                 if cubre >= 1e-6 && x >= 0.0 && y >= 0.0 {
-                    l.motas.push(Mota { x: x as u32, y: y as u32, cubre: cubre.min(1.0) });
+                    let sub = rect.map_or(0, |r| {
+                        let lx0 = (r.x0 - x).clamp(0.0, 1.0);
+                        let lx1 = (r.x1 - x).clamp(0.0, 1.0);
+                        let ly0 = (r.y0 - y).clamp(0.0, 1.0);
+                        let ly1 = (r.y1 - y).clamp(0.0, 1.0);
+                        let qx0 = (lx0 * 8.0).round() as u16;
+                        let qx1 = (lx1 * 8.0).round() as u16;
+                        let qy0 = (ly0 * 8.0).round() as u16;
+                        let qy1 = (ly1 * 8.0).round() as u16;
+                        if qx1 > qx0 && qy1 > qy0 {
+                            0x8000 | qx0 | ((qx1 - qx0 - 1) << 3) | (qy0 << 6) | ((qy1 - qy0 - 1) << 9)
+                        } else {
+                            0
+                        }
+                    });
+                    l.motas.push(Mota { x: x as u32, y: y as u32, cubre: cubre.min(1.0), sub });
                 }
             }
         }
@@ -120,10 +139,11 @@ impl Lista {
         if !simple {
             return false;
         }
+        let rect = t.es_rectangulo().then(|| t.caja());
         for (k, (p, _)) in t.subtrayectos().enumerate().filter(|s| s.1.0.len() > 2) {
             m.contorno(p, if t.vueltas(k) < 0 { -1.0 } else { 1.0 });
         }
-        m.pintar(self, rgb, alfa);
+        m.pintar_con_caja(self, rgb, alfa, rect);
         true
     }
 }
