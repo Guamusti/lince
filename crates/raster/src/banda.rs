@@ -1001,7 +1001,60 @@ impl<'a> Banda<'a> {
         {
             return; // el rectángulo transformado contiene entera la ventana visible
         }
+        const TOPE_NIVELES_RECORTE: usize = 128;
+        const TOPE_PTS_CRUCES: usize = 65_536;
+        let llenar_corte = |this: &Self,
+                            esc: &mut Escaner,
+                            corte: &mut Corte,
+                            v: (usize, usize, usize, usize),
+                            f_ini: usize,
+                            filas: &[(usize, usize)]| {
+            let alto = v.3 - v.1;
+            match (rect, g) {
+                (Some(r), _) => corte.rect((r.x0, r.x1), (r.y0, r.y1), v.1, alto),
+                (None, Some((g, _))) if g.forma == Forma::Convexa && m.is_none() => {
+                    if let Some(pts) = lista.subs(g).next() {
+                        let o = Punto::new(this.x0 as f64, (this.y0 + v.1) as f64);
+                        corte.convexa(pts, g.cimas, o, f_ini, filas, alto);
+                    }
+                }
+                (None, Some((g, regla))) => {
+                    let n_pts = lista.fines[g.sub1 as usize - 1] as usize - g.pt0 as usize;
+                    if g.forma == Forma::General && n_pts > TOPE_PTS_CRUCES {
+                        let o = Punto::new(this.x0 as f64, (this.y0 + v.1) as f64);
+                        corte.path_denso(lista.subs(g), o, m, regla, (v.2, alto), n_pts);
+                    } else {
+                        // Las x quedan relativas a la banda.
+                        this.cargar(esc, lista, g, m, (0, v.1, v.2, v.3), false);
+                        corte.path(&esc.aristas, regla, g.forma != Forma::General, alto);
+                    }
+                }
+                _ => {}
+            }
+        };
         if self.niveles.last().is_none_or(|n| n.prof != self.prof) {
+            // Antes de reservar un nivel nuevo (320+ KB), comprobamos si este recorte realmente cambia
+            // algo respecto al nivel vigente (p. ej. miles de recortes repetidos en `q ... W n`).
+            if let Some(padre) = self.niveles.last() {
+                let pv = (padre.x0, padre.y0, padre.x1, padre.y1);
+                let alto = pv.3 - pv.1;
+                let f_ini = padre.filas.iter().position(|f| f.0 < f.1).unwrap_or(alto);
+                let f_fin = padre.filas.iter().rposition(|f| f.0 < f.1).map_or(f_ini, |f| f + 1);
+                let fuera = f_ini >= f_fin
+                    || caja.x1 <= pv.0 as f64
+                    || caja.x0 >= pv.2 as f64
+                    || caja.y1 <= (pv.1 + f_ini) as f64
+                    || caja.y0 >= (pv.1 + f_fin) as f64;
+                if !fuera {
+                    llenar_corte(self, &mut t.esc, &mut t.corte, pv, f_ini, &padre.filas[f_ini..f_fin]);
+                    if !padre.cambiaria(&t.corte, f_ini, f_fin) {
+                        return;
+                    }
+                }
+                if self.niveles.len() >= TOPE_NIVELES_RECORTE {
+                    return;
+                }
+            }
             self.asentar();
             let w = self.dentro(caja).unwrap_or((v.0, v.1, v.0, v.1));
             let n = Nivel::new(self.niveles.last(), w, self.prof, &mut t.libres);
@@ -1042,21 +1095,7 @@ impl<'a> Banda<'a> {
                 return;
             }
             n.caja = n.caja.cortar(rect.as_ref().unwrap_or(caja));
-            match (rect, g) {
-                (Some(r), _) => t.corte.rect((r.x0, r.x1), (r.y0, r.y1), v.1, alto),
-                (None, Some((g, _))) if g.forma == Forma::Convexa && m.is_none() => {
-                    if let Some(pts) = lista.subs(g).next() {
-                        let o = Punto::new(self.x0 as f64, (self.y0 + v.1) as f64);
-                        t.corte.convexa(pts, g.cimas, o, f_ini, &n.filas[f_ini..f_fin], alto);
-                    }
-                }
-                (None, Some((g, regla))) => {
-                    // Las x quedan relativas a la banda.
-                    self.cargar(&mut t.esc, lista, g, m, (0, v.1, v.2, v.3), false);
-                    t.corte.path(&t.esc.aristas, regla, g.forma != Forma::General, alto);
-                }
-                _ => {}
-            }
+            llenar_corte(self, &mut t.esc, &mut t.corte, v, f_ini, &n.filas[f_ini..f_fin]);
             for f in f_ini..f_fin {
                 if !t.corte.toca(f) {
                     continue;

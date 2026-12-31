@@ -695,6 +695,10 @@ impl<'a> Interprete<'a> {
             self.recortar(&t, r)?;
         }
         t.vaciar();
+        if t.puntos.capacity() > (1 << 20) {
+            t.puntos.shrink_to(0);
+            t.subs.shrink_to(0);
+        }
         self.trayecto = t;
         Ok(())
     }

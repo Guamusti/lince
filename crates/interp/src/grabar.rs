@@ -270,6 +270,79 @@ impl Destino {
 
 /// Graba un recorte y devuelve su geometría. Si el path no tiene área, recorta todo y devuelve `None`.
 pub fn grabar_recorte(l: &mut Lista, t: &Trayecto, regla: Regla) -> Option<Geo> {
+    // Si un recorte trae miles de subpaths pequeños repetidos (p. ej. 300.000 rectángulos idénticos),
+    // deduplicarlos antes de grabar conserva exactamente el mismo recorte (y la paridad en ParImpar).
+    if t.subs.len() >= 1024 {
+        let mut t2 = Trayecto::new();
+        let mut cambio = false;
+        match regla {
+            Regla::NoNulo => {
+                let mut vistos: std::collections::HashSet<Vec<[u64; 2]>> = std::collections::HashSet::new();
+                for &(i, f, _) in &t.subs {
+                    let pts = &t.puntos[i..f];
+                    if pts.len() < 3 {
+                        continue;
+                    }
+                    if pts.len() <= 8 {
+                        let clave: Vec<[u64; 2]> = pts.iter().map(|p| [p.x.to_bits(), p.y.to_bits()]).collect();
+                        if !vistos.insert(clave) {
+                            cambio = true;
+                            continue;
+                        }
+                    }
+                    t2.poligono(pts.iter().copied());
+                }
+            }
+            Regla::ParImpar => {
+                let mut paridad: std::collections::HashMap<Vec<[u64; 2]>, (usize, bool)> =
+                    std::collections::HashMap::new();
+                let mut grandes = Vec::new();
+                for (k, &(i, f, _)) in t.subs.iter().enumerate() {
+                    let pts = &t.puntos[i..f];
+                    if pts.len() < 3 {
+                        continue;
+                    }
+                    if pts.len() <= 8 {
+                        let clave: Vec<[u64; 2]> = pts.iter().map(|p| [p.x.to_bits(), p.y.to_bits()]).collect();
+                        paridad
+                            .entry(clave)
+                            .and_modify(|e| {
+                                e.1 = !e.1;
+                                cambio = true;
+                            })
+                            .or_insert((k, true));
+                    } else {
+                        grandes.push(k);
+                    }
+                }
+                if cambio {
+                    for (k, impar) in paridad.into_values() {
+                        if impar {
+                            let (i, f, _) = t.subs[k];
+                            t2.poligono(t.puntos[i..f].iter().copied());
+                        }
+                    }
+                    for k in grandes {
+                        let (i, f, _) = t.subs[k];
+                        t2.poligono(t.puntos[i..f].iter().copied());
+                    }
+                }
+            }
+        }
+        if cambio {
+            return if let Some(g) = l.geo(&t2, regla) {
+                l.ops.push(Op::Recortar(g));
+                Some(g)
+            } else {
+                let mut vacio = Trayecto::new();
+                vacio.rectangulo(&Caja::new(-1.0, -1.0, -1.0, -1.0));
+                if let Some(g) = l.geo(&vacio, Regla::NoNulo) {
+                    l.ops.push(Op::Recortar(g));
+                }
+                None
+            };
+        }
+    }
     if let Some(g) = l.geo(t, regla) {
         l.ops.push(Op::Recortar(g));
         return Some(g);

@@ -357,6 +357,102 @@ impl Corte {
             self.subs.poner(i, &v);
         }
     }
+
+    /// Corte por un path con muchísimos puntos, en streaming sin construir lista de aristas ni vectores de cruces.
+    /// Acumula cambios de vueltas en una rejilla compacta que cabe en caché L2 y replica los intervalos a las subfilas.
+    pub fn path_denso<'a>(
+        &mut self,
+        subs: impl Iterator<Item = &'a [Punto]>,
+        o: Punto,
+        m: Option<&crate::Matriz>,
+        regla: Regla,
+        (ancho, alto): (usize, usize),
+        n_pts: usize,
+    ) {
+        // Para paths extremos (> 500k pts) muestreamos 1 línea/fila y 2 casillas/px (128 KB para 16 filas: cabe en L2);
+        // para paths densos medianos, 4 líneas/fila y 4 casillas/px.
+        let (sub_y, sub_x): (usize, usize) = if n_pts > 500_000 { (1, 2) } else { (4, 4) };
+        let rep_y = SUBS / sub_y;
+        let n = alto * SUBS;
+        let ny = alto * sub_y;
+        let ky = sub_y as f64;
+        let alto_f = alto as f64;
+        self.pesos.clear();
+        self.quieta.clear();
+        self.subs.limpiar();
+        self.subs.lo.resize(n, 0.0);
+        self.subs.hi.resize(n, 0.0);
+        if ancho == 0 || alto == 0 {
+            return;
+        }
+        let cols = ancho * sub_x + 2;
+        let mut delta = vec![0i32; ny * cols];
+        let max_bin = (cols - 1) as f64;
+        let esc_x = sub_x as f64;
+        for s in subs {
+            let Some(&ult) = s.last() else { continue };
+            let mut prev = m.map_or(ult, |m| m.aplicar(ult));
+            prev = Punto::new(prev.x - o.x, prev.y - o.y);
+            for &p in s {
+                let mut act = m.map_or(p, |m| m.aplicar(p));
+                act = Punto::new(act.x - o.x, act.y - o.y);
+                if prev.y != act.y {
+                    let ((y0, x0), (y1, x1), dir) = if prev.y < act.y {
+                        ((prev.y, prev.x), (act.y, act.x), 1i32)
+                    } else {
+                        ((act.y, act.x), (prev.y, prev.x), -1i32)
+                    };
+                    if y1 > 0.0 && y0 < alto_f {
+                        let a = (y0 * ky - 0.5).ceil().max(0.0) as usize;
+                        let b = ((y1 * ky - 0.5).ceil().max(0.0) as usize).min(ny);
+                        if a < b {
+                            let slope = (x1 - x0) / (y1 - y0);
+                            let paso = slope / ky;
+                            let mut x = x0 + ((a as f64 + 0.5) / ky - y0) * slope;
+                            for sf in a..b {
+                                let bin = (x * esc_x).round().clamp(0.0, max_bin) as usize;
+                                let cel = &mut delta[sf * cols + bin];
+                                *cel = cel.wrapping_add(dir);
+                                x += paso;
+                            }
+                        }
+                    }
+                }
+                prev = act;
+            }
+        }
+        let inv_esc = 1.0 / sub_x as f32;
+        let mut v: Vec<(f32, f32)> = Vec::new();
+        for sf in 0..ny {
+            let fila = &delta[sf * cols..(sf + 1) * cols];
+            v.clear();
+            let mut w = 0i32;
+            let mut ini = 0.0f32;
+            for (b, &d) in fila[..cols - 1].iter().enumerate() {
+                if d == 0 {
+                    continue;
+                }
+                let antes = regla.dentro(w);
+                w = w.wrapping_add(d);
+                let x = b as f32 * inv_esc;
+                match (antes, regla.dentro(w)) {
+                    (false, true) => ini = x,
+                    (true, false) if x > ini => match v.last_mut() {
+                        Some(u) if u.1 >= ini => u.1 = x,
+                        _ => v.push((ini, x)),
+                    },
+                    _ => {}
+                }
+            }
+            if regla.dentro(w) && ancho as f32 > ini {
+                v.push((ini, ancho as f32));
+            }
+            let base = sf * rep_y;
+            for k in 0..rep_y {
+                self.subs.poner(base + k, &v);
+            }
+        }
+    }
 }
 
 #[inline]
@@ -556,6 +652,32 @@ impl Nivel {
         }
         self.filas[f] = (e0, e0);
         self.vivas -= 1;
+    }
+
+    /// Comprueba si aplicar `corte` sobre las filas `f_ini..f_fin` modificaría alguna subfila viva de este nivel.
+    pub fn cambiaria(&self, corte: &Corte, f_ini: usize, f_fin: usize) -> bool {
+        for f in f_ini..f_fin {
+            if !corte.toca(f) {
+                continue;
+            }
+            let r = f * SUBS..(f + 1) * SUBS;
+            let pesa = !corte.pesos.is_empty() && !corte.enteras[f];
+            for i in r {
+                if self.subs.lo[i] >= self.subs.hi[i] {
+                    continue;
+                }
+                if pesa && corte.pesos[i] < 1.0 {
+                    return true;
+                }
+                if corte.subs.varios(i).is_some() {
+                    return true;
+                }
+                if corte.subs.lo[i] > self.subs.lo[i] || corte.subs.hi[i] < self.subs.hi[i] {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// Fila `f` de la ventana: corta con `corte` y aparta en `fuera` lo que se pierde. `dentro(x)` da

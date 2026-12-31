@@ -183,3 +183,49 @@ fn patrones_anidados_exponenciales_a_media_tinta_y_mosaico_muy_solapado() {
     let i = ((40 * img.ancho + 40) * 3) as usize;
     assert_eq!([img.rgb[i], img.rgb[i + 1], img.rgb[i + 2]], [0, 0, 255]);
 }
+
+#[test]
+fn recortes_repetidos_anidados_y_path_denso() {
+    // 1. 2.000 recortes anidados idénticos en `q ... W n` sin cerrar hasta el final.
+    let mut c = String::with_capacity(2000 * 32 + 64);
+    for _ in 0..2000 {
+        c.push_str("q 10 10 80 80 re W n ");
+    }
+    c.push_str("0 1 0 rg 0 0 100 100 re f ");
+    for _ in 0..2000 {
+        c.push_str("Q ");
+    }
+    let mut p = Pdf::new();
+    let cat = p.reservar();
+    let paginas = p.reservar();
+    let pag = p.reservar();
+    let cont = p.flujo("", c.as_bytes());
+    p.poner(pag, format!("<< /Type /Page /Parent {paginas} 0 R /MediaBox [0 0 100 100] /Contents {cont} 0 R >>"));
+    p.poner(paginas, format!("<< /Type /Pages /Kids [{pag} 0 R] /Count 1 >>"));
+    p.poner(cat, format!("<< /Type /Catalog /Pages {paginas} 0 R >>"));
+    let img = abrir(p.terminar(cat)).dibujar(1, 50).expect("dibujar recortes anidados");
+    let i = ((25 * img.ancho + 25) * 3) as usize;
+    assert_eq!([img.rgb[i], img.rgb[i + 1], img.rgb[i + 2]], [0, 255, 0]);
+
+    // 2. Recorte de 5.000 rectángulos idénticos + recorte denso de 80.000 segmentos en zig-zag.
+    let mut c2 = String::with_capacity(5000 * 16 + 64);
+    for _ in 0..5000 {
+        c2.push_str("10 10 80 80 re ");
+    }
+    c2.push_str("W n 0 0 m ");
+    for k in 0..80_000 {
+        let x = (k * 37) % 100;
+        let y = if k & 1 == 0 { 0 } else { 100 };
+        c2.push_str(&format!("{x} {y} l "));
+    }
+    c2.push_str("h W n 0 0 1 rg 0 0 100 100 re f");
+    let mut p = Pdf::new();
+    let cat = p.reservar();
+    let paginas = p.reservar();
+    let pag = p.reservar();
+    let cont = p.flujo("", c2.as_bytes());
+    p.poner(pag, format!("<< /Type /Page /Parent {paginas} 0 R /MediaBox [0 0 100 100] /Contents {cont} 0 R >>"));
+    p.poner(paginas, format!("<< /Type /Pages /Kids [{pag} 0 R] /Count 1 >>"));
+    p.poner(cat, format!("<< /Type /Catalog /Pages {paginas} 0 R >>"));
+    let _ = abrir(p.terminar(cat)).dibujar(1, 50).expect("dibujar recorte denso");
+}
