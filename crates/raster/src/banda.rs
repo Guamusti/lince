@@ -1001,7 +1001,7 @@ impl<'a> Banda<'a> {
         {
             return; // el rectángulo transformado contiene entera la ventana visible
         }
-        const TOPE_NIVELES_RECORTE: usize = 128;
+        const TOPE_NIVELES_RECORTE: usize = 512;
         const TOPE_PTS_CRUCES: usize = 65_536;
         let llenar_corte = |this: &Self,
                             esc: &mut Escaner,

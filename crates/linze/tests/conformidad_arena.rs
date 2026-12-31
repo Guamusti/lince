@@ -467,3 +467,67 @@ fn guiones_fase_desde_lejos_y_tinta_diminuta_en_motas() {
     // En el cuadrado de motas (x=25, y_pdf=60 -> y_img=40): azul puro sin transparentar fondo rojo.
     assert_eq!(px(&img, 25, 40), [0, 0, 255], "motas disjuntas de 1/8 px deben sumar cobertura 1.0");
 }
+
+#[test]
+fn mosaico_celda_lejana_con_imagen_y_recortes_girados_330() {
+    // 1. Mosaico cuya /BBox abarca 12×12 pasos y pinta una imagen azul en la celda (11, 6).
+    let mut p = Pdf::new();
+    let cat = p.reservar();
+    let paginas = p.reservar();
+    let pag = p.reservar();
+    let im = p.flujo(
+        " /Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceRGB /BitsPerComponent 8",
+        &[0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 255],
+    );
+    let pat = p.flujo(
+        &format!(
+            " /Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 \
+             /BBox [0 0 120 120] /XStep 10 /YStep 10 /Resources << /XObject << /I {im} 0 R >> >>"
+        ),
+        b"q 10 0 0 10 110 60 cm /I Do Q",
+    );
+    let cont = p.flujo("", b"1 0 0 rg 0 0 100 100 re f /Pattern cs /P scn 0 0 100 100 re f");
+    p.poner(
+        pag,
+        format!(
+            "<< /Type /Page /Parent {paginas} 0 R /MediaBox [0 0 100 100] \
+             /Resources << /Pattern << /P {pat} 0 R >> >> /Contents {cont} 0 R >>"
+        ),
+    );
+    p.poner(paginas, format!("<< /Type /Pages /Kids [{pag} 0 R] /Count 1 >>"));
+    p.poner(cat, format!("<< /Type /Catalog /Pages {paginas} 0 R >>"));
+    let img = abrir(p.terminar(cat)).dibujar(1, 64).expect("dibujar celda lejana");
+    assert_eq!(px(&img, 32, 32), [0, 0, 255], "la celda lejana (11,6) debe plegarse sobre toda la página");
+
+    // 2. 320 recortes triangulares ligeramente decrecientes y girados anidados en `q ... W n`: no se debe cortar el tope.
+    let mut c = String::from("1 0 0 rg 0 0 100 100 re f ");
+    for i in 0..320 {
+        let r = 45.0 - i as f64 * 0.05;
+        let a0 = (i as f64 * 0.15).to_radians();
+        let pt = |k: usize| {
+            let a = a0 + k as f64 * std::f64::consts::TAU / 3.0;
+            (50.0 + r * a.cos(), 50.0 + r * a.sin())
+        };
+        let (p0, p1, p2) = (pt(0), pt(1), pt(2));
+        c.push_str(&format!("q {:.3} {:.3} m {:.3} {:.3} l {:.3} {:.3} l h W n ", p0.0, p0.1, p1.0, p1.1, p2.0, p2.1));
+    }
+    c.push_str("0 1 0 rg 0 0 100 100 re f ");
+    for _ in 0..320 {
+        c.push_str("Q ");
+    }
+    let mut p = Pdf::new();
+    let cat = p.reservar();
+    let paginas = p.reservar();
+    let pag = p.reservar();
+    let cont = p.flujo("", c.as_bytes());
+    p.poner(pag, format!("<< /Type /Page /Parent {paginas} 0 R /MediaBox [0 0 100 100] /Contents {cont} 0 R >>"));
+    p.poner(paginas, format!("<< /Type /Pages /Kids [{pag} 0 R] /Count 1 >>"));
+    p.poner(cat, format!("<< /Type /Catalog /Pages {paginas} 0 R >>"));
+    let img = abrir(p.terminar(cat)).dibujar(1, 100).expect("dibujar 320 recortes");
+    // El centro (50,50) queda dentro de los 320 triángulos (verde); la esquina (5,5) fuera (rojo).
+    assert_eq!(px(&img, 50, 50), [0, 255, 0], "centro dentro de los 320 recortes");
+    assert_eq!(px(&img, 5, 5), [255, 0, 0], "esquina fuera de los 320 recortes");
+    // Un punto a radio ~25 (dentro del recorte 0..128 pero fuera del 320 de radio 29 -> probar r=20 en esquina):
+    // En r=45..29, el círculo inscrito del triángulo de radio 29 tiene apotema 14.5: a distancia 22 (x=72, y=50) debe estar recortado (rojo)!
+    assert_eq!(px(&img, 72, 50), [255, 0, 0], "punto recortado por los últimos triángulos debe seguir rojo");
+}
