@@ -518,7 +518,11 @@ impl Nivel {
             let n = w * (self.y1 - self.y0);
             self.c[..n].fill(1.0);
         }
-        libres.0.push((self.c, self.fuera));
+        // Acotar el pool de buffers de recorte para no retener cientos de MB entre hilos tras anidamientos profundos.
+        let peso = self.c.capacity() * 4 + self.fuera.capacity() * size_of::<Px>();
+        if libres.0.len() < 4 && peso <= (4 << 20) && libres.peso() + peso <= (8 << 20) {
+            libres.0.push((self.c, self.fuera));
+        }
     }
 
     /// Deja la fila `f` vacía, apartando en `fuera` todo lo que aún quedaba dentro.

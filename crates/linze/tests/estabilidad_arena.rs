@@ -116,3 +116,70 @@ fn recursos_grandes_en_form_forms_exponenciales_e_inklist_repetida() {
     p.poner(cat, format!("<< /Type /Catalog /Pages {paginas} 0 R >>"));
     let _ = abrir(p.terminar(cat)).dibujar(1, 30).expect("dibujar ink repetida");
 }
+
+#[test]
+fn patrones_anidados_exponenciales_a_media_tinta_y_mosaico_muy_solapado() {
+    // 1. 30 mosaicos en cadena con dos llamadas al siguiente (2^30) -> debe acotarse y terminar rápido.
+    let mut p = Pdf::new();
+    let cat = p.reservar();
+    let paginas = p.reservar();
+    let pag = p.reservar();
+    let n = 30;
+    let ids: Vec<usize> = (0..n).map(|_| p.reservar()).collect();
+    for i in 0..n {
+        let cuerpo: &[u8] = if i + 1 < n {
+            b"/Pattern cs /P scn 0 0 100 100 re f /P scn 0 0 100 100 re f"
+        } else {
+            b"0 1 0 rg 0 0 10 10 re f"
+        };
+        let rec = if i + 1 < n { format!("/Pattern << /P {} 0 R >>", ids[i + 1]) } else { String::new() };
+        let hdr = format!(
+            "<< /Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 \
+             /BBox [0 0 100 100] /XStep 100 /YStep 100 /Resources << {rec} >> /Length {} >>\nstream\n",
+            cuerpo.len()
+        );
+        let mut raw = hdr.into_bytes();
+        raw.extend_from_slice(cuerpo);
+        raw.extend_from_slice(b"\nendstream");
+        p.poner(ids[i], raw);
+    }
+    let cont = p.flujo("", b"/Pattern cs /P scn 0 0 100 100 re f");
+    p.poner(
+        pag,
+        format!(
+            "<< /Type /Page /Parent {paginas} 0 R /MediaBox [0 0 100 100] \
+             /Resources << /Pattern << /P {} 0 R >> >> /Contents {cont} 0 R >>",
+            ids[0]
+        ),
+    );
+    p.poner(paginas, format!("<< /Type /Pages /Kids [{pag} 0 R] /Count 1 >>"));
+    p.poner(cat, format!("<< /Type /Catalog /Pages {paginas} 0 R >>"));
+    let _ = abrir(p.terminar(cat)).dibujar(1, 64).expect("dibujar patrones dobles");
+
+    // 2. Mosaico muy solapado (BBox 400×400, paso 8×8) pintado 10 veces: debe tabularse plegado y ser azul puro.
+    let mut p = Pdf::new();
+    let cat = p.reservar();
+    let paginas = p.reservar();
+    let pag = p.reservar();
+    let pat = p.flujo(
+        " /Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 400 400] /XStep 8 /YStep 8 /Resources << >>",
+        b"0 0 1 rg 0 0 400 400 re f",
+    );
+    let mut c = String::from("/Pattern cs /P scn ");
+    for _ in 0..10 {
+        c.push_str("0 0 100 100 re f ");
+    }
+    let cont = p.flujo("", c.as_bytes());
+    p.poner(
+        pag,
+        format!(
+            "<< /Type /Page /Parent {paginas} 0 R /MediaBox [0 0 100 100] \
+             /Resources << /Pattern << /P {pat} 0 R >> >> /Contents {cont} 0 R >>"
+        ),
+    );
+    p.poner(paginas, format!("<< /Type /Pages /Kids [{pag} 0 R] /Count 1 >>"));
+    p.poner(cat, format!("<< /Type /Catalog /Pages {paginas} 0 R >>"));
+    let img = abrir(p.terminar(cat)).dibujar(1, 80).expect("dibujar mosaico solapado");
+    let i = ((40 * img.ancho + 40) * 3) as usize;
+    assert_eq!([img.rgb[i], img.rgb[i + 1], img.rgb[i + 2]], [0, 0, 255]);
+}

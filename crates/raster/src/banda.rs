@@ -61,6 +61,9 @@ pub struct Taller {
     sueltos: Vec<Vec<Px>>,
     /// Profundidad de cálculo de medias de celdas anidadas (evita recursión profunda en patrones diminutos).
     prof_media: u8,
+    /// Profundidad actual de patrones anidados y llamadas profundas acumuladas en el relleno en curso.
+    prof_patron: u16,
+    patrones_profundos: u32,
 }
 
 /// Un tramo de un color que aún no se ha escrito del todo.
@@ -1358,6 +1361,33 @@ impl<'a> Banda<'a> {
 
     fn patron(&mut self, t: &mut Taller, lista: &Lista, p: &RellenoPatron, m: Option<&Matriz>) {
         const TOPE_PROF_MEDIA: u8 = 4;
+        const TOPE_PROF_PATRON: u16 = 64;
+        const TOPE_PATRONES_PROFUNDOS: u32 = 4096;
+        if t.prof_patron == 0 {
+            t.patrones_profundos = 0;
+        }
+        if t.prof_patron >= TOPE_PROF_PATRON {
+            return;
+        }
+        if t.prof_patron >= 4 {
+            if t.patrones_profundos >= TOPE_PATRONES_PROFUNDOS {
+                return;
+            }
+            t.patrones_profundos += 1;
+        }
+        t.prof_patron += 1;
+        self.patron_interno(t, lista, p, m, TOPE_PROF_MEDIA);
+        t.prof_patron -= 1;
+    }
+
+    fn patron_interno(
+        &mut self,
+        t: &mut Taller,
+        lista: &Lista,
+        p: &RellenoPatron,
+        m: Option<&Matriz>,
+        tope_prof_media: u8,
+    ) {
         let caja = self.caja_de(&p.geo, m);
         let Some(v) = self.dentro(&caja) else { return };
         let mc = m.map_or(p.m, |m| m.tras(&p.m));
@@ -1370,7 +1400,7 @@ impl<'a> Banda<'a> {
         let min = if fina { CELDA_MIN } else { CELDA_MIN / SS as f64 };
         // Si un eje del mosaico es más estrecho que un subpíxel pero el otro se ve claramente,
         // promediamos solo en el eje estrecho y conservamos las bandas del eje largo.
-        if t.prof_media < TOPE_PROF_MEDIA
+        if t.prof_media < tope_prof_media
             && ((lx < min && ly >= min) || (ly < min && lx >= min))
             && let Some(inv) = mc.inversa()
             && let Some(tira) = tira_patron(t, &p.celda, inv, ly >= lx)
@@ -1396,7 +1426,7 @@ impl<'a> Banda<'a> {
             n <= TOPE_CELDAS && r.0.0.abs() < 1e15 && r.1.0.abs() < 1e15
         };
         let r = match rango {
-            Some(r) if lado >= min && t.prof_media < TOPE_PROF_MEDIA && vale(&r) => r,
+            Some(r) if lado >= min && t.prof_media < tope_prof_media && vale(&r) => r,
             _ => {
                 let c = media(t, &p.celda);
                 if c[3] > 0.0 {
@@ -1407,10 +1437,11 @@ impl<'a> Banda<'a> {
                 return;
             }
         };
-        // Muchas y pequeñas: cada píxel sale de una tabla.
+        // Muchas y pequeñas (o muy solapadas consigo mismas): cada píxel sale de una tabla periódica.
         let cerca = |r: (f64, f64)| r.0.abs().max(r.1.abs()) < 1e6;
-        if lado < CELDA_GRANDE
-            && caja.ancho() * caja.alto() >= TABLA_MIN * lado * lado
+        let solape = (p.celda.caja.ancho() / px.abs()).max(1.0) * (p.celda.caja.alto() / py.abs()).max(1.0);
+        if ((lado < CELDA_GRANDE && caja.ancho() * caja.alto() >= TABLA_MIN * lado * lado)
+            || (solape > 64.0 && lado < 512.0))
             && cerca(r.0)
             && cerca(r.1)
             && let Some(ti) = tabulado(t, &p.celda, &mc, p.alfa)
@@ -1419,26 +1450,29 @@ impl<'a> Banda<'a> {
             return;
         }
         if !fina && (lado < CELDA_GRANDE || p.alfa < 1.0 || self.modo != Modo::Normal) {
-            // En una banda SS veces más fina, y luego se promedia.
+            // Solo sobremuestrear a SS×SS cuando la celda es pequeña; si solo hace falta agrupar `p.alfa < 1`
+            // o `modo != Normal` en una celda grande, basta 1×1 (evita multiplicar 16× la memoria en patrones grandes).
+            let ss = if lado < CELDA_GRANDE { SS } else { 1 };
             for y in v.1..v.3 {
                 self.volcar_en(y, v.0, v.2);
             }
             let (w, h) = (v.2 - v.0, v.3 - v.1);
-            let mut px = vec![[0.0; 4]; w * h * SS * SS];
-            let k = SS as f64;
-            let mut b = Banda::new(0, 0, w * SS, h * SS, &mut px);
+            let mut px = vec![[0.0; 4]; w * h * ss * ss];
+            let k = ss as f64;
+            let mut b = Banda::new(0, 0, w * ss, h * ss, &mut px);
             b.fina = true;
             let aqui = Matriz::new(k, 0.0, 0.0, k, -k * ventana.x0, -k * ventana.y0);
             let m2 = m.map_or(aqui, |m| aqui.tras(m));
             b.patron(t, lista, &RellenoPatron { geo: p.geo, celda: p.celda.clone(), m: p.m, alfa: 1.0 }, Some(&m2));
             b.terminar(t);
+            let inv_ss2 = 1.0 / (ss * ss) as f32;
             for y in 0..h {
                 let (e0, e1) = self.filas(v.1 + y);
                 for x in e0.max(v.0)..e1.min(v.2) {
                     let mut s = [0.0f32; 4];
-                    for j in 0..SS {
-                        let i = (y * SS + j) * w * SS + (x - v.0) * SS;
-                        for q in &px[i..i + SS] {
+                    for j in 0..ss {
+                        let i = (y * ss + j) * w * ss + (x - v.0) * ss;
+                        for q in &px[i..i + ss] {
                             for c in 0..4 {
                                 s[c] += q[c];
                             }
@@ -1446,7 +1480,7 @@ impl<'a> Banda<'a> {
                     }
                     if s[3] > 0.0 {
                         let rgb = desmultiplicar(s);
-                        let f = s[3] / (SS * SS) as f32;
+                        let f = s[3] * inv_ss2;
                         if self.modo != Modo::Normal {
                             let i = (v.1 + y) * self.ancho + x;
                             self.especial(i, rgb, f, p.alfa, Mezcla::Normal);
@@ -2194,16 +2228,72 @@ fn tabulado(t: &mut Taller, c: &Celda, mc: &Matriz, alfa: f32) -> Option<Tinta> 
     let tabla = hueco.get_or_init(|| {
         let (w, h) = (rejilla.ancho, rejilla.alto);
         let r = rango(c, &rejilla.m, &Caja::new(0.0, 0.0, w as f64, h as f64))?;
-        // Una celda mucho mayor que el paso se solapa consigo misma demasiadas veces.
         let cabe = (r.0.1 - r.0.0 + 1.0) * (r.1.1 - r.1.0 + 1.0) <= 64.0;
-        if !cabe {
+        if cabe {
+            let mut px = vec![[0.0; 4]; w * h];
+            let mut b = Banda::new(0, 0, w, h, &mut px);
+            b.fina = true;
+            b.celdas(t, c, &rejilla.m, r);
+            b.terminar(t);
+            return Tabla::new(&rejilla, &px, mc).map(Arc::new);
+        }
+        // Celda mucho mayor que el paso: se dibuja una sola vez a resolución acotada y se pliega sobre el periodo `w × h`.
+        let (px_s, py_s) = (c.paso.0.abs(), c.paso.1.abs());
+        if px_s <= 0.0 || py_s <= 0.0 {
             return None;
         }
-        let mut px = vec![[0.0; 4]; w * h];
-        let mut b = Banda::new(0, 0, w, h, &mut px);
+        let rx = (c.caja.ancho() / px_s).max(1.0);
+        let ry = (c.caja.alto() / py_s).max(1.0);
+        let esc_x = (2048.0 / (w as f64 * rx)).min(1.0);
+        let esc_y = (2048.0 / (h as f64 * ry)).min(1.0);
+        let sw = ((w as f64 * esc_x).floor() as usize).max(8);
+        let sh = ((h as f64 * esc_y).floor() as usize).max(8);
+        let tw = ((sw as f64 * rx).ceil() as usize).clamp(sw, 2048);
+        let th = ((sh as f64 * ry).ceil() as usize).clamp(sh, 2048);
+        let (sx, sy) = (sw as f64 / px_s, sh as f64 / py_s);
+        let m_cel = Matriz::new(sx, 0.0, 0.0, sy, -c.caja.x0 * sx, -c.caja.y0 * sy);
+        let mut cel_px = vec![[0.0; 4]; tw * th];
+        let mut b = Banda::new(0, 0, tw, th, &mut cel_px);
         b.fina = true;
-        b.celdas(t, c, &rejilla.m, r);
+        b.ejecutar(t, &c.lista, None, Some(&m_cel));
         b.terminar(t);
+        let mut per = vec![[0.0; 4]; sw * sh];
+        let nbx = tw.div_ceil(sw);
+        let nby = th.div_ceil(sh);
+        for ly in (0..nby).rev() {
+            for kx in (0..nbx).rev() {
+                for dy in 0..sh {
+                    let ty = ly * sh + dy;
+                    if ty >= th {
+                        continue;
+                    }
+                    let src_f = &cel_px[ty * tw..][..tw];
+                    let dst_f = &mut per[dy * sw..][..sw];
+                    let tx0 = kx * sw;
+                    let lim = sw.min(tw.saturating_sub(tx0));
+                    for dx in 0..lim {
+                        let s = src_f[tx0 + dx];
+                        if s[3] <= 0.0 {
+                            continue;
+                        }
+                        let inv_a = 1.0 - s[3];
+                        let d = &mut dst_f[dx];
+                        for ch in 0..4 {
+                            d[ch] = s[ch] + d[ch] * inv_a;
+                        }
+                    }
+                }
+            }
+        }
+        // Reescalamos el periodo `sw × sh` a `w × h` para coincidir con `rejilla`.
+        let mut px = vec![[0.0; 4]; w * h];
+        for y in 0..h {
+            let sy_i = (y * sh / h).min(sh - 1);
+            for x in 0..w {
+                let sx_i = (x * sw / w).min(sw - 1);
+                px[y * w + x] = per[sy_i * sw + sx_i];
+            }
+        }
         Tabla::new(&rejilla, &px, mc).map(Arc::new)
     });
     let pintor = Tabulado { tabla: tabla.clone()?, m: rejilla.m.tras(&mc.inversa()?) };
