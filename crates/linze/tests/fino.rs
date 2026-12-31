@@ -95,7 +95,9 @@ fn tiras_sin_costuras() {
     let (n, f) = (dif(&normal(&d), &normal(&una)), dif(&fina(&d), &normal(&una)));
     // En el mismo color basta sumar las áreas disjuntas, incluso sin sobremuestreo.
     assert!(n.1 <= 1.0, "las tiras deben cubrir lo mismo que la pieza entera: {n:?}");
-    assert!(f.1 < 20.0 && f.0 < 0.5, "fina {f:?}, normal {n:?}");
+    assert!(f.1 <= 1.0 && f.0 < 0.05, "fina {f:?}, normal {n:?}");
+    // Sin otras costuras, no se sobremuestrea de más: ambos caminos coinciden.
+    assert_eq!(normal(&d), fina(&d));
 }
 
 #[test]
@@ -104,6 +106,49 @@ fn tiras_de_distinto_color_conservan_el_sobremuestreo() {
     let v = verdad(&d);
     let (n, f) = (dif(&normal(&d), &v), dif(&fina(&d), &v));
     assert!(n.1 > 50.0 && f.1 < 20.0 && f.0 < 0.3 * n.0, "fina {f:?}, normal {n:?}");
+}
+
+/// Si las tiras del mismo color comparten lados con otras de distinto color, se conserva el sobremuestreo.
+#[test]
+fn tiras_con_vecinas_de_otro_color_conservan_sobremuestreo() {
+    let c = format!(
+        "{} {}",
+        tiras(5.0, |_| "0 0.2 0.4 rg".into()),
+        tiras(5.0, |i| format!("0.8 {} 0.1 rg", (i % 2) as f64 * 0.3)),
+    );
+    let d = abrir(&c, "");
+    let v = verdad(&d);
+    let (n, f) = (dif(&normal(&d), &v), dif(&fina(&d), &v));
+    assert!(f.0 < 0.5 * n.0, "fina {f:?}, normal {n:?}");
+}
+
+/// Un contenido de > 32 KB de tiras del mismo color que `trozos.rs` reparte en varias listas
+/// debe salir idéntico bit a bit con un hilo y con varios hilos.
+#[test]
+fn tiras_en_varias_listas_identicas_con_uno_y_varios_hilos() {
+    let mut c = String::from("0.8572 0.5150 -0.5150 0.8572 30 -20 cm 0.1 0.4 0.7 rg ");
+    let n = 800usize;
+    let ancho = 120.0 / n as f64;
+    for i in 0..n {
+        // Relleno de comentario para superar MINIMO (32 KB) y forzar varias listas en paralelo.
+        let y = (i * 251 % n) as f64 * ancho;
+        c += &format!("0 {y:.5} 120 {ancho:.5} re f % relleno_trozos_0123456789abcdef\n");
+    }
+    assert!(c.len() > 40 * 1024);
+    let mut p = Pdf::new();
+    let (cat, pags) = (p.reservar(), p.reservar());
+    let fl = p.flujo("", c.as_bytes());
+    let pag = p.obj(format!(
+        "<< /Type /Page /Parent {pags} 0 R /MediaBox [0 0 90.3 90.3] /Contents {fl} 0 R /Resources << >> >>"
+    ));
+    p.poner(pags, format!("<< /Type /Pages /Kids [{pag} 0 R] /Count 1 >>"));
+    p.poner(cat, format!("<< /Type /Catalog /Pages {pags} 0 R >>"));
+    let bytes = Arc::new(FuenteMemoria(p.terminar(cat)));
+    let d1 = Documento::abrir_con(bytes.clone(), Arc::new(linze::Hilos::new(1))).expect("abrir 1h");
+    let d8 = Documento::abrir_con(bytes, Arc::new(linze::Hilos::new(8))).expect("abrir 8h");
+    let i1 = d1.dibujar(1, 120).expect("1h");
+    let i8 = d8.dibujar(1, 120).expect("8h");
+    assert_eq!(i1.rgb, i8.rgb, "las tiras entre listas deben ser idénticas con 1 y 8 hilos");
 }
 
 /// Separadas no comparten lados: se pintan como siempre.

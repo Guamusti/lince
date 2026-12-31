@@ -8,7 +8,6 @@
 
 use std::ops::Range;
 
-use crate::mezcla::Tabla;
 use crate::num::Op;
 use crate::ssa::{Codigo, Cruces, Grafo, Id, Nodo, Reparto};
 
@@ -60,52 +59,136 @@ fn sigue(nodos: &[Nodo], ini: usize, p: usize, j: usize) -> bool {
         })
 }
 
+/// Huella de `VENTANA` nodos desde `i`: mezcla operaciones y operandos no-nodo (constantes y entradas),
+/// que en una repetición válida han de coincidir exactamente.
+#[inline]
+fn huella_ventana(nodos: &[Nodo], i: usize) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for x in &nodos[i..i + 8] {
+        let mut w = x.op as u64;
+        if x.a.nodo().is_none() {
+            w ^= (x.a.crudo() as u64) << 8;
+        }
+        if x.b.nodo().is_none() {
+            w ^= (x.b.crudo() as u64).rotate_left(24);
+        }
+        if x.c.nodo().is_none() {
+            w ^= (x.c.crudo() as u64).rotate_left(40);
+        }
+        h = (h ^ w).wrapping_mul(0x100_0000_01b3);
+    }
+    h
+}
+
 pub fn buscar(nodos: &[Nodo], salidas: &[Id]) -> Vec<Repeticion> {
+    buscar_con_tope(nodos, salidas, TOPE_TRABAJO)
+}
+
+fn buscar_con_tope(nodos: &[Nodo], salidas: &[Id], tope: usize) -> Vec<Repeticion> {
     const VENTANA: usize = 8;
+    const ANILLO: usize = 2048; // > TOPE_PERIODO (1024)
+    const MASC_ANILLO: usize = ANILLO - 1;
+    const CUBETAS: usize = 4096;
+    const MASC_CUBETA: usize = CUBETAS - 1;
+
     let n = nodos.len();
-    if n < MINIMO.max(VENTANA) {
+    if n <= MINIMO.max(VENTANA) {
         return vec![];
     }
-    // Siguiente sitio donde empiezan las mismas VENTANA operaciones.
-    let mut siguiente = vec![usize::MAX; n];
-    let mut visto: Tabla<u64, usize> = Tabla::default();
-    // Un byte por operación: caben justo VENTANA.
-    let mut clave = nodos[n - VENTANA + 1..].iter().rev().fold(0u64, |c, x| (c << 8) | x.op as u64);
-    for i in (0..=n - VENTANA).rev() {
-        clave = (clave << 8) | nodos[i].op as u64;
-        if let Some(j) = visto.insert(clave, i) {
-            siguiente[i] = j;
-        }
-    }
-    let mut ultimo_uso = vec![0usize; n];
-    for (i, nodo) in nodos.iter().enumerate() {
-        nodo.operandos().iter().filter_map(|o| o.nodo()).for_each(|j| ultimo_uso[j] = i);
-    }
-    salidas.iter().filter_map(|o| o.nodo()).for_each(|j| ultimo_uso[j] = n);
+    let lim_clave = n - VENTANA;
+    // Ventana deslizante en L1 (40 KiB): solo calcula huellas hasta `i + TOPE_PERIODO`,
+    // así que al saltar un bucle de 130.000 nodos no se hashea su interior.
+    let mut cabeza = [u32::MAX; CUBETAS];
+    let mut claves = [0u64; ANILLO];
+    let mut prev = [u32::MAX; ANILLO];
+    let mut hi = 0usize; // siguiente posición por meter en la ventana
+    let mut ultimo_uso: Option<Vec<usize>> = None;
 
     let mut v = Vec::new();
     let mut trabajo = 0;
     let mut i = 0;
-    'fuera: while i < n && trabajo < TOPE_TRABAJO {
-        let mut s = siguiente[i];
-        for _ in 0..VENTANA {
-            if s == usize::MAX || s - i > TOPE_PERIODO {
+    let mut cands = [0usize; VENTANA];
+    'fuera: while i <= lim_clave && trabajo < tope {
+        let meta_hi = (i + TOPE_PERIODO).min(lim_clave);
+        if hi < i {
+            cabeza.fill(u32::MAX);
+            hi = i;
+        }
+        while hi <= meta_hi {
+            let h = huella_ventana(nodos, hi);
+            let slot = hi & MASC_ANILLO;
+            claves[slot] = h;
+            let b = ((h ^ (h >> 32)) as usize) & MASC_CUBETA;
+            prev[slot] = cabeza[b];
+            cabeza[b] = hi as u32;
+            hi += 1;
+        }
+        let ki = claves[i & MASC_ANILLO];
+        let b = ((ki ^ (ki >> 32)) as usize) & MASC_CUBETA;
+        // Recoger hasta VENTANA candidatos más cercanos en `i+1..=i+TOPE_PERIODO`.
+        // La lista enlazada va de mayor a menor posición; nos quedamos con los menores > i.
+        let mut n_cands = 0usize;
+        let mut cur = cabeza[b];
+        let piso = hi.saturating_sub(ANILLO);
+        while cur != u32::MAX {
+            let s = cur as usize;
+            if s <= i || s < piso {
                 break;
             }
+            // Tambi?n cuentan las colisiones y los candidatos que se descartan.
+            trabajo += 1;
+            if trabajo >= tope {
+                break 'fuera;
+            }
+            let slot = s & MASC_ANILLO;
+            if s - i <= TOPE_PERIODO && claves[slot] == ki {
+                if n_cands < VENTANA {
+                    cands[n_cands] = s;
+                    n_cands += 1;
+                } else {
+                    // Desplazar para conservar los VENTANA menores (más cercanos a `i`).
+                    cands.copy_within(1..VENTANA, 0);
+                    cands[VENTANA - 1] = s;
+                }
+            }
+            cur = prev[slot];
+        }
+        for &s in cands[..n_cands].iter().rev() {
             let p = s - i;
             let mut j = s;
-            while j < n && sigue(nodos, i, p, j) {
+            while j < n {
+                if trabajo >= tope {
+                    break 'fuera;
+                }
+                trabajo += 1;
+                if !sigue(nodos, i, p, j) {
+                    break;
+                }
                 j += 1;
             }
-            trabajo += j - s + 1;
-            if (j - i) / p >= MINIMO
-                && let Some(r) = girar(nodos, i, p, j, &ultimo_uso)
-            {
-                i = r.fin();
-                v.push(r);
-                continue 'fuera;
+            if (j - i) / p >= MINIMO {
+                let uu = ultimo_uso.get_or_insert_with(|| {
+                    let mut u = vec![0usize; n];
+                    for (idx, nodo) in nodos.iter().enumerate() {
+                        for o in [nodo.a, nodo.b, nodo.c] {
+                            if let Some(k) = o.nodo() {
+                                u[k] = idx;
+                            }
+                        }
+                    }
+                    for o in salidas {
+                        if let Some(k) = o.nodo() {
+                            u[k] = n;
+                        }
+                    }
+                    u
+                });
+                if let Some(r) = girar(nodos, i, p, j, uu) {
+                    i = r.fin();
+                    v.push(r);
+                    continue 'fuera;
+                }
             }
-            s = siguiente[s];
         }
         i += 1;
     }
@@ -132,6 +215,8 @@ pub struct Bucle {
     contadores: usize,
     /// (registro, valor)
     salen: Vec<(u16, usize)>,
+    /// Todas las salidas son registros llevados (estado o contadores): no hace falta dejar 1 iteración al saltar.
+    solo_llevados: bool,
 }
 
 /// Puntos a la vez.
@@ -161,23 +246,27 @@ impl Bucle {
         let fuera: Vec<usize> = cuerpo.clone().filter(|&j| cruces.de.contains_key(&en_ultima(j))).collect();
         let dejar: Vec<Id> = llevados.iter().map(|j| j + p).chain(fuera.iter().copied()).map(Id::de_nodo).collect();
         let codigo = rep.repartir(&ins, &dejar)?;
-        let estado = llevados
+        let estado: Vec<(usize, u16, u16)> = llevados
             .iter()
             .zip(&antes)
             .map(|(&j, &a)| (cruces.de[&Id::de_nodo(j)], a, rep.de[&Id::de_nodo(j + p)]))
             .collect();
-        let salen = fuera
+        let mut solo_llevados = true;
+        let salen: Vec<(u16, usize)> = fuera
             .iter()
             .map(|&j| {
                 // Al acabar una iteración, los registros de antes y después se cambian.
                 let reg = match llevados.iter().position(|&l| l + p == j) {
                     Some(k) => antes[k],
-                    None => rep.de[&Id::de_nodo(j)],
+                    None => {
+                        solo_llevados = false;
+                        rep.de[&Id::de_nodo(j)]
+                    }
                 };
                 (reg, cruces.de[&en_ultima(j)])
             })
             .collect();
-        Some(Bucle { codigo, veces: veces as u32, entran, estado, contadores: cuentan.len(), salen })
+        Some(Bucle { codigo, veces: veces as u32, entran, estado, contadores: cuentan.len(), salen, solo_llevados })
     }
 
     pub fn resumen(&self) -> String {
@@ -188,6 +277,7 @@ impl Bucle {
     pub fn evaluar(&self, n: usize, valores: &mut [Vec<f64>]) {
         let mut regs: Vec<Vec<f64>> = self.codigo.registros(ANCHO);
         let puros = self.estado.len() - self.contadores;
+        let min_dejar = if self.solo_llevados { 0 } else { 1 };
         // Estado guardado (algoritmo de Brent), en qué iteración y cuántas lleva y le quedan a cada uno.
         let mut marca: Vec<Vec<f64>> = vec![vec![0.0; ANCHO]; self.estado.len()];
         let mut en_marca = [0u32; ANCHO];
@@ -251,9 +341,9 @@ impl Bucle {
                     }
                     continue;
                 };
-                // Vueltas enteras que se saltan, dejando al menos una iteración por hacer.
-                if quedan[i] > t {
-                    let vueltas = (quedan[i] - 1) / t;
+                // Vueltas enteras que se saltan; solo se deja una iteración si alguna salida no es llevada.
+                if quedan[i] >= t + min_dejar {
+                    let vueltas = (quedan[i] - min_dejar) / t;
                     for (&(_, a, d), m) in self.estado[puros..].iter().zip(&marca[puros..]) {
                         let antes = if fijo[i] { regs[d as usize][i] } else { m[i] };
                         let sube = regs[a as usize][i] - antes;
@@ -306,4 +396,24 @@ fn es_contador(g: &Grafo, r: &Repeticion, j: usize, veces: usize) -> bool {
         }
         _ => false,
     }
+}
+
+#[test]
+fn colisiones_consumen_el_presupuesto_de_busqueda() {
+    use crate::ssa::NADIE;
+    // Las sumas solo tienen operandos nodo: misma huella, pero el segundo
+    // operando cambia sin periodo. Al fondo hay una repetici?n de control.
+    let mut nodos = vec![Nodo { op: Op::Neg, a: NADIE, b: NADIE, c: NADIE }];
+    let mut z = 12345u32;
+    for i in 1..25_000 {
+        z = z.wrapping_mul(1664525).wrapping_add(1013904223);
+        nodos.push(Nodo { op: Op::Suma, a: Id::de_nodo(i - 1), b: Id::de_nodo(z as usize % i), c: NADIE });
+    }
+    for i in 25_000..25_100 {
+        nodos.push(Nodo { op: Op::Neg, a: Id::de_nodo(i - 1), b: NADIE, c: NADIE });
+    }
+    let inicio = std::time::Instant::now();
+    assert!(buscar_con_tope(&nodos, &[], 1_000_000).is_empty());
+    assert_eq!(buscar(&nodos, &[]).len(), 1);
+    assert!(inicio.elapsed().as_secs() < 15);
 }

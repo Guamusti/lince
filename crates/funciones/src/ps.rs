@@ -42,20 +42,48 @@ pub struct Programa {
     salidas: usize,
 }
 
+/// Clase de cada byte para el analizador léxico: 0 espacio, 1 regular, 2 `{`, 3 `}`, 4 `%`.
+const CLASE: [u8; 256] = {
+    let mut t = [1u8; 256];
+    t[b' ' as usize] = 0;
+    t[b'\n' as usize] = 0;
+    t[b'\r' as usize] = 0;
+    t[b'\t' as usize] = 0;
+    t[0x0c] = 0;
+    t[0] = 0;
+    t[b'{' as usize] = 2;
+    t[b'}' as usize] = 3;
+    t[b'%' as usize] = 4;
+    t
+};
+
+/// Potencias exactas de 10 en f64 (hasta 10^22 son exactas bit a bit).
+const POW10: [f64; 23] = [
+    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20,
+    1e21, 1e22,
+];
+
 fn leer(src: &[u8]) -> Option<Vec<Ins>> {
-    let mut v = Vec::with_capacity(src.len() / 4);
+    let mut v = Vec::with_capacity(src.len() / 3);
     let mut abiertos: Vec<usize> = Vec::new();
     let mut i = 0;
+    let len = src.len();
     let mut empezado = false;
-    let regular = |c: u8| !matches!(c, b' ' | b'\n' | b'\r' | b'\t' | 0x0c | 0 | b'{' | b'}' | b'%');
-    while i < src.len() {
-        match src[i] {
-            b'%' => {
-                while i < src.len() && src[i] != b'\n' && src[i] != b'\r' {
+    while i < len {
+        match CLASE[src[i] as usize] {
+            0 => i += 1,
+            1 => {
+                let ini = i;
+                i += 1;
+                while i < len && CLASE[src[i] as usize] == 1 {
                     i += 1;
                 }
+                v.push(palabra(&src[ini..i])?);
+                if v.len() > TOPE_OPS {
+                    return None;
+                }
             }
-            b'{' => {
+            2 => {
                 i += 1;
                 if !empezado {
                     empezado = true;
@@ -67,83 +95,154 @@ fn leer(src: &[u8]) -> Option<Vec<Ins>> {
                 abiertos.push(v.len());
                 v.push(Ins::Bloque(0));
             }
-            b'}' => {
+            3 => {
                 i += 1;
                 match abiertos.pop() {
                     Some(a) => v[a] = Ins::Bloque(v.len() as u32),
                     None => return Some(v), // fin del programa
                 }
             }
-            c if regular(c) => {
-                let ini = i;
-                while i < src.len() && regular(src[i]) {
+            _ => {
+                i += 1;
+                while i < len && src[i] != b'\n' && src[i] != b'\r' {
                     i += 1;
                 }
-                v.push(palabra(&src[ini..i])?);
-                if v.len() > TOPE_OPS {
-                    return None;
-                }
             }
-            _ => i += 1,
         }
     }
     // Sin la llave final: vale si no quedan bloques abiertos.
     abiertos.is_empty().then_some(v)
 }
 
+#[inline]
+fn numero_rapido(p: &[u8]) -> Option<Ins> {
+    let mut idx = 0;
+    let neg = match p[0] {
+        b'-' => {
+            idx = 1;
+            true
+        }
+        b'+' => {
+            idx = 1;
+            false
+        }
+        _ => false,
+    };
+    if idx >= p.len() {
+        return None;
+    }
+    let mut val = 0u64;
+    let mut digitos = 0usize;
+    let mut frac = 0usize;
+    let mut punto = false;
+    while idx < p.len() {
+        let c = p[idx];
+        if c.is_ascii_digit() {
+            if digitos >= 15 {
+                return None;
+            }
+            val = val * 10 + (c - b'0') as u64;
+            digitos += 1;
+            if punto {
+                frac += 1;
+            }
+        } else if c == b'.' && !punto {
+            punto = true;
+        } else {
+            return None;
+        }
+        idx += 1;
+    }
+    if digitos == 0 || frac >= POW10.len() {
+        return None;
+    }
+    // Tanto `val` (<= 10^15 < 2^53) como `POW10[frac]` (<= 10^22) son exactos en f64,
+    // así que una sola división IEEE-754 redondea idéntico a `str::parse::<f64>`.
+    let mut x = val as f64;
+    if frac > 0 {
+        x /= POW10[frac];
+    }
+    if neg {
+        x = -x;
+    }
+    Some(Ins::Num(x, !punto))
+}
+
+#[inline]
 fn palabra(p: &[u8]) -> Option<Ins> {
-    if matches!(p[0], b'0'..=b'9' | b'-' | b'+' | b'.') {
-        // Casi todos son enteros cortos.
-        if p.len() <= 9 && p.iter().all(u8::is_ascii_digit) {
-            let x = p.iter().fold(0u32, |x, c| x * 10 + (c - b'0') as u32);
-            return Some(Ins::Num(x as f64, true));
+    let b0 = p[0];
+    if matches!(b0, b'0'..=b'9' | b'-' | b'+' | b'.') {
+        if let Some(ins) = numero_rapido(p) {
+            return Some(ins);
         }
         let s = std::str::from_utf8(p).ok()?;
         let entero = !p.iter().any(|c| matches!(c, b'.' | b'e' | b'E'));
         return s.parse::<f64>().ok().map(|x| Ins::Num(x, entero));
     }
-    Some(match p {
-        b"add" => Ins::Op(Op::Suma),
-        b"sub" => Ins::Op(Op::Resta),
-        b"mul" => Ins::Op(Op::Mul),
-        b"div" => Ins::Op(Op::Div),
-        b"idiv" => Ins::Op(Op::DivEnt),
-        b"mod" => Ins::Op(Op::Mod),
-        b"neg" => Ins::Op(Op::Neg),
-        b"abs" => Ins::Op(Op::Abs),
-        b"ceiling" => Ins::Op(Op::Techo),
-        b"floor" => Ins::Op(Op::Suelo),
-        b"round" => Ins::Op(Op::Redondeo),
-        b"truncate" | b"cvi" => Ins::Op(Op::Truncar),
-        b"cvr" => Ins::Nada,
-        b"sqrt" => Ins::Op(Op::Raiz),
-        b"sin" => Ins::Op(Op::Seno),
-        b"cos" => Ins::Op(Op::Coseno),
-        b"atan" => Ins::Op(Op::Atan),
-        b"exp" => Ins::Op(Op::Exp),
-        b"ln" => Ins::Op(Op::Ln),
-        b"log" => Ins::Op(Op::Log),
-        b"eq" => Ins::Op(Op::Igual),
-        b"ne" => Ins::Op(Op::Distinto),
-        b"lt" => Ins::Op(Op::Menor),
-        b"le" => Ins::Op(Op::MenorIgual),
-        b"gt" => Ins::AlReves(Op::Menor),
-        b"ge" => Ins::AlReves(Op::MenorIgual),
-        b"and" => Ins::Logica(0),
-        b"or" => Ins::Logica(1),
-        b"xor" => Ins::Logica(2),
-        b"not" => Ins::Logica(3),
-        b"bitshift" => Ins::Op(Op::Desplazar),
-        b"true" => Ins::Num(1.0, false),
-        b"false" => Ins::Num(0.0, false),
-        b"pop" => Ins::Pop,
-        b"exch" => Ins::Exch,
-        b"dup" => Ins::Dup,
-        b"copy" => Ins::Copy,
-        b"index" => Ins::Index,
-        b"roll" => Ins::Roll,
-        b"if" => Ins::If,
-        b"ifelse" => Ins::IfElse,
+    Some(match p.len() {
+        2 => match p {
+            b"if" => Ins::If,
+            b"lt" => Ins::Op(Op::Menor),
+            b"gt" => Ins::AlReves(Op::Menor),
+            b"le" => Ins::Op(Op::MenorIgual),
+            b"ge" => Ins::AlReves(Op::MenorIgual),
+            b"eq" => Ins::Op(Op::Igual),
+            b"ne" => Ins::Op(Op::Distinto),
+            b"or" => Ins::Logica(1),
+            b"ln" => Ins::Op(Op::Ln),
+            _ => return None,
+        },
+        3 => match p {
+            b"mul" => Ins::Op(Op::Mul),
+            b"dup" => Ins::Dup,
+            b"add" => Ins::Op(Op::Suma),
+            b"sub" => Ins::Op(Op::Resta),
+            b"pop" => Ins::Pop,
+            b"sin" => Ins::Op(Op::Seno),
+            b"abs" => Ins::Op(Op::Abs),
+            b"neg" => Ins::Op(Op::Neg),
+            b"not" => Ins::Logica(3),
+            b"mod" => Ins::Op(Op::Mod),
+            b"div" => Ins::Op(Op::Div),
+            b"and" => Ins::Logica(0),
+            b"xor" => Ins::Logica(2),
+            b"cos" => Ins::Op(Op::Coseno),
+            b"exp" => Ins::Op(Op::Exp),
+            b"log" => Ins::Op(Op::Log),
+            b"cvi" => Ins::Op(Op::Truncar),
+            b"cvr" => Ins::Nada,
+            _ => return None,
+        },
+        4 => match p {
+            b"exch" => Ins::Exch,
+            b"copy" => Ins::Copy,
+            b"roll" => Ins::Roll,
+            b"idiv" => Ins::Op(Op::DivEnt),
+            b"sqrt" => Ins::Op(Op::Raiz),
+            b"atan" => Ins::Op(Op::Atan),
+            b"true" => Ins::Num(1.0, false),
+            _ => return None,
+        },
+        5 => match p {
+            b"index" => Ins::Index,
+            b"floor" => Ins::Op(Op::Suelo),
+            b"round" => Ins::Op(Op::Redondeo),
+            b"false" => Ins::Num(0.0, false),
+            _ => return None,
+        },
+        6 => match p {
+            b"ifelse" => Ins::IfElse,
+            _ => return None,
+        },
+        7 => match p {
+            b"ceiling" => Ins::Op(Op::Techo),
+            _ => return None,
+        },
+        8 => match p {
+            b"truncate" => Ins::Op(Op::Truncar),
+            b"bitshift" => Ins::Op(Op::Desplazar),
+            _ => return None,
+        },
         _ => return None,
     })
 }
@@ -192,7 +291,14 @@ fn rodar<T>(p: &mut [T], n: i64, j: i64) -> Option<()> {
 }
 
 /// Ejecuta con símbolos. `None` si la altura de la pila no se puede saber.
-fn simbolico(ins: &[Ins], mut i: usize, fin: usize, p: &mut Vec<(Id, Tipo)>, g: &mut Grafo) -> Option<()> {
+fn simbolico(
+    ins: &[Ins],
+    mut i: usize,
+    fin: usize,
+    p: &mut Vec<(Id, Tipo)>,
+    g: &mut Grafo,
+    libres: &mut Vec<Vec<(Id, Tipo)>>,
+) -> Option<()> {
     let entero = |g: &Grafo, v: (Id, Tipo)| g.constante_de(v.0).filter(|k| k.fract() == 0.0).map(|k| k as i64);
     while i < fin {
         match ins[i] {
@@ -263,20 +369,22 @@ fn simbolico(ins: &[Ins], mut i: usize, fin: usize, p: &mut Vec<(Id, Tipo)>, g: 
                     _ => return None,
                 };
                 let (c, _) = p.pop()?;
-                let mut a = p.clone();
-                simbolico(ins, si.0, si.1, &mut a, g)?;
-                let mut b = std::mem::take(p);
+                let mut a = libres.pop().unwrap_or_default();
+                a.clear();
+                a.extend_from_slice(p);
+                simbolico(ins, si.0, si.1, &mut a, g, libres)?;
                 if let Some((x, y)) = no {
-                    simbolico(ins, x, y, &mut b, g)?;
+                    simbolico(ins, x, y, p, g, libres)?;
                 }
-                if a.len() != b.len() {
+                if a.len() != p.len() {
+                    libres.push(a);
                     return None;
                 }
-                *p = a
-                    .iter()
-                    .zip(&b)
-                    .map(|(&(x, tx), &(y, ty))| (g.elegir(c, x, y), if tx == ty { tx } else { Tipo::Real }))
-                    .collect();
+                for (slot, &(x, tx)) in p.iter_mut().zip(&a) {
+                    let (y, ty) = *slot;
+                    *slot = (g.elegir(c, x, y), if tx == ty { tx } else { Tipo::Real });
+                }
+                libres.push(a);
                 i = sig;
                 continue;
             }
@@ -295,10 +403,11 @@ impl Programa {
     /// Lee y compila un programa. `None` si no es una función tipo 4 válida.
     pub fn new(src: &[u8], dominio: &[(f64, f64)], salidas: usize) -> Option<Programa> {
         let ins = leer(src)?;
-        let mut g = Grafo::new(dominio);
+        let mut g = Grafo::con_capacidad(dominio, ins.len() / 2);
         let mut pila: Vec<(Id, Tipo)> = (0..dominio.len()).map(|i| (g.entrada(i), Tipo::Real)).collect();
+        let mut libres: Vec<Vec<(Id, Tipo)>> = Vec::new();
         // `true` y `false` llegan como reales: se marcan aquí para que la lógica sepa su tipo.
-        let compilado = simbolico(&ins, 0, ins.len(), &mut pila, &mut g)
+        let compilado = simbolico(&ins, 0, ins.len(), &mut pila, &mut g, &mut libres)
             .filter(|_| pila.len() >= salidas)
             .and_then(|_| g.compilar(pila[pila.len() - salidas..].iter().map(|v| v.0).collect()));
         // El programa solo hace falta si no se pudo compilar.
