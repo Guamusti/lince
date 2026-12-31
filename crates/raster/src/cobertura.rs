@@ -162,7 +162,9 @@ pub struct Escaner {
     activas: Vec<Activa>,
     trozos: Vec<Trozo>,
     grupos: Vec<(usize, usize)>,
-    delta: Vec<[i32; LINEAS]>,
+    delta: Vec<[i16; LINEAS]>,
+    /// Acumulador de 32 bits asignado perezosamente solo en losetas con >= 32.767 aristas/vueltas.
+    delta32: Vec<[i32; LINEAS]>,
     /// Aristas por fila y loseta horizontal (`f * nt + t`).
     compactas: Vec<Vec<Compacta>>,
     /// Aristas que cruzan toda la banda y tocan 1 o 2 losetas, separadas por dirección (`+1`, `-1`) y loseta.
@@ -247,7 +249,7 @@ impl Escaner {
         }
         de(&self.aristas) + de(&self.simples) + de(&self.planas) + de(&self.acc) + de(&self.cob) + de(&self.rango)
             + de(&self.por_fila) + self.por_fila.iter().map(de).sum::<usize>()
-            + de(&self.cortes) + de(&self.activas) + de(&self.trozos) + de(&self.grupos) + de(&self.delta)
+            + de(&self.cortes) + de(&self.activas) + de(&self.trozos) + de(&self.grupos) + de(&self.delta) + de(&self.delta32)
             + de(&self.compactas) + self.compactas.iter().map(de).sum::<usize>()
             + self.enteras.iter().map(|v| de(v) + v.iter().map(de).sum::<usize>()).sum::<usize>()
             + de(&self.enteras_v0) + de(&self.fila_v0)
@@ -700,56 +702,124 @@ impl Escaner {
                 continue;
             }
             let n = tw * SUB_X;
-            let delta = &mut self.delta[..n + 1];
             let tope = n as f32;
             let casilla = |x: f32| {
                 let x = if x > 0.0 { x } else { 0.0 };
                 let x = if x < tope { x } else { tope };
                 ((x + DOS23).to_bits() & 0x7f_ffff) as usize
             };
-            for (lista, dir) in [(e0, 1i32), (e1, -1i32)] {
-                for &[x0, m] in lista {
-                    let x = x0 + m * ini;
-                    let mut c = [0usize; LINEAS];
-                    for l in 0..LINEAS {
-                        c[l] = casilla(x + m * linea[l] + fase[l]);
-                    }
-                    for l in 0..LINEAS {
-                        let d = &mut delta[c[l]][l];
-                        *d = d.wrapping_add(dir);
-                    }
-                }
-            }
-            for &c in comp {
-                let dir = c.dir as i32;
-                if c.a == 0 && c.b == LINEAS as u8 {
-                    let mut idx = [0usize; LINEAS];
-                    for l in 0..LINEAS {
-                        idx[l] = casilla(c.x + c.m * linea[l] + fase[l]);
-                    }
-                    for l in 0..LINEAS {
-                        let d = &mut delta[idx[l]][l];
-                        *d = d.wrapping_add(dir);
-                    }
-                } else {
-                    let a = c.a as usize;
-                    let b = c.b as usize;
-                    for l in a..b {
-                        let d = &mut delta[casilla(c.x + c.m * linea[l] + fase[l])][l];
-                        *d = d.wrapping_add(dir);
+            let max_v = ve
+                .unsigned_abs()
+                .saturating_add(vf.iter().map(|v| v.unsigned_abs()).max().unwrap_or(0))
+                .saturating_add((e0.len() + e1.len() + comp.len()) as u32);
+            if max_v < i16::MAX as u32 {
+                let v_ini16: [i16; LINEAS] = v_ini.map(|v| v as i16);
+                let delta = &mut self.delta[..n + 1];
+                for (lista, dir) in [(e0, 1i16), (e1, -1i16)] {
+                    for &[x0, m] in lista {
+                        let x = x0 + m * ini;
+                        let mut c = [0usize; LINEAS];
+                        for l in 0..LINEAS {
+                            c[l] = casilla(x + m * linea[l] + fase[l]);
+                        }
+                        for l in 0..LINEAS {
+                            let d = &mut delta[c[l]][l];
+                            *d = d.wrapping_add(dir);
+                        }
                     }
                 }
-            }
-            match regla {
-                Regla::NoNulo => sumar_densa::<false>(delta, &mut self.cob[tx0..tx1], v_ini),
-                Regla::ParImpar => sumar_densa::<true>(delta, &mut self.cob[tx0..tx1], v_ini),
+                for &c in comp {
+                    let dir = c.dir as i16;
+                    if c.a == 0 && c.b == LINEAS as u8 {
+                        let mut idx = [0usize; LINEAS];
+                        for l in 0..LINEAS {
+                            idx[l] = casilla(c.x + c.m * linea[l] + fase[l]);
+                        }
+                        for l in 0..LINEAS {
+                            let d = &mut delta[idx[l]][l];
+                            *d = d.wrapping_add(dir);
+                        }
+                    } else {
+                        let a = c.a as usize;
+                        let b = c.b as usize;
+                        for l in a..b {
+                            let d = &mut delta[casilla(c.x + c.m * linea[l] + fase[l])][l];
+                            *d = d.wrapping_add(dir);
+                        }
+                    }
+                }
+                match regla {
+                    Regla::NoNulo => sumar_densa::<false>(delta, &mut self.cob[tx0..tx1], v_ini16),
+                    Regla::ParImpar => sumar_densa::<true>(delta, &mut self.cob[tx0..tx1], v_ini16),
+                }
+            } else {
+                if self.delta32.len() < max_n + 1 {
+                    self.delta32.resize(max_n + 1, [0; LINEAS]);
+                }
+                let delta = &mut self.delta32[..n + 1];
+                for (lista, dir) in [(e0, 1i32), (e1, -1i32)] {
+                    for &[x0, m] in lista {
+                        let x = x0 + m * ini;
+                        let mut c = [0usize; LINEAS];
+                        for l in 0..LINEAS {
+                            c[l] = casilla(x + m * linea[l] + fase[l]);
+                        }
+                        for l in 0..LINEAS {
+                            let d = &mut delta[c[l]][l];
+                            *d = d.wrapping_add(dir);
+                        }
+                    }
+                }
+                for &c in comp {
+                    let dir = c.dir as i32;
+                    if c.a == 0 && c.b == LINEAS as u8 {
+                        let mut idx = [0usize; LINEAS];
+                        for l in 0..LINEAS {
+                            idx[l] = casilla(c.x + c.m * linea[l] + fase[l]);
+                        }
+                        for l in 0..LINEAS {
+                            let d = &mut delta[idx[l]][l];
+                            *d = d.wrapping_add(dir);
+                        }
+                    } else {
+                        let a = c.a as usize;
+                        let b = c.b as usize;
+                        for l in a..b {
+                            let d = &mut delta[casilla(c.x + c.m * linea[l] + fase[l])][l];
+                            *d = d.wrapping_add(dir);
+                        }
+                    }
+                }
+                match regla {
+                    Regla::NoNulo => sumar_densa32::<false>(delta, &mut self.cob[tx0..tx1], v_ini),
+                    Regla::ParImpar => sumar_densa32::<true>(delta, &mut self.cob[tx0..tx1], v_ini),
+                }
             }
         }
     }
 }
 
-/// Cuenta las muestras de dentro de cada píxel y deja las casillas a cero.
-fn sumar_densa<const PAR_IMPAR: bool>(delta: &mut [[i32; LINEAS]], cob: &mut [f32], mut v: [i32; LINEAS]) {
+/// Cuenta las muestras de dentro de cada píxel (ruta rápida en 16 bits) y deja las casillas a cero.
+fn sumar_densa<const PAR_IMPAR: bool>(delta: &mut [[i16; LINEAS]], cob: &mut [f32], mut v: [i16; LINEAS]) {
+    for (c, bloque) in cob.iter_mut().zip(delta.as_chunks_mut::<SUB_X>().0) {
+        let mut m = [0i16; LINEAS];
+        for d in bloque.iter_mut() {
+            let dv = *d;
+            *d = [0; LINEAS];
+            for l in 0..LINEAS {
+                v[l] = v[l].wrapping_add(dv[l]);
+                m[l] += if PAR_IMPAR { v[l] & 1 } else { (v[l] != 0) as i16 };
+            }
+        }
+        *c = m.iter().map(|&m| m as i32).sum::<i32>() as f32 * (1.0 / (SUB_X * LINEAS) as f32);
+    }
+    if let Some(d) = delta.last_mut() {
+        *d = [0; LINEAS];
+    }
+}
+
+/// Cuenta las muestras de dentro de cada píxel en 32 bits cuando las vueltas pueden superar 16 bits.
+fn sumar_densa32<const PAR_IMPAR: bool>(delta: &mut [[i32; LINEAS]], cob: &mut [f32], mut v: [i32; LINEAS]) {
     for (c, bloque) in cob.iter_mut().zip(delta.as_chunks_mut::<SUB_X>().0) {
         let mut m = [0i32; LINEAS];
         for d in bloque.iter_mut() {
