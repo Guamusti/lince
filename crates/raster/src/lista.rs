@@ -405,6 +405,88 @@ impl Lista {
         self.ops.is_empty()
     }
 
+    /// Mueve las operaciones desde `desde` al final de `dst`, copiando sus geometrías, estampas y motas.
+    /// Solo se usa cuando un objeto de texto opaco pasa a translúcido a mitad de un `BT..ET` con `/TK true`.
+    pub fn extraer_cola(&mut self, desde: usize, dst: &mut Lista) {
+        if desde >= self.ops.len() {
+            return;
+        }
+        let copiar_geo = |src: &Lista, dst: &mut Lista, g: Geo| -> Geo {
+            let sub0 = dst.fines.len() as u32;
+            let pt0 = dst.pts.len() as u32;
+            let mut p_ini = g.pt0 as usize;
+            let mut tiene_vueltas = false;
+            for s in g.sub0 as usize..g.sub1 as usize {
+                let p_fin = src.fines[s] as usize;
+                dst.pts.extend_from_slice(&src.pts[p_ini..p_fin]);
+                dst.fines.push(dst.pts.len() as u32);
+                let v = src.vueltas.get(s).copied().unwrap_or(0);
+                if v != 0 {
+                    tiene_vueltas = true;
+                }
+                p_ini = p_fin;
+            }
+            if tiene_vueltas {
+                if dst.vueltas.len() < sub0 as usize {
+                    dst.vueltas.resize(sub0 as usize, 0);
+                }
+                for s in g.sub0 as usize..g.sub1 as usize {
+                    dst.vueltas.push(src.vueltas.get(s).copied().unwrap_or(0));
+                }
+            }
+            let sub1 = dst.fines.len() as u32;
+            Geo { sub0, sub1, pt0, regla: g.regla, forma: g.forma, caja: g.caja, cimas: g.cimas }
+        };
+        let ops: Vec<Op> = self.ops.drain(desde..).collect();
+        for op in ops {
+            match op {
+                Op::Guardar => dst.ops.push(Op::Guardar),
+                Op::Restaurar => dst.ops.push(Op::Restaurar),
+                Op::Recortar(g) => {
+                    let ng = copiar_geo(self, dst, g);
+                    dst.ops.push(Op::Recortar(ng));
+                }
+                Op::Pintar(g, t) => {
+                    if let Some(ex) = &t.extra {
+                        dst.funde |= ex.mezcla != Mezcla::Normal;
+                    }
+                    let ng = copiar_geo(self, dst, g);
+                    dst.ops.push(Op::Pintar(ng, t));
+                }
+                Op::Glifos(i, f, caja, t) => {
+                    let ni = dst.estampas.len() as u32;
+                    for est in &self.estampas[i as usize..f as usize] {
+                        let m = dst.agregar_mascara(self.mascaras[est.mascara as usize].clone());
+                        dst.estampas.push(Estampa { x: est.x, y: est.y, mascara: m });
+                    }
+                    let nf = dst.estampas.len() as u32;
+                    dst.ops.push(Op::Glifos(ni, nf, caja, t));
+                }
+                Op::Motas(i, f, t) => {
+                    let ni = dst.motas.len() as u32;
+                    dst.motas.extend_from_slice(&self.motas[i as usize..f as usize]);
+                    let nf = dst.motas.len() as u32;
+                    dst.ops.push(Op::Motas(ni, nf, t));
+                }
+                Op::Discos(i, f, r, t) => {
+                    let ni = dst.discos.len() as u32;
+                    dst.discos.extend_from_slice(&self.discos[i as usize..f as usize]);
+                    let nf = dst.discos.len() as u32;
+                    dst.ops.push(Op::Discos(ni, nf, r, t));
+                }
+                Op::Patron(mut p) => {
+                    p.geo = copiar_geo(self, dst, p.geo);
+                    dst.ops.push(Op::Patron(p));
+                }
+                Op::Grupo(g) => {
+                    dst.funde |= g.mezcla != Mezcla::Normal || (!g.aislado && g.lista.funde);
+                    dst.anidado += g.lista.peso() + g.capa.as_ref().map_or(0, |c| c.px.len() * 16);
+                    dst.ops.push(Op::Grupo(g));
+                }
+            }
+        }
+    }
+
     /// Bytes que ocupa, más o menos.
     pub fn peso(&self) -> usize {
         self.ops.len() * size_of::<Op>()

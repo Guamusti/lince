@@ -124,7 +124,7 @@ pub fn caja(doc: &Documento, d: &Dic) -> Option<Caja> {
 }
 
 /// Píxeles enteros que tocan una caja, dentro de un marco.
-fn enteros(c: &Caja, marco: Marco) -> Option<Marco> {
+pub(crate) fn enteros(c: &Caja, marco: Marco) -> Option<Marco> {
     let (x, y, w, h) = marco;
     let a = c.x0.floor().max(x as f64);
     let b = c.y0.floor().max(y as f64);
@@ -465,7 +465,7 @@ impl<'a> Interprete<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn poner_grupo(
+    pub(crate) fn poner_grupo(
         &mut self,
         d: Destino,
         (x, y, w, h): Marco,
@@ -506,12 +506,16 @@ impl<'a> Interprete<'a> {
         let e = std::mem::replace(&mut self.estado, e);
         let pila = std::mem::take(&mut self.pila);
         let grabado = std::mem::replace(&mut self.grabado, false);
+        let objetivo = self.fuentes.guardar_objetivo();
         let r = f(self);
+        let cerrada_txt = self.cerrar_texto();
         let cerrada = self.cerrar_pila(0);
+        self.fuentes.restaurar_objetivo(objetivo);
         self.grabado = grabado;
         self.pila = pila;
         self.estado = e;
         let d = std::mem::replace(&mut self.destino, d);
+        cerrada_txt?;
         cerrada?;
         Ok((d, r))
     }
@@ -809,6 +813,11 @@ impl<'a> Interprete<'a> {
                 b"Font" => {
                     if let Some([f, t]) = doc.resolver(o)?.como_array() {
                         self.poner_fuente(f, doc.numero(t).unwrap_or(0.0));
+                    }
+                }
+                b"TK" => {
+                    if let Objeto::Bool(b) = *doc.resolver(o)? {
+                        self.estado.texto.golpe = b;
                     }
                 }
                 _ => {}

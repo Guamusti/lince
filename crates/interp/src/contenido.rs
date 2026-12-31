@@ -1416,6 +1416,7 @@ pub fn dibujar_pagina<const N: usize>(
     it.hilos = opciones.hilos;
     it.fusion_fina = opciones.fusion_fina;
     let origen = it.ejecutar_pagina(origen)?;
+    it.cerrar_texto()?;
     it.cerrar_pila(0)?;
     if let Some(d) = dic.como_dic().filter(|d| d.contiene(b"Annots")) {
         // El contenido puede haber dejado cualquier estado: se empieza de cero, sin sus recortes.

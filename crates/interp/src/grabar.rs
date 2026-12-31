@@ -91,6 +91,10 @@ impl Destino {
         self.obra.is_some()
     }
 
+    pub fn previas_len(&self) -> usize {
+        self.previas.len()
+    }
+
     /// Pasa lo grabado a la obra, y la presta. Si no la hay, empieza una, que con `espera` no pinta hasta que sea seguro
     /// que [`Destino::bytes`] no miraría las costuras. `None` si no hay memoria.
     pub fn prestar(&mut self, espera: bool) -> Option<Obra> {

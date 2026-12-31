@@ -10,6 +10,8 @@ use sintaxis::{Nombre, Objeto, Resultado};
 
 use crate::contenido::{Interprete, es_regular, numero};
 use crate::fuente::{CacheFuentes, ClaveGlifo, Dibujo, Fuente, Glifo, contornear};
+use crate::grabar::Destino;
+use crate::objetos::enteros;
 
 /// Centinelas de la caché local de glifos dentro de una `Lista`.
 const NO_CACHEADO: u32 = u32::MAX;
@@ -40,11 +42,13 @@ pub struct EstadoTexto {
     linea: f64,
     sube: f64,
     modo: u8,
+    /// Bandera `/TK` (ISO 32000-1, 9.3.8): por defecto `true` (knockout entre glifos del mismo `BT..ET`).
+    pub golpe: bool,
 }
 
 impl Default for EstadoTexto {
     fn default() -> Self {
-        EstadoTexto { fuente: None, tam: 0.0, letra: 0.0, palabra: 0.0, ancho: 1.0, linea: 0.0, sube: 0.0, modo: 0 }
+        EstadoTexto { fuente: None, tam: 0.0, letra: 0.0, palabra: 0.0, ancho: 1.0, linea: 0.0, sube: 0.0, modo: 0, golpe: true }
     }
 }
 
@@ -66,19 +70,44 @@ impl PartialEq for EstadoTexto {
             (Some(a), Some(b)) => Arc::ptr_eq(&**a, &**b),
             (a, b) => a.is_none() && b.is_none(),
         };
-        let n = |e: &Self| (e.tam, e.letra, e.palabra, e.ancho, e.linea, e.sube, e.modo);
+        let n = |e: &Self| (e.tam, e.letra, e.palabra, e.ancho, e.linea, e.sube, e.modo, e.golpe);
         misma && n(self) == n(o)
     }
 }
 
 /// Lo que dura un objeto de texto, entre `BT` y `ET`.
-#[derive(Default)]
-struct Objetivo {
+pub(crate) struct Objetivo {
     /// Matriz de texto y de línea.
     tm: Matriz,
     tlm: Matriz,
     /// Contornos de los modos 4 a 7, que recortan en `ET`.
     recorte: Option<Trayecto>,
+    /// Valor de `/TK` al abrir el `BT`.
+    golpe: bool,
+    /// Si estamos dentro de un `BT..ET`.
+    en_bt: bool,
+    /// Posición en `destino.lista.ops` al empezar el `BT` (por si luego se abre grupo knockout).
+    bt_op_ini: usize,
+    bt_previas: usize,
+    bt_pintado: bool,
+    /// Destino exterior mientras este `BT..ET` se graba en un grupo knockout no aislado.
+    grupo_padre: Option<Destino>,
+}
+
+impl Default for Objetivo {
+    fn default() -> Self {
+        Self {
+            tm: Matriz::default(),
+            tlm: Matriz::default(),
+            recorte: None,
+            golpe: true,
+            en_bt: false,
+            bt_op_ini: 0,
+            bt_previas: 0,
+            bt_pintado: false,
+            grupo_padre: None,
+        }
+    }
 }
 
 pub struct Fuentes<'a> {
@@ -138,6 +167,14 @@ impl<'a> Fuentes<'a> {
 impl<'a> Fuentes<'a> {
     pub fn cache(&self) -> &'a CacheFuentes {
         self.cache
+    }
+
+    pub(crate) fn guardar_objetivo(&mut self) -> Objetivo {
+        std::mem::take(&mut self.t)
+    }
+
+    pub(crate) fn restaurar_objetivo(&mut self, o: Objetivo) {
+        self.t = o;
     }
 }
 
@@ -356,8 +393,20 @@ impl Interprete<'_> {
         let uno = n.last().copied().filter(|v| v.is_finite());
         let dos = n.last_chunk::<2>().copied().filter(|v| v[0].is_finite() && v[1].is_finite());
         match op {
-            b"BT" => self.fuentes.t = Objetivo::default(),
+            b"BT" => {
+                self.cerrar_texto()?;
+                self.fuentes.t = Objetivo {
+                    golpe: self.estado.texto.golpe,
+                    en_bt: true,
+                    bt_op_ini: self.destino.lista.ops.len(),
+                    bt_previas: self.destino.previas_len(),
+                    bt_pintado: self.destino.pintado(),
+                    ..Default::default()
+                };
+            }
             b"ET" => {
+                self.cerrar_texto()?;
+                self.fuentes.t.en_bt = false;
                 if let Some(mut t) = self.fuentes.t.recorte.take() {
                     t.terminar();
                     self.recortar(&t, Regla::NoNulo)?;
@@ -468,8 +517,60 @@ impl Interprete<'_> {
         r
     }
 
+    /// Si el objeto de texto activo tenía abierto un grupo knockout (`/TK true`), lo cierra y lo añade al destino padre.
+    pub(crate) fn cerrar_texto(&mut self) -> Resultado<()> {
+        let Some(padre) = self.fuentes.t.grupo_padre.take() else { return Ok(()) };
+        let grupo = std::mem::replace(&mut self.destino, padre);
+        let marco = if grupo.pintado() {
+            Some(grupo.marco)
+        } else {
+            grupo.caja_pintas().flatten().and_then(|c| enteros(&c, self.destino.marco))
+        };
+        if let Some(marco) = marco {
+            self.poner_grupo(grupo, marco, 1.0, Mezcla::Normal, None, false, 1)?;
+        }
+        Ok(())
+    }
+
+    /// Abre un grupo knockout no aislado para el `BT..ET` en curso, arrastrando los glifos ya emitidos en él.
+    fn abrir_grupo_texto(&mut self) {
+        let Some(marco) = enteros(&self.estado.visible, self.destino.marco) else { return };
+        let mut nuevo = self.destino.otro(marco);
+        nuevo.lista.golpe = true;
+        if self.fuentes.t.en_bt
+            && !self.fuentes.t.bt_pintado
+            && !self.destino.pintado()
+            && self.destino.previas_len() == self.fuentes.t.bt_previas
+            && self.fuentes.t.bt_op_ini < self.destino.lista.ops.len()
+        {
+            let ini = self.fuentes.t.bt_op_ini;
+            let seguro = !self.destino.lista.ops[ini..]
+                .iter()
+                .any(|op| matches!(op, Op::Guardar | Op::Restaurar | Op::Recortar(_)));
+            if seguro {
+                self.destino.lista.extraer_cola(ini, &mut nuevo.lista);
+            }
+        }
+        let padre = std::mem::replace(&mut self.destino, nuevo);
+        self.fuentes.t.grupo_padre = Some(padre);
+    }
+
     /// Escribe con `f` todo lo de un operador, que es un solo path: las letras que se montan no se pintan dos veces.
     fn mostrar_con(&mut self, f: impl Fn(&mut Self, &mut Escrito) -> Resultado<()>) -> Resultado<()> {
+        let modo = self.estado.texto.modo;
+        let rellena = matches!(modo, 0 | 2 | 4 | 6);
+        let traza = matches!(modo, 1 | 2 | 5 | 6);
+        let translucido = (rellena && self.estado.alfa_relleno < 1.0)
+            || (traza && self.estado.alfa_trazo < 1.0)
+            || ((rellena || traza) && (self.estado.mezcla != Mezcla::Normal || self.estado.mascara.is_some()));
+        if translucido
+            && self.fuentes.t.golpe
+            && self.fuentes.t.grupo_padre.is_none()
+            && !self.destino.lista.golpe
+            && !self.destino.celda
+        {
+            self.abrir_grupo_texto();
+        }
         // Solo compensa `motear` en texto diminuto (<= 6 px, tope de `Menudo`); en texto normal evita re-ejecutar `TJ`.
         let e = &self.estado;
         // En tinta lisa la banda aplica el recorte al componer la cobertura de cada píxel.
@@ -477,8 +578,9 @@ impl Interprete<'_> {
             && e.mezcla == Mezcla::Normal
             && e.relleno.patron.is_none()
             && !e.relleno.espacio.es_nada()
-            && !self.destino.lista.golpe;
-        let motear = if e.texto.modo == 0 && !self.destino.celda && (e.recto || liso) {
+            && !self.destino.lista.golpe
+            && !(!self.fuentes.t.golpe && translucido);
+        let motear = if e.texto.modo == 0 && !self.destino.celda && liso && (e.recto || liso) {
             let base = e.ctm.tras(&self.fuentes.t.tm);
             let sx = e.texto.tam * e.texto.ancho;
             let sy = e.texto.tam;
@@ -534,7 +636,11 @@ impl Interprete<'_> {
         {
             let rgb = self.estado.relleno.rgb;
             let (ini, fin) = (s.est_ini, s.est_fin);
-            let fusionado = if let Some(Op::Glifos(p_ini, p_fin, p_caja, p_tinta)) = self.destino.lista.ops.last_mut()
+            let puede_fusionar = !self.fuentes.t.en_bt
+                || self.fuentes.t.grupo_padre.is_some()
+                || self.destino.lista.ops.len() > self.fuentes.t.bt_op_ini;
+            let fusionado = if puede_fusionar
+                && let Some(Op::Glifos(p_ini, p_fin, p_caja, p_tinta)) = self.destino.lista.ops.last_mut()
                 && *p_fin == ini
                 && fin - *p_ini <= 256
                 && p_tinta.rgb == rgb
@@ -651,6 +757,12 @@ impl Interprete<'_> {
         let sube_f = base_lin.d * sube;
         let visible = self.estado.visible;
         let tam_px = base_f.a.hypot(base_f.b).max(base_f.c.hypot(base_f.d));
+        let rellena = matches!(modo, 0 | 2 | 4 | 6);
+        let traza = matches!(modo, 1 | 2 | 5 | 6);
+        let translucido = (rellena && self.estado.alfa_relleno < 1.0)
+            || (traza && self.estado.alfa_trazo < 1.0)
+            || ((rellena || traza) && (self.estado.mezcla != Mezcla::Normal || self.estado.mascara.is_some()));
+        let individual = ver && (rellena || traza) && (self.destino.lista.golpe || (!self.fuentes.t.golpe && translucido));
         let volcable = modo == 0
             && !self.destino.celda
             && !self.destino.lista.golpe
@@ -659,7 +771,7 @@ impl Interprete<'_> {
             && self.estado.mezcla == Mezcla::Normal
             && self.estado.mascara.is_none()
             && !self.estado.relleno.espacio.es_nada();
-        let estampable = ver && !t.motear && volcable && tam_px >= 4.0 && tam_px <= TOPE_LADO_GLIFO as f64;
+        let estampable = ver && !individual && !t.motear && volcable && tam_px >= 4.0 && tam_px <= TOPE_LADO_GLIFO as f64;
         if estampable {
             self.fuentes.sincronizar_lista(self.destino.lista.sello);
         }
@@ -818,7 +930,12 @@ impl Interprete<'_> {
                         if montadas {
                             return Ok(());
                         }
-                        if volcable && t.t.puntos.len() >= TOPE_PUNTOS_TEXTO {
+                        if individual && !t.t.is_empty() {
+                            self.pintar_texto(&mut t.t)?;
+                            t.t.vaciar();
+                            t.ultimos.clear();
+                            t.primeros = None;
+                        } else if volcable && t.t.puntos.len() >= TOPE_PUNTOS_TEXTO {
                             // La primera pasada aún puede repetirse si dos letras se pisan.
                             // No dejar en la página tinta que no se pueda deshacer.
                             if t.motear {
@@ -929,11 +1046,12 @@ impl Interprete<'_> {
         let recursos = t.recursos.clone().or_else(|| self.recursos.clone());
         let recursos = std::mem::replace(&mut self.recursos, recursos);
         let r = self.directo(proc, ctm, &Caja::TODO);
+        let rc = self.cerrar_texto();
         self.recursos = recursos;
         self.sin_color = sin_color;
         self.fuentes.t = objetivo;
         self.salir(o.como_ref());
-        r
+        r.and(rc)
     }
 }
 
