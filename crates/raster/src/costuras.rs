@@ -115,11 +115,12 @@ pub(crate) fn plan_costuras(
         let trozo = &pares[b0..b1];
         let mut idx = 0;
         while idx < trozo.len() {
-            let (n, mut sumar) = if trozo.len() - idx >= 2 && !listas[trozo[idx].0 as usize].0.golpe {
+            let (n, tipo) = if trozo.len() - idx >= 2 && !listas[trozo[idx].0 as usize].0.golpe {
                 tiras_multi(listas, &trozo[idx..], ancho, &mut intervalos)
             } else {
-                (1, false)
+                (1, TipoTiras::Ninguna)
             };
+            let mut sumar = tipo == TipoTiras::Lisas;
             if sumar {
                 // Garantizar que cualquier subconjunto que caiga en una banda también cumple el largo mínimo.
                 sumar = trozo[idx..idx + n].iter().all(|&(lk, ok)| {
@@ -194,11 +195,30 @@ pub(crate) fn plan_costuras(
     Some((fino, bandas))
 }
 
-/// Tiras consecutivas de igual color, aunque cambie la opacidad. Proyectadas sobre la
-/// normal del primer lado largo, sus intervalos deben ser disjuntos en cualquier orden.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TipoTiras {
+    Ninguna,
+    Lisas,
+    Pintadas,
+}
+
+/// Tiras consecutivas de igual color (o rectángulos adyacentes pintados con imagen/sombreado).
+/// Proyectadas sobre la normal del primer lado largo, sus intervalos deben ser disjuntos en cualquier orden.
 /// Devuelve también cuántas se comprobaron si falló, para no volver a ordenar cada sufijo.
-pub(crate) fn tiras(l: &Lista, ids: &[u32], ancho: usize, intervalos: &mut Vec<(f64, f64)>) -> (usize, bool) {
-    tiras_por(ids, |&i| pieza_de(l, i), ancho, intervalos)
+pub(crate) fn tiras(l: &Lista, ids: &[u32], ancho: usize, intervalos: &mut Vec<(f64, f64)>) -> (usize, TipoTiras) {
+    let min_lisa = (ancho as f64 * 0.5).max(2.0);
+    let (n, ok) = tiras_por(ids, |&i| pieza_de(l, i), min_lisa, intervalos);
+    if ok {
+        return (n, TipoTiras::Lisas);
+    }
+    if pieza_pintada(l, ids[0]).is_some() {
+        let (np, okp) = tiras_por(ids, |&i| pieza_pintada(l, i), 2.0, intervalos);
+        if okp {
+            return (np, TipoTiras::Pintadas);
+        }
+        return (np, TipoTiras::Ninguna);
+    }
+    (n, TipoTiras::Ninguna)
 }
 
 /// Lo mismo que [`tiras`] pero sobre pares `(lista, op)` que cruzan varias listas consecutivas.
@@ -207,8 +227,21 @@ pub(crate) fn tiras_multi(
     pares: &[(u32, u32)],
     ancho: usize,
     intervalos: &mut Vec<(f64, f64)>,
-) -> (usize, bool) {
-    tiras_por(pares, |&(li, oi)| pieza_de(&listas[li as usize].0, oi), ancho, intervalos)
+) -> (usize, TipoTiras) {
+    let min_lisa = (ancho as f64 * 0.5).max(2.0);
+    let (n, ok) = tiras_por(pares, |&(li, oi)| pieza_de(&listas[li as usize].0, oi), min_lisa, intervalos);
+    if ok {
+        return (n, TipoTiras::Lisas);
+    }
+    let (li0, oi0) = pares[0];
+    if pieza_pintada(&listas[li0 as usize].0, oi0).is_some() {
+        let (np, okp) = tiras_por(pares, |&(li, oi)| pieza_pintada(&listas[li as usize].0, oi), 2.0, intervalos);
+        if okp {
+            return (np, TipoTiras::Pintadas);
+        }
+        return (np, TipoTiras::Ninguna);
+    }
+    (n, TipoTiras::Ninguna)
 }
 
 fn pieza_de(l: &Lista, i: u32) -> Option<(&[Punto], [f32; 3])> {
@@ -220,10 +253,23 @@ fn pieza_de(l: &Lista, i: u32) -> Option<(&[Punto], [f32; 3])> {
     (p.len() == 4).then_some((p, t.rgb))
 }
 
+fn pieza_pintada(l: &Lista, i: u32) -> Option<(&[Punto], [f32; 3])> {
+    let Op::Pintar(g, t) = &l.ops[i as usize] else { return None };
+    if g.forma != crate::lista::Forma::Rect || g.sub1 != g.sub0 + 1 {
+        return None;
+    }
+    let ex = t.extra.as_deref()?;
+    if ex.pintor.is_none() || ex.mezcla != crate::Mezcla::Normal || ex.mascara.is_some() {
+        return None;
+    }
+    let p = l.subs(g).next()?;
+    (p.len() == 4).then_some((p, [0.0; 3]))
+}
+
 fn tiras_por<'a, T>(
     items: &[T],
     pieza: impl Fn(&T) -> Option<(&'a [Punto], [f32; 3])>,
-    ancho: usize,
+    min_largo: f64,
     intervalos: &mut Vec<(f64, f64)>,
 ) -> (usize, bool) {
     let Some((p, rgb)) = pieza(&items[0]) else { return (1, false) };
@@ -232,7 +278,7 @@ fn tiras_por<'a, T>(
     let (dx, dy) = if a.0.hypot(a.1) > b.0.hypot(b.1) { a } else { b };
     let largo = dx.hypot(dy);
     // Evitar barrer la banda entera por cada par de figuras pequeñas.
-    if largo < (ancho as f64 * 0.5).max(2.0) || !largo.is_finite() {
+    if largo < min_largo || !largo.is_finite() {
         return (1, false);
     }
     let (nx, ny) = (-dy / largo, dx / largo);

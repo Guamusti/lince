@@ -4,8 +4,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use crate::cobertura::{Escaner, Trecho};
-use crate::costuras::{descarta, plan_costuras};
-use crate::lista::{Mota, Capa, Celda, EnTabla, Extra, Forma, Geo, Grupo, Lista, Op, RellenoPatron, Tinta};
+use crate::costuras::{TipoTiras, descarta, plan_costuras};
+use crate::lista::{Capa, Celda, EnTabla, Extra, Forma, Geo, Grupo, Lista, Mota, Op, Pintor, RellenoPatron, Tinta};
 use crate::mezcla::{Mezcla, Px, componer, desmultiplicar, normal};
 use crate::recorte::{Corte, Libres, Nivel, Tmp};
 use crate::tabla::{Rejilla, Tabla, Tabulado};
@@ -49,6 +49,7 @@ pub struct Taller {
     colores: Vec<Px>,
     intervalos: Vec<(f64, f64)>,
     tinta_tiras: Vec<f32>,
+    rgba_tiras: Vec<Px>,
     pares: Vec<(u32, u32)>,
     /// Los píxeles de la banda, si no son de una capa.
     px: Vec<Px>,
@@ -56,8 +57,8 @@ pub struct Taller {
     pend: Vec<Option<Pend>>,
     /// Los de los grupos que ya se han compuesto.
     sueltos: Vec<Vec<Px>>,
-    /// No dibujar celdas anidadas: solo su color medio.
-    solo_medias: bool,
+    /// Profundidad de cálculo de medias de celdas anidadas (evita recursión profunda en patrones diminutos).
+    prof_media: u8,
 }
 
 /// Un tramo de un color que aún no se ha escrito del todo.
@@ -1299,13 +1300,32 @@ impl<'a> Banda<'a> {
     }
 
     fn patron(&mut self, t: &mut Taller, lista: &Lista, p: &RellenoPatron, m: Option<&Matriz>) {
+        const TOPE_PROF_MEDIA: u8 = 4;
         let caja = self.caja_de(&p.geo, m);
         let Some(v) = self.dentro(&caja) else { return };
         let mc = m.map_or(p.m, |m| m.tras(&p.m));
         let (px, py) = p.celda.paso;
+        let vx = mc.vector(Punto::new(px, 0.0));
+        let vy = mc.vector(Punto::new(0.0, py));
+        let (lx, ly) = (vx.x.hypot(vx.y), vy.x.hypot(vy.y));
         let lado = (mc.det() * px * py).abs().sqrt();
-        let fina = self.fina || t.solo_medias;
+        let fina = self.fina || t.prof_media > 0;
         let min = if fina { CELDA_MIN } else { CELDA_MIN / SS as f64 };
+        // Si un eje del mosaico es más estrecho que un subpíxel pero el otro se ve claramente,
+        // promediamos solo en el eje estrecho y conservamos las bandas del eje largo.
+        if t.prof_media < TOPE_PROF_MEDIA
+            && ((lx < min && ly >= min) || (ly < min && lx >= min))
+            && let Some(inv) = mc.inversa()
+            && let Some(tira) = tira_patron(t, &p.celda, inv, ly >= lx)
+        {
+            let ti = Tinta {
+                rgb: [0.0; 3],
+                alfa: p.alfa,
+                extra: Some(Arc::new(Extra { pintor: Some(Arc::new(tira)), mezcla: Mezcla::Normal, mascara: None })),
+            };
+            self.pintar(t, lista, &p.geo, m, &ti);
+            return;
+        }
         // Celdas de la rejilla que tocan la ventana.
         let ventana = Caja::new(
             (self.x0 + v.0) as f64,
@@ -1319,7 +1339,7 @@ impl<'a> Banda<'a> {
             n <= TOPE_CELDAS && r.0.0.abs() < 1e15 && r.1.0.abs() < 1e15
         };
         let r = match rango {
-            Some(r) if lado >= min && !t.solo_medias && vale(&r) => r,
+            Some(r) if lado >= min && t.prof_media < TOPE_PROF_MEDIA && vale(&r) => r,
             _ => {
                 let c = media(t, &p.celda);
                 if c[3] > 0.0 {
@@ -1519,17 +1539,19 @@ impl<'a> Banda<'a> {
 
     fn ejecutar_pares(&mut self, t: &mut Taller, listas: Listas, mut pares: &[(u32, u32)], m: Option<&Matriz>) {
         while !pares.is_empty() {
-            let (n, sumar) = if pares.len() >= 2 {
+            let (n, tipo) = if pares.len() >= 2 {
                 crate::costuras::tiras_multi(listas, pares, self.ancho / self.escala_fina, &mut t.intervalos)
             } else {
-                (1, false)
+                (1, TipoTiras::Ninguna)
             };
-            if sumar {
-                self.pintar_tiras_multi(t, listas, &pares[..n], m);
-            } else {
-                for &(lk, ok) in &pares[..n] {
-                    let lista = &listas[lk as usize].0;
-                    self.ejecutar_una(t, lista, &lista.ops[ok as usize], m);
+            match tipo {
+                TipoTiras::Lisas => self.pintar_tiras_multi(t, listas, &pares[..n], m),
+                TipoTiras::Pintadas => self.pintar_tiras_pintadas_multi(t, listas, &pares[..n], m),
+                TipoTiras::Ninguna => {
+                    for &(lk, ok) in &pares[..n] {
+                        let lista = &listas[lk as usize].0;
+                        self.ejecutar_una(t, lista, &lista.ops[ok as usize], m);
+                    }
                 }
             }
             pares = &pares[n..];
@@ -1722,6 +1744,120 @@ impl<'a> Banda<'a> {
         self.volcar_tiras(t, rgb);
     }
 
+    fn acumular_tira_pintada(&mut self, t: &mut Taller, lista: &Lista, op: &Op, m: Option<&Matriz>) {
+        let Op::Pintar(g, tinta) = op else { return };
+        let Some(ex) = tinta.extra.as_deref() else { return };
+        let Some(p) = &ex.pintor else { return };
+        let Some(v) = self.dentro(&self.caja_de(g, m)) else { return };
+        let Some(r) = self.rect(lista, g, m) else { return };
+        let (x0, x1) = (r.x0.max(v.0 as f64), r.x1.min(v.2 as f64));
+        if x0 >= x1 {
+            return;
+        }
+        let (i0, i1) = (x0 as usize, x1 as usize);
+        let (f0, f1) = (x0.ceil() as usize, i1);
+        let (a0, a1) = (i0, (x1.ceil() as usize).min(v.2));
+        if a0 >= a1 {
+            return;
+        }
+        let bw = a1 - a0;
+        if t.colores.len() < bw {
+            t.colores.resize(bw, [0.0; 4]);
+        }
+        for y in v.1..v.3 {
+            let h = r.y1.min((y + 1) as f64) - r.y0.max(y as f64);
+            if h <= 0.0 {
+                continue;
+            }
+            let h = if h > 1.0 - 1e-9 { 1.0 } else { h };
+            let (e0, e1) = self.filas(y);
+            let (ra, rb) = (a0.max(e0), a1.min(e1));
+            if ra >= rb {
+                continue;
+            }
+            p.fila(self.x0 + ra, self.y0 + y, &mut t.colores[..rb - ra]);
+            let dst_fila = &mut t.rgba_tiras[y * self.ancho..][..self.ancho];
+            for (k, x) in (ra..rb).enumerate() {
+                let cx = if f0 > i1 {
+                    x1 - x0
+                } else if x < f0 {
+                    f0 as f64 - x0
+                } else if x >= f1 {
+                    (x1 - f1 as f64).max(0.0)
+                } else {
+                    1.0
+                };
+                let q = t.colores[k];
+                let a = (h * cx) as f32 * tinta.alfa * q[3];
+                if a <= 0.0 {
+                    continue;
+                }
+                let d = &mut dst_fila[x];
+                d[0] += q[0] * a;
+                d[1] += q[1] * a;
+                d[2] += q[2] * a;
+                d[3] += a;
+            }
+        }
+    }
+
+    fn volcar_tiras_pintadas(&mut self, t: &mut Taller) {
+        for (y, fila) in t.rgba_tiras.chunks_exact(self.ancho).enumerate() {
+            let (e0, e1) = self.filas(y);
+            if e0 >= e1 {
+                continue;
+            }
+            let mut volcado = false;
+            let base = y * self.ancho;
+            for x in e0..e1 {
+                let mut s = fila[x];
+                if s[3] <= 0.0 {
+                    continue;
+                }
+                if !volcado {
+                    self.volcar_en(y, e0, e1);
+                    volcado = true;
+                }
+                if s[3] > 1.0 {
+                    let inv = 1.0 / s[3];
+                    s = [s[0] * inv, s[1] * inv, s[2] * inv, 1.0];
+                }
+                let dst = &mut self.px[base + x];
+                if s[3] >= 1.0 - 1e-6 {
+                    *dst = [s[0], s[1], s[2], 1.0];
+                } else {
+                    let inv = 1.0 - s[3];
+                    for ch in 0..4 {
+                        dst[ch] = s[ch] + dst[ch] * inv;
+                    }
+                }
+            }
+        }
+    }
+
+    fn pintar_tiras_pintadas(&mut self, t: &mut Taller, lista: &Lista, ids: &[u32], m: Option<&Matriz>) {
+        self.asentar();
+        let n = self.ancho * self.alto;
+        t.rgba_tiras.clear();
+        t.rgba_tiras.resize(n, [0.0; 4]);
+        for &i in ids {
+            self.acumular_tira_pintada(t, lista, &lista.ops[i as usize], m);
+        }
+        self.volcar_tiras_pintadas(t);
+    }
+
+    fn pintar_tiras_pintadas_multi(&mut self, t: &mut Taller, listas: Listas, pares: &[(u32, u32)], m: Option<&Matriz>) {
+        self.asentar();
+        let n = self.ancho * self.alto;
+        t.rgba_tiras.clear();
+        t.rgba_tiras.resize(n, [0.0; 4]);
+        for &(lk, ok) in pares {
+            let lista = &listas[lk as usize].0;
+            self.acumular_tira_pintada(t, lista, &lista.ops[ok as usize], m);
+        }
+        self.volcar_tiras_pintadas(t);
+    }
+
     #[inline]
     fn ejecutar_una(&mut self, t: &mut Taller, lista: &Lista, op: &Op, m: Option<&Matriz>) {
         if !matches!(op, Op::Guardar | Op::Recortar(_) | Op::Pintar(..)) {
@@ -1749,16 +1885,18 @@ impl<'a> Banda<'a> {
             // Con índice, la única transformación posible es la escala del sobremuestreo.
             Some(mut v) if self.modo == Modo::Normal && self.ancho != 0 => {
                 while !v.is_empty() {
-                    let (n, sumar) = if v.len() >= 2 {
+                    let (n, tipo) = if v.len() >= 2 {
                         crate::costuras::tiras(lista, v, self.ancho / self.escala_fina, &mut t.intervalos)
                     } else {
-                        (1, false)
+                        (1, TipoTiras::Ninguna)
                     };
-                    if sumar {
-                        self.pintar_tiras(t, lista, &v[..n], m);
-                    } else {
-                        for &i in &v[..n] {
-                            self.ejecutar_una(t, lista, &lista.ops[i as usize], m);
+                    match tipo {
+                        TipoTiras::Lisas => self.pintar_tiras(t, lista, &v[..n], m),
+                        TipoTiras::Pintadas => self.pintar_tiras_pintadas(t, lista, &v[..n], m),
+                        TipoTiras::Ninguna => {
+                            for &i in &v[..n] {
+                                self.ejecutar_una(t, lista, &lista.ops[i as usize], m);
+                            }
                         }
                     }
                     v = &v[n..];
@@ -1988,13 +2126,129 @@ fn cuadrante(a: f32, b: f32, r: f32, area: f32, casquete: &impl Fn(f32) -> f32) 
     f(x) - f(a) - b * (x - a) + resto
 }
 
+/// Perfil 1D de un mosaico muy estrecho en un eje pero visible en el otro.
+struct TiraPatron {
+    perfil: Vec<Px>,
+    /// Fila de `mc.inversa()` que proyecta `(x, y)` de píxeles a la coordenada del eje largo en la celda.
+    ax: f64,
+    ay: f64,
+    ao: f64,
+    origen: f64,
+    largo: f64,
+    paso: f64,
+}
+
+impl Pintor for TiraPatron {
+    fn fila(&self, x0: usize, y: usize, sal: &mut [Px]) {
+        let n = self.perfil.len() as f64;
+        if n == 0.0 || self.paso <= 0.0 || self.largo <= 0.0 {
+            sal.fill([0.0; 4]);
+            return;
+        }
+        let inv_largo = n / self.largo;
+        let muestras: [f64; 16] = std::array::from_fn(|k| {
+            self.ax * ((k % 4) as f64 * 0.25 + 0.125) + self.ay * ((k / 4) as f64 * 0.25 + 0.125)
+        });
+        let base_y = self.ay * y as f64 + self.ao - self.origen;
+        for (i, s) in sal.iter_mut().enumerate() {
+            let base = self.ax * (x0 + i) as f64 + base_y;
+            let mut acc = [0.0f32; 4];
+            for &d in &muestras {
+                let u = (base + d).rem_euclid(self.paso);
+                if u < self.largo {
+                    let idx = ((u * inv_largo) as usize).min(self.perfil.len() - 1);
+                    let q = self.perfil[idx];
+                    for ch in 0..4 {
+                        acc[ch] += q[ch];
+                    }
+                }
+            }
+            *s = if acc[3] > 0.0 {
+                let rgb = desmultiplicar(acc);
+                [rgb[0], rgb[1], rgb[2], (acc[3] / 16.0).min(1.0)]
+            } else {
+                [0.0; 4]
+            };
+        }
+    }
+}
+
+fn tira_patron(t: &mut Taller, c: &Arc<Celda>, inv: Matriz, eje_y: bool) -> Option<TiraPatron> {
+    let b = c.caja;
+    if !(b.ancho() > 0.0 && b.alto() > 0.0 && b.ancho().is_finite() && b.alto().is_finite()) {
+        return None;
+    }
+    let n = LADO_MEDIA;
+    let mut px = vec![[0.0; 4]; n * n];
+    let (ex, ey) = (n as f64 / b.ancho(), n as f64 / b.alto());
+    let m = Matriz::new(ex, 0.0, 0.0, ey, -b.x0 * ex, -b.y0 * ey);
+    t.prof_media = t.prof_media.saturating_add(1);
+    let mut banda = Banda::new(0, 0, n, n, &mut px);
+    banda.ejecutar(t, &c.lista, None, Some(&m));
+    banda.terminar(t);
+    t.prof_media -= 1;
+
+    let (paso_corto, largo_corto, paso_largo, largo_largo, origen) = if eje_y {
+        (c.paso.0.abs(), b.ancho(), c.paso.1.abs(), b.alto(), b.y0)
+    } else {
+        (c.paso.1.abs(), b.alto(), c.paso.0.abs(), b.ancho(), b.x0)
+    };
+    if paso_corto <= 0.0 || paso_largo <= 0.0 {
+        return None;
+    }
+    let factor = (largo_corto / paso_corto) / n as f64;
+    let mut perfil = vec![[0.0f32; 4]; n];
+    for j in 0..n {
+        let mut s = [0.0f64; 4];
+        for i in 0..n {
+            let p = if eje_y { px[j * n + i] } else { px[i * n + j] };
+            for ch in 0..4 {
+                s[ch] += p[ch] as f64;
+            }
+        }
+        s = s.map(|v| v * factor);
+        if s[3] > 1.0 {
+            let k = 1.0 / s[3];
+            s = s.map(|v| v * k);
+        }
+        perfil[j] = s.map(|v| v as f32);
+    }
+    // Si la celda solapa en el eje largo, plegamos el perfil 1D a un periodo `paso_largo`.
+    let (perfil, largo_final) = if largo_largo > paso_largo * (1.0 + 1e-6) {
+        let sp = ((n as f64 * paso_largo / largo_largo).round() as usize).max(1);
+        let mut per = vec![[0.0f32; 4]; sp];
+        let bloques = n.div_ceil(sp);
+        for k in (0..bloques).rev() {
+            for (d, dst) in per.iter_mut().enumerate() {
+                let idx = k * sp + d;
+                if idx >= n {
+                    continue;
+                }
+                let s = perfil[idx];
+                if s[3] <= 0.0 {
+                    continue;
+                }
+                let inv_a = 1.0 - s[3];
+                for ch in 0..4 {
+                    dst[ch] = s[ch] + dst[ch] * inv_a;
+                }
+            }
+        }
+        (per, paso_largo)
+    } else {
+        (perfil, largo_largo)
+    };
+    let (ax, ay, ao) = if eje_y { (inv.b, inv.d, inv.f) } else { (inv.a, inv.c, inv.e) };
+    Some(TiraPatron { perfil, ax, ay, ao, origen, largo: largo_final, paso: paso_largo })
+}
+
 /// Color medio (premultiplicado) de un patrón: la integral de su celda, con las celdas anidadas por su
 /// media, entre el área del paso.
 pub fn media(t: &mut Taller, c: &Arc<Celda>) -> Px {
     if let Some(m) = c.media.get() {
         return *m;
     }
-    let previo = std::mem::replace(&mut t.solo_medias, true);
+    t.prof_media = t.prof_media.saturating_add(1);
     let n = LADO_MEDIA;
     let b = c.caja;
     let mut s = [0.0f64; 4];
@@ -2017,7 +2271,7 @@ pub fn media(t: &mut Taller, c: &Arc<Celda>) -> Px {
             s = s.map(|v| v * k);
         }
     }
-    t.solo_medias = previo;
+    t.prof_media -= 1;
     *c.media.get_or_init(|| s.map(|v| v as f32))
 }
 

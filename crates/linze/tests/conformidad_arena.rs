@@ -354,3 +354,81 @@ fn setenta_mil_q_y_vueltas_65536() {
     let img = abrir(p.terminar(cat)).dibujar(1, 20).expect("dibujar 65536 vueltas");
     assert_eq!(px(&img, 10, 10), [0, 0, 255], "65.536 vueltas no-nulo deben pintar dentro");
 }
+
+#[test]
+fn mosaicos_diminutos_estrecho_solapado_e_imagenes_en_tiras() {
+    // 1. Mosaico de celda subpíxel relleno a medias con otro mosaico (mitad izquierda verde, derecha azul).
+    let mut p = Pdf::new();
+    let cat = p.reservar();
+    let paginas = p.reservar();
+    let pag = p.reservar();
+    let pat_q = p.flujo(
+        " /Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 1 1] /XStep 1 /YStep 1 /Resources << >>",
+        b"0 1 0 rg 0 0 0.5 1 re f 0 0 1 rg 0.5 0 0.5 1 re f",
+    );
+    let pat_p = p.flujo(
+        &format!(
+            " /Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 1 1] /XStep 1 /YStep 1 \
+             /Matrix [0.04 0 0 0.04 0 0] /Resources << /Pattern << /Q {pat_q} 0 R >> >>"
+        ),
+        b"/Pattern cs /Q scn 0 0 0.5 1 re f",
+    );
+    // 2. Mosaico estrecho en X (subpíxel) pero alto en Y (bandas de 20 pt, verde arriba, transparente abajo).
+    let pat_est = p.flujo(
+        " /Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 1 20] /XStep 1 /YStep 20 \
+         /Matrix [0.002 0 0 1 0 0] /Resources << >>",
+        b"0 1 0 rg 0 10 1 10 re f",
+    );
+    // 3. Mosaico con imagen en la mitad solapada (BBox [0 0 20 20], XStep 10, imagen en x=[10..20]).
+    let img_b = p.flujo(
+        " /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8",
+        &[0, 0, 255],
+    );
+    let pat_img = p.flujo(
+        &format!(
+            " /Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 20 20] /XStep 10 /YStep 20 \
+             /Resources << /XObject << /I {img_b} 0 R >> >>"
+        ),
+        b"q 10 0 0 20 10 0 cm /I Do Q",
+    );
+    // 4. Tiras de imágenes subpíxel (0.25 px de alto, 2 px de ancho izq rojo / der azul) pegadas sin costuras.
+    let img_tira = p.flujo(
+        " /Type /XObject /Subtype /Image /Width 2 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8",
+        &[255, 0, 0, 0, 0, 255],
+    );
+    let mut c = String::from(
+        "1 0 0 rg 0 0 100 100 re f \
+         /Pattern cs /P scn 0 0 25 100 re f \
+         /Pattern cs /E scn 25 0 25 100 re f \
+         /Pattern cs /M scn 50 0 25 100 re f ",
+    );
+    // En lado 100 (1 px = 1 pt), 400 tiras de 0.25 pt cubren y=0..100 en x=75..100.
+    for i in 0..400 {
+        let y = i as f64 * 0.25;
+        c.push_str(&format!("q 25 0 0 0.25 75 {y:.3} cm /T Do Q "));
+    }
+    let cont = p.flujo("", c.as_bytes());
+    p.poner(
+        pag,
+        format!(
+            "<< /Type /Page /Parent {paginas} 0 R /MediaBox [0 0 100 100] \
+             /Resources << /Pattern << /P {pat_p} 0 R /E {pat_est} 0 R /M {pat_img} 0 R >> \
+             /XObject << /T {img_tira} 0 R >> >> /Contents {cont} 0 R >>"
+        ),
+    );
+    p.poner(paginas, format!("<< /Type /Pages /Kids [{pag} 0 R] /Count 1 >>"));
+    p.poner(cat, format!("<< /Type /Catalog /Pages {paginas} 0 R >>"));
+
+    let img = abrir(p.terminar(cat)).dibujar(1, 100).expect("dibujar mosaicos y tiras");
+    // Franja 1 (x=12): media de rojo (fondo) y verde (50% de P sobre Q) -> ~[128, 128, 0]
+    let c1 = px(&img, 12, 50);
+    assert!(c1[0] > 100 && c1[1] > 100 && c1[2] < 20, "mosaico diminuto anidado debe ver solo verde, no azul: {c1:?}");
+    // Franja 2 (x=37): bandas horizontales de 10 px: en y_pdf=15 (y_img=85) verde, en y_pdf=5 (y_img=95) rojo.
+    assert_eq!(px(&img, 37, 85), [0, 255, 0], "mosaico estrecho debe pintar las bandas verdes");
+    assert_eq!(px(&img, 37, 95), [255, 0, 0], "mosaico estrecho debe dejar los huecos rojos");
+    // Franja 3 (x=62): mosaico con imagen solapada -> azul puro
+    assert_eq!(px(&img, 62, 50), [0, 0, 255], "mosaico solapado con imagen debe llenar toda la celda");
+    // Franja 4 (x=80 izquierda rojo, x=94 derecha azul): sin costuras (sin fondo ni mezcla)
+    assert_eq!(px(&img, 80, 50), [255, 0, 0], "tiras subpíxel izquierda deben ser rojo puro");
+    assert_eq!(px(&img, 94, 50), [0, 0, 255], "tiras subpíxel derecha deben ser azul puro");
+}

@@ -1409,17 +1409,48 @@ impl<'a> Interprete<'a> {
 
     /// La celda dibujada a la escala a la que se ve, para repetirla.
     fn celda_en_textura(&mut self, u: &Uso, p: &Mosaico) -> Resultado<Option<Arc<dyn Pintor>>> {
-        let (w, h) = (u.m.a.hypot(u.m.b) * p.caja.ancho(), u.m.c.hypot(u.m.d) * p.caja.alto());
-        let n = |v: f64| (v * 2.0).ceil().clamp(1.0, 4096.0) as usize;
-        let marco = (0, 0, n(w), n(h));
-        let m = Matriz::new(
-            marco.2 as f64 / p.caja.ancho(),
-            0.0,
-            0.0,
-            -(marco.3 as f64) / p.caja.alto(),
-            -p.caja.x0 * marco.2 as f64 / p.caja.ancho(),
-            p.caja.y1 * marco.3 as f64 / p.caja.alto(),
-        );
+        let Some(inv) = u.m.inversa() else { return Ok(None) };
+        let (px, py) = (p.paso.0.abs(), p.paso.1.abs());
+        let solapa = p.caja.ancho() > px * (1.0 + 1e-6) || p.caja.alto() > py * (1.0 + 1e-6);
+        if !solapa {
+            let (w, h) = (u.m.a.hypot(u.m.b) * p.caja.ancho(), u.m.c.hypot(u.m.d) * p.caja.alto());
+            let n = |v: f64| (v * 2.0).ceil().clamp(1.0, 4096.0) as usize;
+            let marco = (0, 0, n(w), n(h));
+            let m = Matriz::new(
+                marco.2 as f64 / p.caja.ancho(),
+                0.0,
+                0.0,
+                -(marco.3 as f64) / p.caja.alto(),
+                -p.caja.x0 * marco.2 as f64 / p.caja.ancho(),
+                p.caja.y1 * marco.3 as f64 / p.caja.alto(),
+            );
+            let mut e = Estado::new(m, caja_de(marco));
+            let sin_color = std::mem::replace(&mut self.sin_color, !p.color);
+            if !p.color {
+                e.relleno.rgb = u.rgb;
+                e.trazo.rgb = u.rgb;
+            }
+            self.activos.push(p.clave);
+            let r = self.aparte(marco, e, |s| s.directo(&p.flujo, m, &p.caja));
+            self.activos.pop();
+            self.sin_color = sin_color;
+            let (d, r) = r?;
+            r?;
+            let c = d.capa_final(self.reparto)?;
+            return Ok(Some(Arc::new(Repetida { c, inv, m, caja: p.caja, paso: p.paso })));
+        }
+        // Celdas que se solapan: dibujamos la celda entera con escala exacta respecto al paso
+        // y plegamos todas las copias vecinas sobre un único periodo `sw × sh`.
+        let (wp, hp) = (u.m.a.hypot(u.m.b) * px, u.m.c.hypot(u.m.d) * py);
+        let rx = (p.caja.ancho() / px).max(1.0);
+        let ry = (p.caja.alto() / py).max(1.0);
+        let sw = (wp * 2.0).ceil().clamp(1.0, (4096.0 / rx).floor().max(1.0)) as usize;
+        let sh = (hp * 2.0).ceil().clamp(1.0, (4096.0 / ry).floor().max(1.0)) as usize;
+        let tw = (sw as f64 * rx).ceil().clamp(1.0, 4096.0) as usize;
+        let th = (sh as f64 * ry).ceil().clamp(1.0, 4096.0) as usize;
+        let (sx, sy) = (sw as f64 / px, sh as f64 / py);
+        let marco = (0, 0, tw, th);
+        let m = Matriz::new(sx, 0.0, 0.0, -sy, -p.caja.x0 * sx, p.caja.y0 * sy + th as f64);
         let mut e = Estado::new(m, caja_de(marco));
         let sin_color = std::mem::replace(&mut self.sin_color, !p.color);
         if !p.color {
@@ -1433,8 +1464,38 @@ impl<'a> Interprete<'a> {
         let (d, r) = r?;
         r?;
         let c = d.capa_final(self.reparto)?;
-        let Some(inv) = u.m.inversa() else { return Ok(None) };
-        Ok(Some(Arc::new(Repetida { c, inv, m, caja: p.caja, paso: p.paso })))
+        let Some(mut per) = Capa::new(0, 0, sw, sh) else { return Ok(None) };
+        let nbx = tw.div_ceil(sw);
+        let nby = th.div_ceil(sh);
+        for l in (0..nby).rev() {
+            for k in (0..nbx).rev() {
+                for dy in 0..sh {
+                    let ty_abajo = l * sh + (sh - 1 - dy);
+                    if ty_abajo >= th {
+                        continue;
+                    }
+                    let ty = th - 1 - ty_abajo;
+                    let fila_src = &c.px[ty * tw..][..tw];
+                    let fila_dst = &mut per.px[dy * sw..][..sw];
+                    let tx0 = k * sw;
+                    let limite = sw.min(tw.saturating_sub(tx0));
+                    for dx in 0..limite {
+                        let s = fila_src[tx0 + dx];
+                        if s[3] <= 0.0 {
+                            continue;
+                        }
+                        let inv_a = 1.0 - s[3];
+                        let dst = &mut fila_dst[dx];
+                        for ch in 0..4 {
+                            dst[ch] = s[ch] + dst[ch] * inv_a;
+                        }
+                    }
+                }
+            }
+        }
+        let m_per = Matriz::new(sx, 0.0, 0.0, -sy, -p.caja.x0 * sx, (p.caja.y0 + py) * sy);
+        let caja_per = Caja::new(p.caja.x0, p.caja.y0, p.caja.x0 + px, p.caja.y0 + py);
+        Ok(Some(Arc::new(Repetida { c: per, inv, m: m_per, caja: caja_per, paso: p.paso })))
     }
 
     /// Un relleno de mosaico ya dibujado, para usarlo como color de una máscara de imagen.
